@@ -299,6 +299,9 @@ declare namespace CModuleFS {
         offset: number
     ): number;
 
+    /** Move the descriptor's shared cursor relative to its start, current position, or end. */
+    export function seek(fd: number, offset: number | bigint, whence: 0 | 1 | 2): number;
+
     // ============================================================================
     // High-Level File Operations
     // ============================================================================

@@ -2,6 +2,7 @@
 #include "capability.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <string.h>
 
 #ifndef _WIN32
@@ -307,6 +308,118 @@ static void expect_hook_revalidation(JSContext *ctx,
     state->callback = JS_UNDEFINED;
 }
 
+static void test_fs_seek(TJSRuntime *runtime, JSContext *ctx) {
+    uv_fs_t request;
+    int fd = uv_fs_mkstemp(NULL, &request, "capability-seek-XXXXXX", NULL);
+    assert(fd >= 0);
+    char *path = js_strdup(ctx, request.path);
+    assert(path != NULL);
+    uv_fs_req_cleanup(&request);
+    set_global(ctx, "fs", use_module(ctx, "fs"));
+    set_global(ctx, "seekFd", JS_NewInt32(ctx, fd));
+
+    const char cursor_source[] =
+        "(() => {"
+        " const data = new Uint8Array([97, 98, 99, 100, 101, 102]);"
+        " if (fs.write(seekFd, data) !== 6) throw Error('initial write');"
+        " if (fs.seek(seekFd, 1n, 0) !== 1) throw Error('bigint seek');"
+        " const buffer = new Uint8Array(2);"
+        " if (fs.read(seekFd, buffer) !== 2 || buffer[0] !== 98 || buffer[1] !== 99)"
+        "   throw Error('read cursor');"
+        " if (fs.seek(seekFd, 1, 1) !== 4) throw Error('current seek');"
+        " if (fs.write(seekFd, new Uint8Array([88])) !== 1) throw Error('write cursor');"
+        " if (fs.seek(seekFd, -1, 2) !== 5) throw Error('end seek');"
+        " if (fs.read(seekFd, buffer) !== 1 || buffer[0] !== 102) throw Error('end read');"
+        " if (fs.seek(seekFd, NaN, 0) !== 0) throw Error('NaN seek');"
+        " if (fs.seek(seekFd, 3.9, 0) !== 3) throw Error('fractional seek');"
+        " if (fs.seek(seekFd, 1n << 64n, 0) !== 0) throw Error('bigint wrap');"
+        " if (fs.seek(seekFd, 1n << 200n, 0) !== 0) throw Error('large bigint wrap');"
+        " for (const offset of [-1, -Infinity, -(1n << 63n)]) {"
+        "   let threw = false;"
+        "   try { fs.seek(seekFd, offset, 0); } catch (error) { threw = error.code < 0; }"
+        "   if (!threw) throw Error('negative seek accepted');"
+        " }"
+        " for (const offset of [Infinity, 2 ** 63, 2 ** 64, -(1n << 63n) - 1n]) {"
+        "   let position;"
+        "   try { position = fs.seek(seekFd, offset, 0); } catch (error) {"
+        "     if (!(error.code < 0)) throw error;"
+        "     continue;"
+        "   }"
+        "   if (position !== 2 ** 63) throw Error('seek offset did not saturate');"
+        " }"
+        " for (const offset of ['1', null, true, undefined, {}, Symbol('offset')]) {"
+        "   let threw = false;"
+        "   try { fs.seek(seekFd, offset, 0); } catch (error) { threw = error instanceof TypeError; }"
+        "   if (!threw) throw Error('invalid offset accepted');"
+        " }"
+        " for (const whence of [-1, 3, 0.5, NaN, Infinity, '0', null, undefined, 0n]) {"
+        "   let threw = false;"
+        "   try { fs.seek(seekFd, 0, whence); } catch (error) { threw = error instanceof TypeError; }"
+        "   if (!threw) throw Error('invalid whence accepted');"
+        " }"
+        " let threw = false;"
+        " try { fs.seek(seekFd, 0); } catch (error) { threw = error instanceof TypeError; }"
+        " if (!threw) throw Error('missing whence accepted');"
+        " return fs.seek(seekFd, 2, 0);"
+        "})()";
+    JSValue result = eval_function(ctx, cursor_source, sizeof(cursor_source) - 1);
+    if (JS_IsException(result)) TJS_DumpException(ctx);
+    assert(JS_IsNumber(result));
+    assert(JS_VALUE_GET_INT(result) == 2);
+    JS_FreeValue(ctx, result);
+
+    char byte;
+    uv_buf_t buffer = uv_buf_init(&byte, 1);
+    assert(uv_fs_read(NULL, &request, fd, &buffer, 1, -1, NULL) == 1);
+    assert(byte == 'c');
+    uv_fs_req_cleanup(&request);
+    result = eval_function(ctx, "fs.seek(seekFd, 0, 1)", sizeof("fs.seek(seekFd, 0, 1)") - 1);
+    assert(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 3);
+    JS_FreeValue(ctx, result);
+    byte = 'Y';
+    assert(uv_fs_write(NULL, &request, fd, &buffer, 1, -1, NULL) == 1);
+    uv_fs_req_cleanup(&request);
+    result = eval_function(ctx, "fs.seek(seekFd, 0, 1)", sizeof("fs.seek(seekFd, 0, 1)") - 1);
+    assert(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 4);
+    JS_FreeValue(ctx, result);
+
+#ifndef _WIN32
+    int original_fd = dup(fd);
+    assert(original_fd >= 0);
+    int replacement_fd = uv_fs_open(NULL, &request, path, O_RDWR, 0, NULL);
+    assert(replacement_fd >= 0);
+    uv_fs_req_cleanup(&request);
+    assert(lseek(replacement_fd, 1, SEEK_SET) == 1);
+    HookState state = {
+        .mode = HOOK_REUSE_FD,
+        .runtime = runtime,
+        .callback = JS_UNDEFINED,
+        .reuse_api = "fs.seek",
+        .reuse_target_fd = fd,
+        .reuse_source_fd = replacement_fd,
+    };
+    TJS_SetCapabilityHook(runtime, capability_hook, &state, 0);
+    result = eval_function(ctx, "fs.seek(seekFd, 5, 0)", sizeof("fs.seek(seekFd, 5, 0)") - 1);
+    TJS_SetCapabilityHook(runtime, NULL, NULL, 0);
+    assert(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 5);
+    JS_FreeValue(ctx, result);
+    assert(state.reused_fd && state.calls == 1);
+    assert(strcmp(state.api, "fs.seek") == 0);
+    assert(state.mask == (TJS_CAP_IO | TJS_CAP_IO_ACCESS));
+    assert(lseek(original_fd, 0, SEEK_CUR) == 5);
+    assert(lseek(fd, 0, SEEK_CUR) == 1);
+    assert(lseek(replacement_fd, 0, SEEK_CUR) == 1);
+    assert(close(original_fd) == 0);
+    assert(close(replacement_fd) == 0);
+#endif
+
+    assert(uv_fs_close(NULL, &request, fd, NULL) == 0);
+    uv_fs_req_cleanup(&request);
+    assert(uv_fs_unlink(NULL, &request, path, NULL) == 0);
+    uv_fs_req_cleanup(&request);
+    js_free(ctx, path);
+}
+
 int main(void) {
     test_object_handle_compare_cache();
 
@@ -320,6 +433,7 @@ int main(void) {
     set_global(ctx, "sqlite3", use_module(ctx, "sqlite3"));
     set_global(ctx, "socket", use_module(ctx, "socket"));
     set_global(ctx, "streams", use_module(ctx, "streams"));
+    test_fs_seek(runtime, ctx);
 
     HookState state = {
         .mode = HOOK_PASS,

@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 
 static inline int fs_errno2uv(int crt_err);
@@ -1312,6 +1313,56 @@ static JSValue tjs_syncfs_write(JSContext* ctx, JSValueConst this_val, int argc,
     }
 
     JSValue result = JS_NewInt32(ctx, total_written);
+    tjs_syncfs_unpin_fd(&pin);
+    return result;
+}
+
+static JSValue tjs_syncfs_seek(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    if (argc < 3) {
+        return JS_ThrowTypeError(ctx, "seek() requires 3 arguments: fd, offset, and whence");
+    }
+
+    int32_t fd;
+    if (JS_ToInt32(ctx, &fd, argv[0]) < 0) THROW_FD();
+
+    int64_t offset;
+    if (JS_IsBigInt(argv[1])) {
+        if (JS_ToInt64Ext(ctx, &offset, argv[1]) < 0) return JS_EXCEPTION;
+    } else {
+        if (!JS_IsNumber(argv[1])) {
+            return JS_ThrowTypeError(ctx, "offset must be a number or bigint");
+        }
+        double number;
+        if (JS_ToFloat64(ctx, &number, argv[1]) < 0) return JS_EXCEPTION;
+        offset = isnan(number) ? 0 : number <= -0x1p63 ? INT64_MIN
+            : number >= 0x1p63 ? INT64_MAX : (int64_t) number;
+    }
+
+    if (!JS_IsNumber(argv[2])) {
+        return JS_ThrowTypeError(ctx, "whence must be 0, 1, or 2");
+    }
+    double origin;
+    if (JS_ToFloat64(ctx, &origin, argv[2]) < 0) return JS_EXCEPTION;
+    int whence;
+    if (origin == 0) whence = SEEK_SET;
+    else if (origin == 1) whence = SEEK_CUR;
+    else if (origin == 2) whence = SEEK_END;
+    else return JS_ThrowTypeError(ctx, "whence must be 0, 1, or 2");
+
+#ifndef _WIN32
+    if ((int64_t) (off_t) offset != offset) return tjs_throw_errno(ctx, UV_EOVERFLOW);
+#endif
+
+    TJSSyncFsFdPin pin = { fd, 0, false };
+    TJS_CAPABILITY_GUARDED(pin = tjs_syncfs_pin_fd(fd), tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_ACCESS, TJS_CAP_FLAG_REPLACEABLE, "fs.seek", NULL), tjs_syncfs_unpin_fd(&pin), TJS_SYNCFS_REVALIDATE_PIN(pin, fd));
+
+#ifdef _WIN32
+    int64_t position = lseek(fd, offset, whence);
+#else
+    off_t position = lseek(fd, (off_t) offset, whence);
+#endif
+    if (position < 0) return tjs_syncfs_throw_pinned_errno(ctx, &pin);
+    JSValue result = JS_NewInt64(ctx, position);
     tjs_syncfs_unpin_fd(&pin);
     return result;
 }
@@ -2832,6 +2883,7 @@ static const JSCFunctionListEntry tjs_syncfs_funcs[] = {
     JS_CFUNC_DEF("pread", 3, tjs_syncfs_pread),
     JS_CFUNC_DEF("write", 2, tjs_syncfs_write),
     JS_CFUNC_DEF("pwrite", 3, tjs_syncfs_pwrite),
+    JS_CFUNC_DEF("seek", 3, tjs_syncfs_seek),
     JS_CFUNC_DEF("readFile", 1, tjs_syncfs_read_file),
     JS_CFUNC_DEF("writeFile", 3, tjs_syncfs_write_file),
     JS_CFUNC_DEF("copy", 2, tjs_syncfs_copy),
