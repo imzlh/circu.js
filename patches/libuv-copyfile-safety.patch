@@ -9,7 +9,7 @@ index 06a6986e..56bda381 100644
 +  /* Reject directories before opening the destination.  The source fd is the
 +   * identity that was validated; checking the path before uv_fs_copyfile()
 +   * would leave a source-replacement window and could truncate the target. */
-+  if (!S_ISREG(src_statsbuf.st_mode)) {
++  if (S_ISDIR(src_statsbuf.st_mode)) {
 +    err = UV_EISDIR;
 +    goto out;
 +  }
