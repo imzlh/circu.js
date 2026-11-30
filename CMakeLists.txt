@@ -569,6 +569,8 @@ if(BUILD_TESTING)
 
     cjs_add_native_test(capability_test tests/native/capability.c)
     cjs_add_native_test(class_ids_test tests/native/class_ids.c)
+    cjs_add_native_test(own_property_names_limited_test
+        tests/native/own_property_names_limited.c)
     if(CJS_HAVE_BROTLI)
         target_compile_definitions(class_ids_test PRIVATE CJS_HAVE_BROTLI)
     endif()
