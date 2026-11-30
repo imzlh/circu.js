@@ -46,6 +46,18 @@ static JSValue call(JSContext *ctx, JSValue obj, const char *method,
     return result;
 }
 
+static JSValue cancel_read_hook(JSContext *ctx, const TJSCapability *capability,
+                                void *opaque) {
+    HookState *state = opaque;
+    if (!state->called && strcmp(capability->api, "asyncfs.file.read") == 0) {
+        state->called = true;
+        JSValue result = call(ctx, state->target, "cancelRead", 0, NULL);
+        if (JS_IsException(result)) return result;
+        JS_FreeValue(ctx, result);
+    }
+    return TJS_CAPABILITY_PASS;
+}
+
 static void promise_hook(JSContext *ctx, JSPromiseHookType type,
                           JSValueConst promise, JSValueConst parent,
                           void *opaque) {
@@ -97,6 +109,27 @@ static JSValue await_result_before(TJSRuntime *runtime, JSValue promise,
     JSValue result = JS_PromiseResult(ctx, promise);
     JS_FreeValue(ctx, promise);
     return result;
+}
+
+static void assert_rejection_before(TJSRuntime *runtime, JSValue promise,
+                                     int expected_code) {
+    JSContext *ctx = runtime->main_ctx;
+    uint64_t deadline = uv_hrtime() + UINT64_C(3000000000);
+    CHECK(!JS_IsException(promise));
+    while (JS_PromiseState(ctx, promise) == JS_PROMISE_PENDING) {
+        CHECK_LT(uv_hrtime(), deadline);
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        uv_sleep(1);
+    }
+    CHECK_EQ(JS_PromiseState(ctx, promise), JS_PROMISE_REJECTED);
+    JSValue error = JS_PromiseResult(ctx, promise);
+    JSValue code = JS_GetPropertyStr(ctx, error, "code");
+    int actual_code;
+    CHECK_EQ(JS_ToInt32(ctx, &actual_code, code), 0);
+    CHECK_EQ(actual_code, expected_code);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, error);
+    JS_FreeValue(ctx, promise);
 }
 
 static JSValue module(TJSRuntime *runtime) {
@@ -239,6 +272,26 @@ static void test_promise_reentry(void) {
     JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, bytes);
     JS_FreeValue(ctx, buffer);
+
+    bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"!", 1);
+    state = (HookState) { .target = file, .buffer = JS_UNDEFINED,
+                          .method = "cancelRead" };
+    JS_SetPromiseHook(runtime->rt, promise_hook, &state);
+    result = call(ctx, file, "read", 1, &bytes);
+    CHECK(state.called && !state.threw);
+    assert_rejection_before(runtime, result, UV_ECANCELED);
+    CHECK(list_empty(&runtime->asyncfs_requests));
+    JS_FreeValue(ctx, bytes);
+
+    bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"!", 1);
+    state = (HookState) { .target = file };
+    CHECK(TJS_SetCapabilityHook(runtime, cancel_read_hook, &state, 0));
+    result = call(ctx, file, "read", 1, &bytes);
+    TJS_SetCapabilityHook(runtime, NULL, NULL, 0);
+    CHECK(state.called);
+    assert_rejection_before(runtime, result, UV_ECANCELED);
+    CHECK(list_empty(&runtime->asyncfs_requests));
+    JS_FreeValue(ctx, bytes);
 
     state = (HookState) { .target = file, .buffer = JS_UNDEFINED, .method = "close" };
     JS_SetPromiseHook(runtime->rt, promise_hook, &state);
@@ -755,6 +808,223 @@ static void test_file_pipe_pending_teardown(bool writing) {
     close_test_fd(fds[1]);
 }
 
+static void test_file_cancel_read(bool active) {
+    uv_file fds[2], other_fds[2];
+#ifdef _WIN32
+    CHECK_EQ(uv_pipe(fds, 0, 0), 0);
+#else
+    char scratch[] = "/tmp/cjs-asyncfs-cancel-XXXXXX";
+    CHECK(mkdtemp(scratch));
+    char filename[sizeof(scratch) + 8];
+    snprintf(filename, sizeof(filename), "%s/fifo", scratch);
+    CHECK_EQ(mkfifo(filename, 0600), 0);
+    fds[0] = open(filename, O_RDWR);
+    CHECK_GE(fds[0], 0);
+    fds[1] = dup(fds[0]);
+    CHECK_GE(fds[1], 0);
+#endif
+    CHECK_EQ(uv_pipe(other_fds, 0, 0), 0);
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue ns = module(runtime);
+    JSValue descriptor = JS_NewInt32(ctx, fds[0]);
+    JSValue file = call(ctx, ns, "createFrom", 1, &descriptor);
+    CHECK(!JS_IsException(file));
+    descriptor = JS_NewInt32(ctx, other_fds[0]);
+    JSValue other = call(ctx, ns, "createFrom", 1, &descriptor);
+    CHECK(!JS_IsException(other));
+    descriptor = JS_NewInt32(ctx, fds[1]);
+    JSValue writer = call(ctx, ns, "createFrom", 1, &descriptor);
+    CHECK(!JS_IsException(writer));
+    JSValue bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"!", 1);
+    JSValue other_bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"?", 1);
+    JSValue pending = call(ctx, file, "read", 1, &bytes);
+    JSValue other_pending = call(ctx, other, "read", 1, &other_bytes);
+    CHECK(!JS_IsException(pending));
+    CHECK(!JS_IsException(other_pending));
+    if (active) uv_sleep(50);
+    CHECK_EQ(JS_PromiseState(ctx, pending), JS_PROMISE_PENDING);
+    JSValue result = call(ctx, file, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    result = call(ctx, file, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    result = call(ctx, file, "close", 0, NULL);
+    CHECK(JS_IsException(result));
+    JSValue error = JS_GetException(ctx);
+    JSValue code = JS_GetPropertyStr(ctx, error, "code");
+    int actual;
+    CHECK_EQ(JS_ToInt32(ctx, &actual, code), 0);
+    CHECK_EQ(actual, UV_EBUSY);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, error);
+    assert_rejection_before(runtime, pending, UV_ECANCELED);
+    size_t length;
+    uint8_t *data = JS_GetUint8Array(ctx, &length, bytes);
+    CHECK(data && length == 1);
+    CHECK_EQ(data[0], '!');
+    CHECK_EQ(JS_PromiseState(ctx, other_pending), JS_PROMISE_PENDING);
+
+    JSValue write_pending = call(ctx, writer, "write", 1, &other_bytes);
+    result = call(ctx, writer, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    result = await_result_before(runtime, write_pending, UINT64_C(3000000000));
+    CHECK_EQ(JS_ToInt32(ctx, &actual, result), 0);
+    CHECK_EQ(actual, 1);
+    JS_FreeValue(ctx, result);
+    result = await_result_before(runtime, call(ctx, file, "read", 1, &bytes),
+                                  UINT64_C(3000000000));
+    CHECK_EQ(JS_ToInt32(ctx, &actual, result), 0);
+    CHECK_EQ(actual, 1);
+    JS_FreeValue(ctx, result);
+    data = JS_GetUint8Array(ctx, &length, bytes);
+    CHECK(data && length == 1);
+    CHECK_EQ(data[0], '?');
+
+    result = call(ctx, file, "fileno", 0, NULL);
+    int owned_fd;
+    CHECK_EQ(JS_ToInt32(ctx, &owned_fd, result), 0);
+    JS_FreeValue(ctx, result);
+    pending = call(ctx, file, "read", 1, &bytes);
+    CHECK(!JS_IsException(pending));
+    result = call(ctx, file, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, file);
+    JS_RunGC(runtime->rt);
+    uv_fs_t req;
+    CHECK_EQ(uv_fs_fstat(NULL, &req, owned_fd, NULL), 0);
+    uv_fs_req_cleanup(&req);
+    assert_rejection_before(runtime, pending, UV_ECANCELED);
+    CHECK_EQ(uv_fs_fstat(NULL, &req, owned_fd, NULL), UV_EBADF);
+    uv_fs_req_cleanup(&req);
+
+    result = call(ctx, other, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    assert_rejection_before(runtime, other_pending, UV_ECANCELED);
+    result = await_result_before(runtime, call(ctx, other, "close", 0, NULL),
+                                  UINT64_C(3000000000));
+    JS_FreeValue(ctx, result);
+    result = await_result_before(runtime, call(ctx, writer, "close", 0, NULL),
+                                  UINT64_C(3000000000));
+    JS_FreeValue(ctx, result);
+    CHECK(list_empty(&runtime->asyncfs_requests));
+    JS_FreeValue(ctx, bytes);
+    JS_FreeValue(ctx, other_bytes);
+    JS_FreeValue(ctx, other);
+    JS_FreeValue(ctx, writer);
+    JS_FreeValue(ctx, ns);
+    TJS_FreeRuntime(runtime);
+    close_test_fd(fds[0]);
+    close_test_fd(fds[1]);
+    close_test_fd(other_fds[0]);
+    close_test_fd(other_fds[1]);
+#ifndef _WIN32
+    CHECK_EQ(unlink(filename), 0);
+    CHECK_EQ(rmdir(scratch), 0);
+#endif
+}
+
+static void test_file_cancel_queued_read(void) {
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue ns = module(runtime);
+    uv_fs_t req;
+    int fd = uv_fs_mkstemp(NULL, &req, "asyncfs-cancel-read-XXXXXX", NULL);
+    CHECK_GE(fd, 0);
+    char *filename = js_strdup(ctx, req.path);
+    CHECK(filename);
+    uv_fs_req_cleanup(&req);
+    uv_buf_t buffer = uv_buf_init("data", 4);
+    CHECK_EQ(uv_fs_write(NULL, &req, fd, &buffer, 1, 0, NULL), 4);
+    uv_fs_req_cleanup(&req);
+    JSValue options = JS_NewObject(ctx);
+    CHECK_EQ(JS_SetPropertyStr(ctx, options, "closeOnClose",
+                               ASYNCFS_TEST_CLOSE_ON_CLOSE_SUPPORTED
+                                   ? JS_TRUE : JS_FALSE), 1);
+    JSValue create_args[] = { JS_NewInt32(ctx, fd), JS_UNDEFINED, options };
+    JSValue file = call(ctx, ns, "createFrom", countof(create_args), create_args);
+    JSValue other = call(ctx, ns, "createFrom", countof(create_args), create_args);
+    JS_FreeValue(ctx, options);
+    CHECK(!JS_IsException(file));
+    CHECK(!JS_IsException(other));
+
+    uv_sem_t started, release;
+    CHECK_EQ(uv_sem_init(&started, 0), 0);
+    CHECK_EQ(uv_sem_init(&release, 0), 0);
+    Blocker blockers[4];
+    unsigned completed = 0;
+    for (size_t index = 0; index < countof(blockers); index++) {
+        blockers[index].started = &started;
+        blockers[index].release = &release;
+        blockers[index].completed = &completed;
+        blockers[index].req.data = &blockers[index];
+        CHECK_EQ(uv_queue_work(&runtime->loop, &blockers[index].req,
+                               block_work, after_block), 0);
+    }
+    for (size_t index = 0; index < countof(blockers); index++) uv_sem_wait(&started);
+    JSValue bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"!", 1);
+    JSValue other_bytes = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)"?", 1);
+    JSValue read_args[] = { bytes, JS_NewInt32(ctx, 0) };
+    JSValue pending = call(ctx, file, "read", countof(read_args), read_args);
+    read_args[0] = other_bytes;
+    JSValue other_pending = call(ctx, other, "read", countof(read_args), read_args);
+    JSValue write_args[] = { other_bytes, JS_NewInt32(ctx, 4) };
+    JSValue writing = call(ctx, file, "write", countof(write_args), write_args);
+    JSValue stat = call(ctx, file, "stat", 0, NULL);
+    JSValue times[] = { JS_NewInt32(ctx, 42), JS_NewInt32(ctx, 0),
+                        JS_NewInt32(ctx, 43), JS_NewInt32(ctx, 0) };
+    JSValue utime = call(ctx, file, "utimeNs", countof(times), times);
+    JSValue result = call(ctx, file, "cancelRead", 0, NULL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    for (size_t index = 0; index < countof(blockers); index++) uv_sem_post(&release);
+    assert_rejection_before(runtime, pending, UV_ECANCELED);
+    result = await_result_before(runtime, other_pending, UINT64_C(3000000000));
+    int actual;
+    CHECK_EQ(JS_ToInt32(ctx, &actual, result), 0);
+    CHECK_EQ(actual, 1);
+    JS_FreeValue(ctx, result);
+    result = await_result_before(runtime, writing, UINT64_C(3000000000));
+    CHECK_EQ(JS_ToInt32(ctx, &actual, result), 0);
+    CHECK_EQ(actual, 1);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, await_result_before(runtime, stat, UINT64_C(3000000000)));
+    JS_FreeValue(ctx, await_result_before(runtime, utime, UINT64_C(3000000000)));
+    size_t length;
+    uint8_t *data = JS_GetUint8Array(ctx, &length, bytes);
+    CHECK(data && length == 1);
+    CHECK_EQ(data[0], '!');
+    data = JS_GetUint8Array(ctx, &length, other_bytes);
+    CHECK(data && length == 1);
+    CHECK_EQ(data[0], 'd');
+    result = call(ctx, other, "detach", 0, NULL);
+    int other_fd;
+    CHECK_EQ(JS_ToInt32(ctx, &other_fd, result), 0);
+    JS_FreeValue(ctx, result);
+    if (!ASYNCFS_TEST_CLOSE_ON_CLOSE_SUPPORTED) close_test_fd(other_fd);
+    JS_FreeValue(ctx, await_result_before(runtime, call(ctx, file, "close", 0, NULL),
+                                          UINT64_C(3000000000)));
+    JS_FreeValue(ctx, file);
+    JS_FreeValue(ctx, other);
+    JS_FreeValue(ctx, bytes);
+    JS_FreeValue(ctx, other_bytes);
+    JS_FreeValue(ctx, ns);
+    if (!ASYNCFS_TEST_CLOSE_ON_CLOSE_SUPPORTED) close_test_fd(fd);
+    CHECK_EQ(uv_fs_unlink(NULL, &req, filename, NULL), 0);
+    uv_fs_req_cleanup(&req);
+    js_free(ctx, filename);
+    TJS_FreeRuntime(runtime);
+    CHECK_EQ(completed, countof(blockers));
+    uv_sem_destroy(&started);
+    uv_sem_destroy(&release);
+}
+
 #ifndef _WIN32
 typedef struct {
     const char *path;
@@ -1111,6 +1381,9 @@ int main(void) {
     test_file_detach();
     test_file_pipe_pending_teardown(false);
     test_file_pipe_pending_teardown(true);
+    test_file_cancel_read(false);
+    test_file_cancel_read(true);
+    test_file_cancel_queued_read();
 #ifndef _WIN32
     test_close_on_close_reused_same_inode();
     test_file_pipe_io();

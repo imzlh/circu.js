@@ -80,6 +80,9 @@ declare namespace CModuleAsyncFS {
          */
         read(buffer: Uint8Array, position?: number): Promise<number | null>;
 
+        /** Cancel this handle's pending reads; await them before closing or detaching. */
+        cancelRead(): void;
+
         /**
          * Write data to the descriptor (async).
          * @param buffer Data to write

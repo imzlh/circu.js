@@ -130,6 +130,7 @@ typedef struct {
     JSValue path;
     bool closing;
     uint32_t pending;
+    uint64_t read_cancel_generation;
 } TJSFile;
 
 static void tjs_file_finalizer(JSRuntime *rt, JSValue val) {
@@ -302,6 +303,12 @@ typedef struct {
     _Atomic bool done;
     uv_file fd;
     int64_t position;
+    unsigned closing_handles;
+    bool thread_started;
+#ifdef _WIN32
+    uv_timer_t cancel_timer;
+    bool cancel_timer_initialized;
+#endif
 } TJSFileIOReq;
 
 typedef struct {
@@ -480,6 +487,7 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
     f->fd = fd;
     f->closing = false;
     f->pending = 0;
+    f->read_cancel_generation = 0;
 
     JS_SetOpaque(obj, f);
     return obj;
@@ -776,6 +784,10 @@ static void uv__fs_req_cb(uv_fs_t *req) {
         fr->file_pending = false;
     }
 
+    if (req->fs_type == UV_FS_READ &&
+        atomic_load_explicit(&fr->base.canceled, memory_order_acquire))
+        req->result = UV_ECANCELED;
+
     if (req->result < 0) {
         switch (req->fs_type) {
             case UV_FS_CLOSE:
@@ -959,12 +971,26 @@ skip:
     js_free(ctx, fr);
 }
 
+#ifdef _WIN32
+static void tjs_file_io_cancel_retry(uv_timer_t *timer) {
+    TJSFileIOReq *io = timer->data;
+    if (atomic_load_explicit(&io->done, memory_order_acquire)) {
+        uv_timer_stop(timer);
+        return;
+    }
+    (void) CancelSynchronousIo(io->thread);
+}
+#endif
+
 static void tjs_file_io_cancel(TJSAsyncFsReq *base) {
     TJSFileIOReq *io = container_of(base, TJSFileIOReq, fs.base);
     if (atomic_load_explicit(&io->done, memory_order_acquire))
         return;
 #ifdef _WIN32
     (void) CancelSynchronousIo(io->thread);
+    if (!uv_is_active((uv_handle_t *)&io->cancel_timer))
+        CHECK_EQ(uv_timer_start(&io->cancel_timer, tjs_file_io_cancel_retry,
+                                1, 1), 0);
 #else
     /* Deferred cancellation is confined to read/write cancellation points in
      * our own thread, never libuv's shared worker pool or a JS call. */
@@ -1021,7 +1047,24 @@ static void tjs_file_io_work(void *opaque) {
 
 static void tjs_file_io_close_cb(uv_handle_t *handle) {
     TJSFileIOReq *io = handle->data;
-    uv__fs_req_cb(&io->fs.req);
+    CHECK_GT(io->closing_handles, 0);
+    if (--io->closing_handles != 0) return;
+    if (io->thread_started)
+        uv__fs_req_cb(&io->fs.req);
+    else
+        js_free_rt(io->fs.base.trt->rt, io);
+}
+
+static void tjs_file_io_close_handles(TJSFileIOReq *io) {
+    io->closing_handles = 1;
+#ifdef _WIN32
+    if (io->cancel_timer_initialized) {
+        io->closing_handles++;
+        uv_timer_stop(&io->cancel_timer);
+        uv_close((uv_handle_t *)&io->cancel_timer, tjs_file_io_close_cb);
+    }
+#endif
+    uv_close((uv_handle_t *)&io->completion, tjs_file_io_close_cb);
 }
 
 static void tjs_file_io_complete(uv_async_t *handle) {
@@ -1029,12 +1072,7 @@ static void tjs_file_io_complete(uv_async_t *handle) {
     CHECK_EQ(uv_thread_join(&io->thread), 0);
     /* The request allocation embeds the async handle. Release it only from
      * close_cb, after the I/O thread and libuv are both finished with it. */
-    uv_close((uv_handle_t *)handle, tjs_file_io_close_cb);
-}
-
-static void tjs_file_io_start_failed(uv_handle_t *handle) {
-    TJSFileIOReq *io = handle->data;
-    js_free_rt(io->fs.base.trt->rt, io);
+    tjs_file_io_close_handles(io);
 }
 
 /* File functions */
@@ -1047,6 +1085,7 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
     if (!f) {
         return JS_EXCEPTION;
     }
+    uint64_t cancel_generation = f->read_cancel_generation;
 
     /* Convert position BEFORE getting buffer pointer (JS_ToInt64 can detach buffer) */
     int64_t pos = -1;
@@ -1077,6 +1116,14 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
 
     JSValue promise = tjs_filereq_init(ctx, fr, this_val, f);
     if (JS_IsException(promise)) {
+        tjs_fsreq_abort(ctx, fr);
+        return promise;
+    }
+    if (!magic && f->read_cancel_generation != cancel_generation) {
+        f->pending--;
+        fr->file_pending = false;
+        JSValue canceled = tjs_new_error(ctx, UV_ECANCELED);
+        TJS_RejectPromise(ctx, &fr->result, 1, &canceled);
         tjs_fsreq_abort(ctx, fr);
         return promise;
     }
@@ -1118,15 +1165,27 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
             return tjs_throw_errno(ctx, r);
         }
         io->completion.data = io;
+#ifdef _WIN32
+        r = uv_timer_init(tjs_get_loop(ctx), &io->cancel_timer);
+        if (r != 0) {
+            tjs_fsreq_release_js(ctx, fr);
+            tjs_file_io_close_handles(io);
+            JS_FreeValue(ctx, promise);
+            return tjs_throw_errno(ctx, r);
+        }
+        io->cancel_timer_initialized = true;
+        io->cancel_timer.data = io;
+#endif
         r = uv_thread_create(&io->thread, tjs_file_io_work, io);
         if (r != 0) {
             /* No worker exists, but the initialized handle still needs its
              * close callback before the embedded storage can be freed. */
             tjs_fsreq_release_js(ctx, fr);
-            uv_close((uv_handle_t *)&io->completion, tjs_file_io_start_failed);
+            tjs_file_io_close_handles(io);
             JS_FreeValue(ctx, promise);
             return tjs_throw_errno(ctx, r);
         }
+        io->thread_started = true;
         tjs_asyncfs_register(&fr->base, fr->base.trt, NULL);
         return promise;
     }
@@ -1150,6 +1209,28 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
 
     tjs_asyncfs_register(&fr->base, fr->base.trt, (uv_req_t *)&fr->req);
     return promise;
+}
+
+static JSValue tjs_file_cancel_read(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSFile *f = tjs_file_get_open(ctx, this_val);
+    if (!f) return JS_EXCEPTION;
+    f->read_cancel_generation++;
+
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    struct list_head *pos;
+    list_for_each(pos, &trt->asyncfs_requests) {
+        TJSAsyncFsReq *base = list_entry(pos, TJSAsyncFsReq, link);
+        if (base->req && base->req->type != UV_FS) continue;
+        TJSFsReq *fr = container_of(base, TJSFsReq, base);
+        if ((base->req ? fr->req.fs_type != UV_FS_READ : fr->rw.is_write) ||
+            !JS_IsStrictEqual(ctx, fr->obj, this_val)) continue;
+        atomic_store_explicit(&base->canceled, true, memory_order_release);
+        if (base->req)
+            (void) uv_cancel(base->req);
+        else
+            tjs_file_io_cancel(base);
+    }
+    return JS_UNDEFINED;
 }
 
 static JSValue tjs_file_close(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2990,6 +3071,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
 static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
     TJS_CFUNC_MAGIC_DEF("read", 2, tjs_file_rw, 0),
     TJS_CFUNC_MAGIC_DEF("write", 2, tjs_file_rw, 1),
+    TJS_CFUNC_DEF("cancelRead", 0, tjs_file_cancel_read),
     TJS_CFUNC_DEF("close", 0, tjs_file_close),
     TJS_CFUNC_DEF("fileno", 0, tjs_file_fileno),
     TJS_CFUNC_DEF("detach", 0, tjs_file_detach),
