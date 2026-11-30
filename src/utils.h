@@ -141,6 +141,9 @@ JSValue TJS_NewRejectedPromise(JSContext *ctx, int argc, JSValue *argv);
 /* Consumes js_malloc'd data on success and failure. */
 JSValue TJS_NewUint8Array(JSContext *ctx, uint8_t *data, size_t size);
 
+/* Accept libuv's NaN/Infinity sentinels; finite values must fit its native cast. */
+bool TJS_IsValidFileTime(double seconds);
+
 /* A capability hook may close an fd and reuse its numeric slot; pin with dup
  * and operate on the duplicate. */
 typedef struct TJSPinnedFd {

@@ -29,7 +29,6 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <errno.h>
-#include <math.h>
 #include <string.h>
 
 static inline int fs_errno2uv(int crt_err);
@@ -2692,58 +2691,21 @@ static JSValue tjs_syncfs_utimes(JSContext* ctx, JSValueConst this_val, int argc
 
     TJS_CAPABILITY(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "fs.utimes", path), JS_FreeCString(ctx, path));
 
-#ifdef _WIN32
-    WCHAR *wpath = utf8_to_wcs(path);
-    if (!wpath) { JS_FreeCString(ctx, path); return JS_ThrowOutOfMemory(ctx); }
-
-    HANDLE hFile = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
-    free(wpath);
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        JSValue err = tjs_throw_errno_path(ctx, uv_translate_sys_error(GetLastError()), path);
+    if (!TJS_IsValidFileTime(atime) || !TJS_IsValidFileTime(mtime)) {
         JS_FreeCString(ctx, path);
-        return err;
+        return JS_ThrowRangeError(ctx, "atime or mtime is outside the platform timestamp range");
     }
 
-    FILETIME ft_atime, ft_mtime;
-    ULARGE_INTEGER ul;
-
-    // Convert Unix timestamp (seconds since 1970) to Windows FILETIME (100ns since 1601)
-    ul.QuadPart = (ULONGLONG) ((atime + 11644473600.0) * 10000000.0);
-    ft_atime.dwLowDateTime = ul.LowPart;
-    ft_atime.dwHighDateTime = ul.HighPart;
-
-    ul.QuadPart = (ULONGLONG) ((mtime + 11644473600.0) * 10000000.0);
-    ft_mtime.dwLowDateTime = ul.LowPart;
-    ft_mtime.dwHighDateTime = ul.HighPart;
-
-    if (!SetFileTime(hFile, NULL, &ft_atime, &ft_mtime)) {
-        CloseHandle(hFile);
-        JSValue err = tjs_throw_errno_path(ctx, uv_translate_sys_error(GetLastError()), path);
-        JS_FreeCString(ctx, path);
-        return err;
-    }
-
-    CloseHandle(hFile);
-    JS_FreeCString(ctx, path);
-#else
-    struct timeval times[2];
-    times[0].tv_sec = (time_t) floor(atime);
-    times[0].tv_usec = (suseconds_t) ((atime - times[0].tv_sec) * 1000000);
-    times[1].tv_sec = (time_t) floor(mtime);
-    times[1].tv_usec = (suseconds_t) ((mtime - times[1].tv_sec) * 1000000);
-
-    int ret = utimes(path, times);
+    uv_fs_t req;
+    int ret = uv_fs_utime(NULL, &req, path, atime, mtime, NULL);
+    uv_fs_req_cleanup(&req);
 
     if (ret < 0) {
-        JSValue err = tjs_throw_errno_path(ctx, fs_errno2uv(errno), path);
+        JSValue err = tjs_throw_errno_path(ctx, ret, path);
         JS_FreeCString(ctx, path);
         return err;
     }
     JS_FreeCString(ctx, path);
-#endif
 
     return JS_UNDEFINED;
 }
@@ -2766,37 +2728,18 @@ static JSValue tjs_syncfs_futimes(JSContext* ctx, JSValueConst this_val, int arg
     TJSSyncFsFdPin pin = { fd, 0, false };
     TJS_CAPABILITY_GUARDED(pin = tjs_syncfs_pin_fd(fd), tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "fs.futimes", NULL), tjs_syncfs_unpin_fd(&pin), TJS_SYNCFS_REVALIDATE_PIN(pin, fd));
 
-#ifdef _WIN32
-    HANDLE hFile = fs_win_handle_from_fd(fd);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        return tjs_syncfs_throw_pinned_uv(ctx, &pin, UV_EBADF);
+    if (!TJS_IsValidFileTime(atime) || !TJS_IsValidFileTime(mtime)) {
+        tjs_syncfs_unpin_fd(&pin);
+        return JS_ThrowRangeError(ctx, "atime or mtime is outside the platform timestamp range");
     }
 
-    FILETIME ft_atime, ft_mtime;
-    ULARGE_INTEGER ul;
+    uv_fs_t req;
+    int ret = uv_fs_futime(NULL, &req, fd, atime, mtime, NULL);
+    uv_fs_req_cleanup(&req);
 
-    ul.QuadPart = (ULONGLONG) ((atime + 11644473600.0) * 10000000.0);
-    ft_atime.dwLowDateTime = ul.LowPart;
-    ft_atime.dwHighDateTime = ul.HighPart;
-
-    ul.QuadPart = (ULONGLONG) ((mtime + 11644473600.0) * 10000000.0);
-    ft_mtime.dwLowDateTime = ul.LowPart;
-    ft_mtime.dwHighDateTime = ul.HighPart;
-
-    if (!SetFileTime(hFile, NULL, &ft_atime, &ft_mtime)) {
-        return tjs_syncfs_throw_pinned_win32(ctx, &pin, GetLastError());
+    if (ret < 0) {
+        return tjs_syncfs_throw_pinned_uv(ctx, &pin, ret);
     }
-#else
-    struct timeval times[2];
-    times[0].tv_sec = (time_t) floor(atime);
-    times[0].tv_usec = (suseconds_t) ((atime - times[0].tv_sec) * 1000000);
-    times[1].tv_sec = (time_t) floor(mtime);
-    times[1].tv_usec = (suseconds_t) ((mtime - times[1].tv_sec) * 1000000);
-
-    if (futimes(fd, times) < 0) {
-        return tjs_syncfs_throw_pinned_errno(ctx, &pin);
-    }
-#endif
 
     tjs_syncfs_unpin_fd(&pin);
     return JS_UNDEFINED;

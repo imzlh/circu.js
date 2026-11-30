@@ -389,11 +389,80 @@ await test('fs.copy rejects a directory source without changing an existing dest
     fs.unlink(dst);
 });
 
-await test('fs.utimes - negative fractional time', () => {
+await test('filesystem timestamps preserve fractions and now/omit, and reject native overflow', async () => {
     const f = TEST_DIR + '/utimes_neg.txt';
-    fs.writeFile(f, encode('x'));
-    fs.utimes(f, -1.5, -1.5);
-    fs.unlink(f);
+    const fd = fs.open(f, 'w+', 0o644);
+    const file = asyncfs.createFrom(fd);
+    try {
+        for (const target of [
+            { units: 1, set: (atime, mtime) => fs.utimes(f, atime, mtime) },
+            { units: 1, set: (atime, mtime) => fs.futimes(fd, atime, mtime) },
+            { units: 1000, set: (atime, mtime) => asyncfs.utime(f, atime, mtime) },
+            { units: 1000, set: (atime, mtime) => asyncfs.lutime(f, atime, mtime) },
+            { units: 1000, set: (atime, mtime) => file.utime(atime, mtime) },
+        ]) {
+            const { set, units } = target;
+            await set(-1.5 * units, -1.25 * units);
+            let stats = fs.fstat(fd);
+            assertEquals(stats.atim.getTime(), -1500, 'negative atime must retain its fraction');
+            assertEquals(stats.mtim.getTime(), -1250, 'negative mtime must retain its fraction');
+
+            await set(946684800.125 * units, 946684802.5 * units);
+            stats = fs.fstat(fd);
+            const atime = stats.atim.getTime();
+            const mtime = stats.mtim.getTime();
+            assertEquals(atime, 946684800125);
+            assertEquals(mtime, 946684802500);
+            await set(NaN, NaN);
+            stats = fs.fstat(fd);
+            assertEquals(stats.atim.getTime(), atime, 'NaN must preserve atime');
+            assertEquals(stats.mtim.getTime(), mtime, 'NaN must preserve mtime');
+
+            for (const now of [Infinity, -Infinity]) {
+                const previousAtime = stats.atim.getTime();
+                let before = Date.now();
+                await set(NaN, now);
+                stats = fs.fstat(fd);
+                const currentMtime = stats.mtim.getTime();
+                assertEquals(stats.atim.getTime(), previousAtime, 'updating mtime must preserve atime');
+                assert(currentMtime >= before - 2000 && currentMtime <= Date.now() + 2000,
+                    'either infinity must set mtime to the current time');
+
+                before = Date.now();
+                await set(now, NaN);
+                stats = fs.fstat(fd);
+                const currentAtime = stats.atim.getTime();
+                assert(currentAtime >= before - 2000 && currentAtime <= Date.now() + 2000,
+                    'either infinity must set atime to the current time');
+                assertEquals(stats.mtim.getTime(), currentMtime, 'updating atime must preserve mtime');
+            }
+
+            await set(946684800 * units, 946684802 * units);
+            const before = fs.fstat(fd);
+            for (const value of [Number.MAX_VALUE, -Number.MAX_VALUE, 2 ** 63 * units, -(2 ** 64) * units]) {
+                for (const invalidAtime of [true, false]) {
+                    const order = [];
+                    const atime = { valueOf() { order.push('atime'); return invalidAtime ? value : 946684800 * units; } };
+                    const mtime = { valueOf() { order.push('mtime'); return invalidAtime ? 946684802 * units : value; } };
+                    let error;
+                    try {
+                        await set(atime, mtime);
+                    } catch (cause) {
+                        error = cause;
+                    }
+                    assert(error instanceof RangeError, 'out-of-range finite times must throw RangeError');
+                    assertEquals(order.join(','), 'atime,mtime', 'both timestamps must be coerced in order');
+                    const after = fs.fstat(fd);
+                    assertEquals(after.atim.getTime(), before.atim.getTime(), 'rejection must preserve atime');
+                    assertEquals(after.mtim.getTime(), before.mtim.getTime(), 'rejection must preserve mtime');
+                }
+            }
+        }
+    } finally {
+        await file.close();
+        fs.close(fd);
+        fs.unlink(f);
+    }
 });
 
 // Cleanup

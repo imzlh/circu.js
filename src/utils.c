@@ -37,6 +37,9 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -481,6 +484,22 @@ JSValue TJS_NewUint8Array(JSContext *ctx, uint8_t *data, size_t size) {
     JSValue array = JS_NewTypedArray(ctx, 1, &buffer, JS_TYPED_ARRAY_UINT8);
     JS_FreeValue(ctx, buffer);
     return array;
+}
+
+bool TJS_IsValidFileTime(double seconds) {
+    if (!isfinite(seconds)) return true;
+
+#ifdef _WIN32
+    /* Match libuv's double-to-int64_t FILETIME conversion before it casts. */
+    double ticks = seconds * 10000000.0 + 116444736000000000.0;
+    double limit = ldexp(1.0, 63);
+    return ticks >= -limit && ticks < limit;
+#else
+    bool is_signed = (time_t) -1 < (time_t) 0;
+    double limit = ldexp(1.0, sizeof(time_t) * CHAR_BIT - is_signed);
+    double integral = floor(seconds);
+    return integral >= (is_signed ? -limit : 0.0) && integral < limit;
+#endif
 }
 
 TJSPinnedFd TJS_PinFd(int fd) {

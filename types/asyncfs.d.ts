@@ -113,7 +113,7 @@ declare namespace CModuleAsyncFS {
         /** Change file owner and group */
         chown(uid: number, gid: number): Promise<void>;
 
-        /** Change file access and modification times in milliseconds since epoch */
+        /** Change timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
         utime(atime: number, mtime: number): Promise<void>;
 
         /** File path when one was passed during creation. */
@@ -286,10 +286,10 @@ declare namespace CModuleAsyncFS {
     /** Change symlink itself owner and group (async) */
     export function lchown(path: string, uid: number, gid: number): Promise<void>;
 
-    /** Change file timestamps in milliseconds since epoch (async) */
+    /** Change timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
     export function utime(path: string, atime: number, mtime: number): Promise<void>;
 
-    /** Change symlink itself timestamps in milliseconds since epoch (async) */
+    /** Change symlink timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
     export function lutime(path: string, atime: number, mtime: number): Promise<void>;
 
     /* ==================== Filesystem Information ==================== */

@@ -1396,6 +1396,12 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
 
     TJS_CAPABILITY_REVALIDATE(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE | TJS_CAP_FLAG_ASYNC, "asyncfs.file.utime", NULL), (void)0, do { f = tjs_file_get_open(ctx, this_val); if (!f) return (JS_EXCEPTION); } while (0));
 
+    atime /= 1000;
+    mtime /= 1000;
+    if (!TJS_IsValidFileTime(atime) || !TJS_IsValidFileTime(mtime)) {
+        return JS_ThrowRangeError(ctx, "atime or mtime is outside the platform timestamp range");
+    }
+
     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
     if (!fr) {
         return JS_EXCEPTION;
@@ -1406,8 +1412,7 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
         tjs_fsreq_abort(ctx, fr);
         return promise;
     }
-    /* Date.getTime is in ms, convert to seconds. */
-    int r = uv_fs_futime(tjs_get_loop(ctx), &fr->req, f->fd, atime / 1000, mtime / 1000, uv__fs_req_cb);
+    int r = uv_fs_futime(tjs_get_loop(ctx), &fr->req, f->fd, atime, mtime, uv__fs_req_cb);
     if (r != 0) {
         tjs_fsreq_cleanup_immediate(ctx, fr);
         JS_FreeValue(ctx, promise);
@@ -2645,6 +2650,13 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
 
     TJS_CAPABILITY(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE | TJS_CAP_FLAG_ASYNC, magic ? "asyncfs.lutime" : "asyncfs.utime", path), JS_FreeCString(ctx, path));
 
+    atime /= 1000;
+    mtime /= 1000;
+    if (!TJS_IsValidFileTime(atime) || !TJS_IsValidFileTime(mtime)) {
+        JS_FreeCString(ctx, path);
+        return JS_ThrowRangeError(ctx, "atime or mtime is outside the platform timestamp range");
+    }
+
     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
     if (!fr) {
         JS_FreeCString(ctx, path);
@@ -2657,9 +2669,8 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
         JS_FreeCString(ctx, path);
         return promise;
     }
-    /* Date.getTime is in ms, convert to seconds. */
     int r = (magic == 1 ? uv_fs_lutime
-                        : uv_fs_utime)(tjs_get_loop(ctx), &fr->req, path, atime / 1000, mtime / 1000, uv__fs_req_cb);
+                        : uv_fs_utime)(tjs_get_loop(ctx), &fr->req, path, atime, mtime, uv__fs_req_cb);
     if (r != 0) {
         tjs_fsreq_cleanup_immediate(ctx, fr);
         JS_FreeValue(ctx, promise);

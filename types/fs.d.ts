@@ -512,20 +512,24 @@ declare namespace CModuleFS {
     // ============================================================================
 
     /**
-     * Change file access and modification times
+     * Change file access and modification times.
+     * NaN preserves a timestamp; either infinity sets it to the current time.
      * @param path - File path
      * @param atime - Access time in seconds since epoch
      * @param mtime - Modification time in seconds since epoch
+     * @throws RangeError for finite timestamps outside the platform's native range
      * @throws Error if utimes fails
      */
     export function utimes(path: string, atime: number, mtime: number): void;
 
     /**
-     * Change file access and modification times by fd
+     * Change file access and modification times by fd.
+     * NaN preserves a timestamp; either infinity sets it to the current time.
      * @param fd - File descriptor
      * @param atime - Access time in seconds since epoch
      * @param mtime - Modification time in seconds since epoch
-     * @throws Error if utimes fails
+     * @throws RangeError for finite timestamps outside the platform's native range
+     * @throws Error if futimes fails
      */
     export function futimes(fd: number, atime: number, mtime: number): void;
 
