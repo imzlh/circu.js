@@ -314,6 +314,18 @@ typedef struct {
     TJSPromise result;
 } TJSReadFileReq;
 
+typedef struct {
+    TJSAsyncFsReq base;
+    uv_work_t req;
+    JSContext *ctx;
+    JSValue obj;
+    TJSPromise result;
+    TJSFileTime times[2];
+    char *path;
+    uv_file fd;
+    int status;
+} TJSUtimeReq;
+
 static void tjs_fsreq_release_js(JSContext *ctx, TJSFsReq *fr) {
     if (fr->file_pending) {
         TJSFile *f = JS_GetOpaque(fr->obj,
@@ -1424,6 +1436,97 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
 
     tjs_asyncfs_register(&fr->base, fr->base.trt, (uv_req_t *)&fr->req);
     return promise;
+}
+
+static void tjs_utime_work(uv_work_t *req) {
+    TJSUtimeReq *fr = req->data;
+    if (atomic_load_explicit(&fr->base.canceled, memory_order_acquire)) {
+        fr->status = UV_ECANCELED;
+        return;
+    }
+    fr->status = fr->path ? TJS_Utime(fr->path, fr->times)
+                          : TJS_Futime(fr->fd, fr->times);
+}
+
+static void tjs_utime_release_file(TJSUtimeReq *fr) {
+    if (JS_IsUndefined(fr->obj)) return;
+    TJSFile *f = JS_GetOpaque(fr->obj, tjs_file_class_id);
+    CHECK_NOT_NULL(f);
+    CHECK_GT(f->pending, 0);
+    f->pending--;
+}
+
+static void tjs_utime_free(TJSUtimeReq *fr) {
+    JSRuntime *rt = fr->base.trt->rt;
+    JS_FreeValueRT(rt, fr->obj);
+    TJS_FreePromiseRT(rt, &fr->result);
+    js_free_rt(rt, fr->path);
+    js_free_rt(rt, fr);
+}
+
+static void tjs_utime_after_work(uv_work_t *req, int status) {
+    TJSUtimeReq *fr = req->data;
+    tjs_asyncfs_unregister(&fr->base);
+    tjs_utime_release_file(fr);
+    if (!fr->base.trt->freeing) {
+        if (status == 0) status = fr->status;
+        JSValue arg = status < 0
+            ? tjs_new_error_path(fr->ctx, status, fr->path)
+            : JS_UNDEFINED;
+        TJS_SettlePromise(fr->ctx, &fr->result, status < 0, 1, &arg);
+    }
+    tjs_utime_free(fr);
+}
+
+static JSValue tjs_utime_queue(JSContext *ctx, JSValue obj, TJSFile *f,
+                                const char *path, const TJSFileTime times[2]) {
+    TJSUtimeReq *fr = js_mallocz(ctx, sizeof(*fr));
+    if (!fr) return JS_EXCEPTION;
+    fr->ctx = ctx;
+    fr->base.trt = TJS_GetRuntime(ctx);
+    atomic_init(&fr->base.canceled, false);
+    fr->obj = JS_DupValue(ctx, obj);
+    fr->fd = f ? f->fd : -1;
+    memcpy(fr->times, times, sizeof(fr->times));
+    TJS_ClearPromise(ctx, &fr->result);
+    if (path) {
+        fr->path = js_strdup(ctx, path);
+        if (!fr->path) {
+            tjs_utime_free(fr);
+            return JS_EXCEPTION;
+        }
+    }
+    if (f) f->pending++;
+    JSValue promise = TJS_InitPromise(ctx, &fr->result);
+    if (JS_IsException(promise)) {
+        tjs_utime_release_file(fr);
+        tjs_utime_free(fr);
+        return promise;
+    }
+    fr->req.data = fr;
+    int status = uv_queue_work(tjs_get_loop(ctx), &fr->req,
+                               tjs_utime_work, tjs_utime_after_work);
+    if (status < 0) {
+        tjs_utime_release_file(fr);
+        JSValue error = tjs_throw_errno_path(ctx, status, path);
+        JS_FreeValue(ctx, promise);
+        tjs_utime_free(fr);
+        return error;
+    }
+    tjs_asyncfs_register(&fr->base, fr->base.trt, (uv_req_t *)&fr->req);
+    return promise;
+}
+
+static JSValue tjs_file_utime_ns(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 4) return JS_ThrowTypeError(ctx, "expected seconds and nanoseconds for both timestamps");
+    TJSFileTime times[2];
+    if (TJS_ToFileTime(ctx, &times[0], argv[0], argv[1]) < 0 ||
+        TJS_ToFileTime(ctx, &times[1], argv[2], argv[3]) < 0)
+        return JS_EXCEPTION;
+    TJSFile *f = tjs_file_get_open(ctx, this_val);
+    if (!f) return JS_EXCEPTION;
+    TJS_CAPABILITY_REVALIDATE(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE | TJS_CAP_FLAG_ASYNC, "asyncfs.file.utimeNs", NULL), (void)0, do { f = tjs_file_get_open(ctx, this_val); if (!f) return JS_EXCEPTION; } while (0));
+    return tjs_utime_queue(ctx, this_val, f, NULL, times);
 }
 
 static JSValue tjs_file_fileno(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2684,6 +2787,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
     return promise;
 }
 
+static JSValue tjs_fs_utime_ns(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 5 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(ctx, "expected path and seconds and nanoseconds for both timestamps");
+    TJSFileTime times[2];
+    if (TJS_ToFileTime(ctx, &times[0], argv[1], argv[2]) < 0 ||
+        TJS_ToFileTime(ctx, &times[1], argv[3], argv[4]) < 0)
+        return JS_EXCEPTION;
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) return JS_EXCEPTION;
+    TJS_CAPABILITY(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE | TJS_CAP_FLAG_ASYNC, "asyncfs.utimeNs", path), JS_FreeCString(ctx, path));
+    JSValue promise = tjs_utime_queue(ctx, JS_UNDEFINED, NULL, path, times);
+    JS_FreeCString(ctx, path);
+    return promise;
+}
+
 static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc < 1 || !JS_IsString(argv[0])) {
         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
@@ -2881,6 +2999,7 @@ static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
     TJS_CFUNC_DEF("chmod", 1, tjs_file_chmod),
     TJS_CFUNC_DEF("chown", 2, tjs_file_chown),
     TJS_CFUNC_DEF("utime", 2, tjs_file_utime),
+    TJS_CFUNC_DEF("utimeNs", 4, tjs_file_utime_ns),
     TJS_CGETSET_DEF("path", tjs_file_path_get, NULL),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "FileHandle", JS_PROP_C_W_E),
 };
@@ -2941,6 +3060,7 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
     TJS_CFUNC_DEF("chmod", 2, tjs_fs_chmod),
     TJS_CFUNC_MAGIC_DEF("utime", 3, tjs_fs_xutime, 0),
     TJS_CFUNC_MAGIC_DEF("lutime", 3, tjs_fs_xutime, 1),
+    TJS_CFUNC_DEF("utimeNs", 5, tjs_fs_utime_ns),
     TJS_CFUNC_DEF("readLink", 1, tjs_fs_readlink),
     TJS_CFUNC_DEF("link", 2, tjs_fs_link),
     TJS_CFUNC_DEF("symlink", 3, tjs_fs_symlink),

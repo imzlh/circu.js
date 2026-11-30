@@ -2745,6 +2745,34 @@ static JSValue tjs_syncfs_futimes(JSContext* ctx, JSValueConst this_val, int arg
     return JS_UNDEFINED;
 }
 
+static JSValue tjs_syncfs_utimes_ns(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv, int magic) {
+    if (argc < 5)
+        return JS_ThrowTypeError(ctx, "expected path or fd and seconds and nanoseconds for both timestamps");
+    TJSFileTime times[2];
+    if (TJS_ToFileTime(ctx, &times[0], argv[1], argv[2]) < 0 ||
+        TJS_ToFileTime(ctx, &times[1], argv[3], argv[4]) < 0)
+        return JS_EXCEPTION;
+    if (magic) {
+        int32_t fd;
+        if (JS_ToInt32(ctx, &fd, argv[0]) < 0) return JS_EXCEPTION;
+        TJSSyncFsFdPin pin = { fd, 0, false };
+        TJS_CAPABILITY_GUARDED(pin = tjs_syncfs_pin_fd(fd), tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "fs.futimesNs", NULL), tjs_syncfs_unpin_fd(&pin), TJS_SYNCFS_REVALIDATE_PIN(pin, fd));
+        int status = TJS_Futime(fd, times);
+        if (status < 0) return tjs_syncfs_throw_pinned_uv(ctx, &pin, status);
+        tjs_syncfs_unpin_fd(&pin);
+    } else {
+        const char *path = JS_ToCString(ctx, argv[0]);
+        if (!path) return JS_EXCEPTION;
+        TJS_CAPABILITY(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "fs.utimesNs", path), JS_FreeCString(ctx, path));
+        int status = TJS_Utime(path, times);
+        JSValue result = status < 0 ? tjs_throw_errno_path(ctx, status, path) : JS_UNDEFINED;
+        JS_FreeCString(ctx, path);
+        return result;
+    }
+    return JS_UNDEFINED;
+}
+
 /* access() - check file accessibility */
 static JSValue tjs_syncfs_access(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     const char* path;
@@ -2837,6 +2865,8 @@ static const JSCFunctionListEntry tjs_syncfs_funcs[] = {
     /* Time manipulation */
     JS_CFUNC_DEF("utimes", 3, tjs_syncfs_utimes),
     JS_CFUNC_DEF("futimes", 3, tjs_syncfs_futimes),
+    JS_CFUNC_MAGIC_DEF("utimesNs", 5, tjs_syncfs_utimes_ns, 0),
+    JS_CFUNC_MAGIC_DEF("futimesNs", 5, tjs_syncfs_utimes_ns, 1),
 
     /* Access checks */
     JS_CFUNC_DEF("access", 2, tjs_syncfs_access),

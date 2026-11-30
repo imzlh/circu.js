@@ -116,6 +116,9 @@ declare namespace CModuleAsyncFS {
         /** Change timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
         utime(atime: number, mtime: number): Promise<void>;
 
+        /** Change timestamps using integer seconds and non-negative nanoseconds. */
+        utimeNs(atimeSeconds: number, atimeNanoseconds: number, mtimeSeconds: number, mtimeNanoseconds: number): Promise<void>;
+
         /** File path when one was passed during creation. */
         readonly path: string | undefined;
 
@@ -288,6 +291,9 @@ declare namespace CModuleAsyncFS {
 
     /** Change timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
     export function utime(path: string, atime: number, mtime: number): Promise<void>;
+
+    /** Change timestamps using integer seconds and non-negative nanoseconds. */
+    export function utimeNs(path: string, atimeSeconds: number, atimeNanoseconds: number, mtimeSeconds: number, mtimeNanoseconds: number): Promise<void>;
 
     /** Change symlink timestamps in milliseconds since epoch; NaN preserves a time, ±Infinity uses now. */
     export function lutime(path: string, atime: number, mtime: number): Promise<void>;

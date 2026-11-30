@@ -533,6 +533,12 @@ declare namespace CModuleFS {
      */
     export function futimes(fd: number, atime: number, mtime: number): void;
 
+    /** Change timestamps using integer seconds and non-negative nanoseconds. */
+    export function utimesNs(path: string, atimeSeconds: number, atimeNanoseconds: number, mtimeSeconds: number, mtimeNanoseconds: number): void;
+
+    /** Change fd timestamps using integer seconds and non-negative nanoseconds. */
+    export function futimesNs(fd: number, atimeSeconds: number, atimeNanoseconds: number, mtimeSeconds: number, mtimeNanoseconds: number): void;
+
     // ============================================================================
     // Access Checks
     // ============================================================================

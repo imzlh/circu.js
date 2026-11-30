@@ -144,6 +144,16 @@ JSValue TJS_NewUint8Array(JSContext *ctx, uint8_t *data, size_t size);
 /* Accept libuv's NaN/Infinity sentinels; finite values must fit its native cast. */
 bool TJS_IsValidFileTime(double seconds);
 
+typedef struct {
+    int64_t seconds;
+    int32_t nanoseconds;
+} TJSFileTime;
+
+int TJS_ToFileTime(JSContext *ctx, TJSFileTime *result,
+                   JSValueConst seconds, JSValueConst nanoseconds);
+int TJS_Utime(const char *path, const TJSFileTime times[2]);
+int TJS_Futime(uv_file fd, const TJSFileTime times[2]);
+
 /* A capability hook may close an fd and reuse its numeric slot; pin with dup
  * and operate on the duplicate. */
 typedef struct TJSPinnedFd {

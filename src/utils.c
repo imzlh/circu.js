@@ -40,6 +40,7 @@
 #include <limits.h>
 #include <math.h>
 #include <time.h>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -499,6 +500,105 @@ bool TJS_IsValidFileTime(double seconds) {
     double limit = ldexp(1.0, sizeof(time_t) * CHAR_BIT - is_signed);
     double integral = floor(seconds);
     return integral >= (is_signed ? -limit : 0.0) && integral < limit;
+#endif
+}
+
+#ifdef _WIN32
+#define TJS_FILETIME_EPOCH_SECONDS INT64_C(11644473600)
+#define TJS_FILETIME_TICKS_PER_SECOND INT64_C(10000000)
+#endif
+
+int TJS_ToFileTime(JSContext *ctx, TJSFileTime *result,
+                   JSValueConst seconds, JSValueConst nanoseconds) {
+    double sec, nsec;
+    if (JS_ToFloat64(ctx, &sec, seconds) < 0 ||
+        JS_ToFloat64(ctx, &nsec, nanoseconds) < 0) {
+        return -1;
+    }
+
+    if (!isfinite(sec) || !isfinite(nsec) ||
+        trunc(sec) != sec || trunc(nsec) != nsec ||
+        nsec < 0 || nsec >= 1000000000.0) {
+        JS_ThrowRangeError(ctx, "file time requires integer seconds and nanoseconds in [0, 1000000000)");
+        return -1;
+    }
+
+#ifdef _WIN32
+    double maximum_seconds = INT64_MAX / TJS_FILETIME_TICKS_PER_SECOND - TJS_FILETIME_EPOCH_SECONDS;
+    double maximum_nanoseconds = (INT64_MAX % TJS_FILETIME_TICKS_PER_SECOND + 1) * 100;
+    if (sec < -(double) TJS_FILETIME_EPOCH_SECONDS || sec > maximum_seconds ||
+        (sec == maximum_seconds && nsec >= maximum_nanoseconds)) {
+#else
+    bool is_signed = (time_t) -1 < (time_t) 0;
+    unsigned bits = sizeof(time_t) * CHAR_BIT - is_signed;
+    double limit = ldexp(1.0, bits < 63 ? bits : 63);
+    if (sec < (is_signed ? -limit : 0.0) || sec >= limit) {
+#endif
+        JS_ThrowRangeError(ctx, "file time is outside the platform timestamp range");
+        return -1;
+    }
+
+    result->seconds = (int64_t) sec;
+    result->nanoseconds = (int32_t) nsec;
+    return 0;
+}
+
+#ifdef _WIN32
+static int tjs_set_file_times(HANDLE handle, const TJSFileTime times[2]) {
+    FILETIME file_times[2];
+    for (size_t index = 0; index < 2; index++) {
+        int64_t ticks = (times[index].seconds + TJS_FILETIME_EPOCH_SECONDS) * TJS_FILETIME_TICKS_PER_SECOND +
+                        times[index].nanoseconds / 100;
+        file_times[index].dwLowDateTime = (DWORD) ticks;
+        file_times[index].dwHighDateTime = (DWORD) ((uint64_t) ticks >> 32);
+    }
+    if (!SetFileTime(handle, NULL, &file_times[0], &file_times[1])) {
+        return uv_translate_sys_error(GetLastError());
+    }
+    return 0;
+}
+#endif
+
+int TJS_Utime(const char *path, const TJSFileTime times[2]) {
+#ifdef _WIN32
+    ssize_t length = uv_wtf8_length_as_utf16(path);
+    if (length < 0) return UV_EINVAL;
+    WCHAR *wide_path = malloc((size_t) length * sizeof(*wide_path));
+    if (!wide_path) return UV_ENOMEM;
+    uv_wtf8_to_utf16(path, (uint16_t *) wide_path, (size_t) length);
+    HANDLE handle = CreateFileW(wide_path, FILE_WRITE_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD error = GetLastError();
+    free(wide_path);
+    if (handle == INVALID_HANDLE_VALUE) return uv_translate_sys_error(error);
+    int result = tjs_set_file_times(handle, times);
+    CloseHandle(handle);
+    return result;
+#else
+    struct timespec stamps[2] = {
+        { (time_t) times[0].seconds, times[0].nanoseconds },
+        { (time_t) times[1].seconds, times[1].nanoseconds },
+    };
+    if (utimensat(AT_FDCWD, path, stamps, 0) < 0) {
+        return uv_translate_sys_error(errno);
+    }
+    return 0;
+#endif
+}
+
+int TJS_Futime(uv_file fd, const TJSFileTime times[2]) {
+#ifdef _WIN32
+    HANDLE handle = uv_get_osfhandle(fd);
+    if (handle == INVALID_HANDLE_VALUE) return UV_EBADF;
+    return tjs_set_file_times(handle, times);
+#else
+    struct timespec stamps[2] = {
+        { (time_t) times[0].seconds, times[0].nanoseconds },
+        { (time_t) times[1].seconds, times[1].nanoseconds },
+    };
+    if (futimens(fd, stamps) < 0) return uv_translate_sys_error(errno);
+    return 0;
 #endif
 }
 
