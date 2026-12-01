@@ -34,6 +34,18 @@ await test('sqlite3 constants', () => {
     assertEquals(typeof sqlite3.O_MEMORY, 'number', 'O_MEMORY should be defined');
 });
 
+await test('sqlite3.loadExtension - optional entrypoint is safe when omitted', () => {
+    const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+    if (typeof db.loadExtension === 'function') {
+        try {
+            db.loadExtension('/cno-cli-test-extension-does-not-exist');
+        } catch (error) {
+            assert(error instanceof Error, 'loadExtension should report a normal error');
+        }
+    }
+    db.close();
+});
+
 // ========== SQL Execution ==========
 await test('sqlite3.exec - basic SQL execution', () => {
     const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);

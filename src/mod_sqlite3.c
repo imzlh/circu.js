@@ -298,10 +298,13 @@ static JSValue tjs_sqlite3_load_extension(JSContext *ctx, JSValue this_val, int 
     if (!zFile) {
         return JS_EXCEPTION;
     }
-    const char *zProc = JS_IsUndefined(argv[1]) ? NULL : JS_ToCString(ctx, argv[1]);
-    if (!JS_IsUndefined(argv[1]) && !zProc) {
-        JS_FreeCString(ctx, zFile);
-        return JS_EXCEPTION;
+    const char *zProc = NULL;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        zProc = JS_ToCString(ctx, argv[1]);
+        if (!zProc) {
+            JS_FreeCString(ctx, zFile);
+            return JS_EXCEPTION;
+        }
     }
 
     // zProc can be 0, it means "sqlite, do your best to quess it"
