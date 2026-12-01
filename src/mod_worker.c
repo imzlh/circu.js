@@ -1172,7 +1172,7 @@ static void worker_stop_locked(TJSWorker *w) {
     uv_mutex_lock(&w->lock);
     if (!w->stop_requested) {
         w->stop_requested = true;
-        if (w->wrt) TJS_Stop(w->wrt);
+        if (w->wrt) tjs__request_worker_termination(w->wrt);
     }
     uv_mutex_unlock(&w->lock);
 }

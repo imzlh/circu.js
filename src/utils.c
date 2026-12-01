@@ -280,9 +280,7 @@ void tjs__dispatch_event2(JSContext *ctx, TJSEvents ev, JSValue data) {
 void tjs__stop_uncatchable_error(JSContext *ctx, JSValueConst error) {
     TJSRuntime *trt = TJS_GetRuntime(ctx);
     CHECK_NOT_NULL(trt);
-    bool stopping_worker = trt->is_worker &&
-        atomic_load_explicit(&trt->jobs.stop_pending, memory_order_acquire);
-    if (!trt->explicit_exit && !stopping_worker) {
+    if (!trt->explicit_exit && !tjs__is_worker_stopping(trt)) {
         tjs_dump_error(ctx, error);
         trt->exit_code = 1;
     }

@@ -418,10 +418,15 @@ App* TJS_NewApp(TJSRuntime* trt) {
 
 static void tjs__script_boundary_hook(JSRuntime* rt, void* opaque);
 
+bool tjs__is_worker_stopping(TJSRuntime* qrt) {
+    return qrt->is_worker &&
+        (atomic_load_explicit(&qrt->termination_requested, memory_order_acquire) ||
+         atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire));
+}
+
 static int tjs__worker_interrupt_handler(JSContext* ctx, void* opaque) {
-    TJSRuntime* qrt = opaque;
     (void) ctx;
-    return atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire);
+    return tjs__is_worker_stopping(opaque);
 }
 
 TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
@@ -430,6 +435,7 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     if (!qrt)
         return NULL;
     atomic_init(&qrt->jobs.stop_pending, false);
+    atomic_init(&qrt->termination_requested, false);
 
     memcpy(&qrt->options, options, sizeof(*options));
 
@@ -1200,6 +1206,13 @@ void TJS_Stop(TJSRuntime* qrt) {
     /* Only uv_async_send is thread-safe; JS dispatch is deferred to uv__stop
      * which runs inside the target runtime's own event loop thread. */
     uv_async_send(&qrt->stop);
+}
+
+void tjs__request_worker_termination(TJSRuntime* qrt) {
+    CHECK_NOT_NULL(qrt);
+    CHECK(qrt->is_worker);
+    atomic_store_explicit(&qrt->termination_requested, true, memory_order_release);
+    TJS_Stop(qrt);
 }
 
 uv_loop_t* TJS_GetLoop(TJSRuntime* qrt) {

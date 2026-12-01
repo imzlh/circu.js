@@ -106,6 +106,7 @@ struct TJSRuntime {
     uv_async_t stop;
 
     bool is_worker;
+    _Atomic bool termination_requested;
     TJSEvBus *evbus;
     /* Worker exit uses an uncatchable exception only to unwind JS. */
     bool explicit_exit;
@@ -282,6 +283,8 @@ void tjs__mod_udp_init(JSContext *ctx, JSValue ns);
 void tjs__mod_udp_cleanup_runtime(TJSRuntime *trt);
 void tjs__mod_udp_drain_runtime(TJSRuntime *trt);
 void tjs__mod_worker_init(JSContext *ctx, JSValue ns);
+bool tjs__is_worker_stopping(TJSRuntime *qrt);
+void tjs__request_worker_termination(TJSRuntime *qrt);
 bool tjs__worker_is_joined(TJSWorker *w);
 void tjs__worker_stop_and_join(JSContext *ctx, TJSWorker *w);
 void tjs__mod_http_init(JSContext *ctx, JSValue ns);

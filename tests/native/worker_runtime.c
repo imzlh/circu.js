@@ -141,6 +141,89 @@ static void check_worker_module_init(void) {
     TJS_FreeRuntime(runtime);
 }
 
+typedef enum {
+    WORKER_STOP,
+    WORKER_SELF_CLOSE,
+    WORKER_TERMINATE,
+} WorkerStopKind;
+
+static void check_worker_exit_listener(WorkerStopKind kind) {
+    TJSRuntime *runtime = TJS_NewRuntimeWorker();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue evbus = JS_NewObject(ctx);
+    CHECK(!JS_IsException(evbus));
+    tjs__mod_evbus_init(ctx, evbus);
+    CHECK(!JS_HasException(ctx));
+    JSValue global = JS_GetGlobalObject(ctx);
+    CHECK_GE(JS_SetPropertyStr(ctx, global, "evbus", evbus), 0);
+    JS_FreeValue(ctx, global);
+    const char *source =
+        "globalThis.exitListenerCompleted = false;"
+        "globalThis.exitListenerCaught = false;"
+        "evbus.on(evbus.RUNTIME_NAMESPACE, evbus.RUNTIME_EVENT, frame => {"
+        "  if (frame.name !== 2) return;"
+        "  try {"
+        "    for (let iteration = 0; iteration < 100000; iteration++) {}"
+        "  } catch (error) {"
+        "    globalThis.exitListenerCaught = true;"
+        "  }"
+        "  globalThis.exitListenerCompleted = true;"
+        "});";
+    JSValue result = JS_Eval(ctx, source, strlen(source),
+                             "<worker-runtime-test>", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+
+    if (kind == WORKER_TERMINATE) {
+        tjs__request_worker_termination(runtime);
+    } else if (kind == WORKER_SELF_CLOSE) {
+        JSValue worker = JS_NewObject(ctx);
+        CHECK(!JS_IsException(worker));
+        tjs__mod_worker_init(ctx, worker);
+        CHECK(!JS_HasException(ctx));
+        JSValue close_current = JS_GetPropertyStr(ctx, worker, "close");
+        CHECK(JS_IsFunction(ctx, close_current));
+        JSValue global_before_close = JS_GetGlobalObject(ctx);
+        CHECK_GE(JS_SetPropertyStr(ctx, global_before_close, "closeCurrentWorker",
+                                  close_current), 0);
+        JS_FreeValue(ctx, global_before_close);
+        JS_FreeValue(ctx, worker);
+        const char *close_source =
+            "closeCurrentWorker();"
+            "for (let iteration = 0; iteration < 100000; iteration++) {}";
+        result = JS_Eval(ctx, close_source, strlen(close_source),
+                         "<worker-self-close-test>", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsException(result));
+        JSValue error = JS_GetException(ctx);
+        CHECK(JS_IsUncatchableError(error));
+        tjs__stop_uncatchable_error(ctx, error);
+        JS_FreeValue(ctx, error);
+        JS_FreeValue(ctx, result);
+    } else {
+        TJS_Stop(runtime);
+    }
+    CHECK_EQ(TJS_Run(runtime), 0);
+    CHECK(runtime->unload_dispatched);
+    CHECK(!atomic_load_explicit(&runtime->jobs.stop_pending,
+                               memory_order_acquire));
+    CHECK(!JS_HasException(ctx));
+
+    JSValue global_after = JS_GetGlobalObject(ctx);
+    JSValue completed = JS_GetPropertyStr(ctx, global_after,
+                                          "exitListenerCompleted");
+    JSValue caught = JS_GetPropertyStr(ctx, global_after,
+                                       "exitListenerCaught");
+    CHECK(JS_IsBool(completed));
+    CHECK(JS_IsBool(caught));
+    CHECK_EQ(JS_VALUE_GET_BOOL(completed), kind != WORKER_TERMINATE);
+    CHECK(!JS_VALUE_GET_BOOL(caught));
+    JS_FreeValue(ctx, completed);
+    JS_FreeValue(ctx, caught);
+    JS_FreeValue(ctx, global_after);
+    TJS_FreeRuntime(runtime);
+}
+
 static void check_worker_class_ids_are_process_wide(void) {
     TJSRuntime *first = new_runtime_with_worker_module();
     CHECK(first);
@@ -190,6 +273,9 @@ static void check_worker_class_ids_are_process_wide(void) {
 
 int main(void) {
     check_worker_module_init();
+    check_worker_exit_listener(WORKER_STOP);
+    check_worker_exit_listener(WORKER_SELF_CLOSE);
+    check_worker_exit_listener(WORKER_TERMINATE);
     check_worker_class_ids_are_process_wide();
     check_cleanup_captured_pipes();
     check_cleanup_reentry(false);
