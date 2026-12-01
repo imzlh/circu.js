@@ -2998,8 +2998,8 @@ static JSValue tjs_crypto_create_cipher(JSContext* ctx, JSValueConst this_val, i
     int encrypt = (magic >> 8) & 1;
     int cipher_magic = magic & 0xFF;
     
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "createCipher() requires at least 1 argument: key");
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "createCipher() requires at least 2 arguments: key and iv");
     }
     
     const EVP_CIPHER* cipher = get_cipher_from_magic(cipher_magic);
@@ -3011,12 +3011,20 @@ static JSValue tjs_crypto_create_cipher(JSContext* ctx, JSValueConst this_val, i
     if (!key) {
         return JS_EXCEPTION;
     }
+
+    if (key_len != (size_t)EVP_CIPHER_key_length(cipher)) {
+        return JS_ThrowTypeError(ctx, "Invalid key length");
+    }
     
-    if (argc >= 2 && !JS_IsNull(argv[1]) && !JS_IsUndefined(argv[1])) {
-        iv = JS_GetAnyBuffer(ctx, &iv_len, argv[1]);
-        if (!iv) {
-            return JS_EXCEPTION;
-        }
+    if (JS_IsNull(argv[1]) || JS_IsUndefined(argv[1])) {
+        return JS_ThrowTypeError(ctx, "Invalid IV length");
+    }
+    iv = JS_GetAnyBuffer(ctx, &iv_len, argv[1]);
+    if (!iv) {
+        return JS_EXCEPTION;
+    }
+    if (iv_len != (size_t)EVP_CIPHER_iv_length(cipher)) {
+        return JS_ThrowTypeError(ctx, "Invalid IV length");
     }
     
     TJSCipher* c = js_mallocz(ctx, sizeof(*c));
