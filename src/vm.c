@@ -1196,7 +1196,7 @@ void TJS_Stop(TJSRuntime* qrt) {
      * uv__stop on the loop thread; this atomic keeps the natural-drain path
      * from racing past the async event. */
     atomic_store_explicit(&qrt->jobs.stop_pending, true, memory_order_release);
-    JS_InterruptAtomicsWait(qrt->rt);
+    JS_InterruptAtomicsWaiters(qrt->rt);
     /* Only uv_async_send is thread-safe; JS dispatch is deferred to uv__stop
      * which runs inside the target runtime's own event loop thread. */
     uv_async_send(&qrt->stop);
