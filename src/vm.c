@@ -418,6 +418,12 @@ App* TJS_NewApp(TJSRuntime* trt) {
 
 static void tjs__script_boundary_hook(JSRuntime* rt, void* opaque);
 
+static int tjs__worker_interrupt_handler(JSContext* ctx, void* opaque) {
+    TJSRuntime* qrt = opaque;
+    (void) ctx;
+    return atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire);
+}
+
 TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     JSRuntime* rt = NULL;
     TJSRuntime* qrt = tjs__mallocz(sizeof(*qrt));
@@ -465,6 +471,8 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     /* Worker support */
     qrt->is_worker = is_worker;
     JS_SetCanBlock(rt, true);
+    if (is_worker)
+        JS_SetInterruptHandler(rt, tjs__worker_interrupt_handler, qrt);
     init_list_head(&qrt->workers);
     init_list_head(&qrt->streams);
     init_list_head(&qrt->msgpipes);
@@ -1188,6 +1196,7 @@ void TJS_Stop(TJSRuntime* qrt) {
      * uv__stop on the loop thread; this atomic keeps the natural-drain path
      * from racing past the async event. */
     atomic_store_explicit(&qrt->jobs.stop_pending, true, memory_order_release);
+    JS_InterruptAtomicsWait(qrt->rt);
     /* Only uv_async_send is thread-safe; JS dispatch is deferred to uv__stop
      * which runs inside the target runtime's own event loop thread. */
     uv_async_send(&qrt->stop);
