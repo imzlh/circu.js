@@ -2017,11 +2017,18 @@ static JSValue unsafe_view(JSContext *ctx, JSValueConst self, int argc,
     JSValue view = JS_NewUint8Array(
         ctx, pointer->addr, (size_t)length, NULL, NULL, false);
     if (JS_IsException(view)) return view;
-    if (JS_DefinePropertyValueStr(
-            ctx, view, "_ffiOwner", JS_DupValue(ctx, argv[0]), 0) < 0) {
+    JSValue backing = JS_GetTypedArrayBuffer(ctx, view, NULL, NULL, NULL);
+    if (JS_IsException(backing)) {
         JS_FreeValue(ctx, view);
         return JS_EXCEPTION;
     }
+    if (JS_DefinePropertyValueStr(
+            ctx, backing, "_ffiOwner", JS_DupValue(ctx, argv[0]), 0) < 0) {
+        JS_FreeValue(ctx, backing);
+        JS_FreeValue(ctx, view);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, backing);
     return view;
 }
 static JSValue unsafe_cstring(JSContext *ctx, JSValueConst self, int argc,

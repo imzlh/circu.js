@@ -999,6 +999,43 @@ await test('ffi OwnedPointer releases memory exactly once', () => {
     library.close();
 });
 
+await test('ffi derived views retain unsafe view owners until the backing buffer is unreachable', async () => {
+    const library = ffi.open(fixturePath());
+    const allocate = library.bind([types.pointer, 'ffi_fixture_alloc', types.usize]);
+    const countDisposed = library.bind([
+        types.void,
+        'ffi_fixture_count_disposed_and_free',
+        types.pointer,
+    ]);
+    const resetCount = library.bind([types.void, 'ffi_fixture_reset_disposed_count']);
+    const getCount = library.bind([types.u32, 'ffi_fixture_get_disposed_count']);
+
+    try {
+        for (const derive of [
+            view => view.subarray(0),
+            view => new Uint8Array(view.buffer),
+        ]) {
+            resetCount();
+            let owned = ffi.unsafe.adopt(allocate(8n), countDisposed);
+            let view = ffi.unsafe.view(owned, 8);
+            let derived = derive(view);
+            owned = null;
+            view = null;
+
+            await collectUnreachableFfiOwners();
+            assertEquals(getCount(), 0,
+                'a derived view must keep the OwnedPointer backing alive');
+
+            derived = null;
+            await collectUnreachableFfiOwners();
+            assertEquals(getCount(), 1,
+                'the OwnedPointer disposer must run after the final derived view is collected');
+        }
+    } finally {
+        library.close();
+    }
+});
+
 await test('ffi OwnedPointer retains its disposer across logical library close', () => {
     const library = ffi.open(fixturePath());
     const observer = ffi.open(fixturePath());
