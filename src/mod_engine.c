@@ -25,6 +25,7 @@
 
 #include "private.h"
 #include "version.h"
+#include "bytecode-abi.h"
 #include "mem.h"
 
 #include <string.h>
@@ -138,10 +139,50 @@ static JSValue tjs_gc_getThreshold(JSContext *ctx, JSValue this_val, int argc, J
 
 
 static JSClassID js_module_class_id;
+static JSClassID js_module_transaction_class_id;
+static JSClassID js_module_hooks_class_id;
 typedef struct {
     struct list_head local_def;
     JSModuleDef* def;
+    JSValue handle;
+    JSValue transaction;
 } tjs_module_t;
+
+typedef struct {
+    JSModuleTransaction *txn;
+    JSContext *ctx;
+} tjs_module_transaction_t;
+
+typedef struct {
+    uint64_t generation;
+} tjs_module_hooks_t;
+
+static void tjs__clear_module_hooks(TJSRuntime *trt, JSContext *ctx)
+{
+    JSValue *slots[] = { &trt->module.loader, &trt->module.resolver,
+                         &trt->module.metaloader, &trt->module.attrchecker };
+    for (size_t hook_index = 0; hook_index < countof(slots); hook_index++) {
+        JS_FreeValue(ctx, *slots[hook_index]);
+        *slots[hook_index] = JS_UNDEFINED;
+    }
+    JS_FreeValue(ctx, trt->module.dynamic_importer);
+    trt->module.dynamic_importer = JS_UNDEFINED;
+    JS_SetDynamicImportFunc(trt->rt, NULL, NULL);
+}
+
+static tjs_module_transaction_t *js_module_transaction_get(JSContext *ctx,
+                                                            JSValueConst value)
+{
+    tjs_module_transaction_t *transaction =
+        JS_GetOpaque2(ctx, value, js_module_transaction_class_id);
+    if (!transaction)
+        return NULL;
+    if (transaction->ctx != ctx) {
+        JS_ThrowTypeError(ctx, "module transaction belongs to another context");
+        return NULL;
+    }
+    return transaction;
+}
 
 typedef struct {
     void* var;
@@ -149,7 +190,8 @@ typedef struct {
     struct list_head list;
 } tjs_module_export_t;
 
-static inline JSValue module_new(JSContext* ctx, JSModuleDef* def){
+static inline JSValue module_new(JSContext* ctx, JSModuleDef* def,
+                                 JSValueConst transaction){
     JSValue obj = JS_NewObjectClass(ctx, js_module_class_id);
     if (JS_IsException(obj)) return obj;
     tjs_module_t* mt = js_malloc(ctx, sizeof(tjs_module_t));
@@ -159,6 +201,8 @@ static inline JSValue module_new(JSContext* ctx, JSModuleDef* def){
     }
     init_list_head(&mt->local_def);
     mt->def = def;
+    mt->handle = JS_DupValue(ctx, JS_MKPTR(JS_TAG_MODULE, def));
+    mt->transaction = JS_DupValue(ctx, transaction);
     JS_SetOpaque(obj, mt);
     return obj;
 }
@@ -178,7 +222,55 @@ static void js_module_finalizer(JSRuntime *rt, JSValueConst obj){
         }
     }
 
+    JS_FreeValueRT(rt, mt->transaction);
+    JS_FreeValueRT(rt, mt->handle);
     js_free_rt(rt, mt);
+}
+
+static void js_module_transaction_finalizer(JSRuntime *rt, JSValueConst obj)
+{
+    tjs_module_transaction_t *transaction =
+        JS_GetOpaque(obj, js_module_transaction_class_id);
+    if (!transaction)
+        return;
+    JS_FreeModuleTransaction(rt, transaction->txn);
+    js_free_rt(rt, transaction);
+}
+
+static void js_module_hooks_finalizer(JSRuntime *rt, JSValueConst obj)
+{
+    tjs_module_hooks_t *hooks = JS_GetOpaque(obj, js_module_hooks_class_id);
+    if (hooks)
+        js_free_rt(rt, hooks);
+}
+
+static JSValue js_module_hooks_dispose(JSContext *ctx, JSValueConst this_val,
+                                       int argc, JSValueConst *argv)
+{
+    tjs_module_hooks_t *hooks = JS_GetOpaque2(ctx, this_val,
+                                               js_module_hooks_class_id);
+    TJSRuntime *runtime = TJS_GetRuntime(ctx);
+    (void) argc;
+    (void) argv;
+    if (!hooks)
+        return JS_EXCEPTION;
+    if (!runtime || runtime->freeing ||
+        hooks->generation == 0 ||
+        runtime->module.hook_owner != hooks->generation) {
+        return JS_NewBool(ctx, false);
+    }
+    runtime->module.hook_owner = 0;
+    hooks->generation = 0;
+    tjs__clear_module_hooks(runtime, ctx);
+    return JS_NewBool(ctx, true);
+}
+
+static void js_module_gc_mark(JSRuntime *rt, JSValueConst obj,
+                              JS_MarkFunc *mark_func)
+{
+    tjs_module_t *module = JS_GetOpaque(obj, js_module_class_id);
+    if (module)
+        JS_MarkValue(rt, module->transaction, mark_func);
 }
 
 static JSValue js_module_static_create(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
@@ -191,7 +283,7 @@ static JSValue js_module_static_create(JSContext *ctx, JSValueConst new_target, 
     JSModuleDef* m = JS_NewCModule2(ctx, name);
     JS_FreeCString(ctx, name);
     if(!m) return JS_EXCEPTION;
-    return module_new(ctx, m);
+    return module_new(ctx, m, JS_UNDEFINED);
 }
 
 // callback to export all private value
@@ -272,7 +364,7 @@ static JSValue js_module_static_from(JSContext *ctx, JSValueConst new_target, in
     JS_FreePropertyEnum(ctx, ep, len);
 
     JS_SetModulePrivateValue(ctx, m, raw_object);
-    return module_new(ctx, m);
+    return module_new(ctx, m, JS_UNDEFINED);
 }
 
 static JSValue js_module_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv) {
@@ -287,6 +379,55 @@ static JSValue js_module_constructor(JSContext *ctx, JSValueConst new_target, in
 	 * nothing is allocated yet, so a bare return needs no cleanup. */
 	if (!_mname) return JS_EXCEPTION;
 	const char *module_name = _mname;
+	bool deferred = argc >= 3 && !JS_IsUndefined(argv[2]);
+	const char **host_names = NULL;
+	size_t host_name_count = 0;
+	if (deferred) {
+		if (!JS_IsArray(argv[2])) {
+			JS_FreeCString(ctx, _mname);
+			return JS_ThrowTypeError(ctx, "new Module() hostNames must be an array of strings");
+		}
+		int64_t array_length;
+		if (JS_GetLength(ctx, argv[2], &array_length) < 0) {
+			JS_FreeCString(ctx, _mname);
+			return JS_EXCEPTION;
+		}
+		if (array_length < 0 || (uint64_t)array_length > UINT16_MAX) {
+			JS_FreeCString(ctx, _mname);
+			return JS_ThrowRangeError(ctx, "too many module host bindings");
+		}
+		if ((uint64_t)array_length > SIZE_MAX / sizeof(*host_names)) {
+			JS_FreeCString(ctx, _mname);
+			return JS_ThrowRangeError(ctx, "too many module host bindings");
+		}
+		if (array_length != 0) {
+			host_names = malloc((size_t)array_length * sizeof(*host_names));
+			if (!host_names) {
+				JS_FreeCString(ctx, _mname);
+				return JS_ThrowOutOfMemory(ctx);
+			}
+			memset(host_names, 0, (size_t)array_length * sizeof(*host_names));
+		}
+		for (int64_t i = 0; i < array_length; i++) {
+			JSValue name_value = JS_GetPropertyUint32(ctx, argv[2], (uint32_t)i);
+			if (JS_IsException(name_value)) goto fail_host_names;
+			if (!JS_IsString(name_value)) {
+				JS_FreeValue(ctx, name_value);
+				JS_ThrowTypeError(ctx, "new Module() hostNames entries must be strings");
+				goto fail_host_names;
+			}
+			size_t name_length;
+			const char *host_name = JS_ToCStringLen(ctx, &name_length, name_value);
+			JS_FreeValue(ctx, name_value);
+			if (!host_name) goto fail_host_names;
+			if (memchr(host_name, '\0', name_length)) {
+				JS_FreeCString(ctx, host_name);
+				JS_ThrowTypeError(ctx, "module host binding names cannot contain NUL");
+				goto fail_host_names;
+			}
+			host_names[host_name_count++] = host_name;
+		}
+	}
 
 	size_t len = 0;
 	const char *source = NULL;
@@ -294,12 +435,12 @@ static JSValue js_module_constructor(JSContext *ctx, JSValueConst new_target, in
 	bool source_is_string = JS_IsString(argv[0]);
 	if (source_is_string) {
 		source = JS_ToCStringLen(ctx, &len, argv[0]);
-		if (!source) { if(_mname) JS_FreeCString(ctx, _mname); return JS_EXCEPTION; }
+		if (!source) goto fail_host_names;
 	} else {
 		source = (const char *)JS_GetAnyBuffer(ctx, &len, argv[0]);
 		if (!source) {
-			if(_mname) JS_FreeCString(ctx, _mname);
-			return JS_ThrowTypeError(ctx, "new Module() source must be a string or UTF-8 bytes");
+			JS_ThrowTypeError(ctx, "new Module() source must be a string or UTF-8 bytes");
+			goto fail_host_names;
 		}
 
 		/* JS_Eval needs a NUL at source[len]; not every buffer has one,
@@ -317,34 +458,44 @@ static JSValue js_module_constructor(JSContext *ctx, JSValueConst new_target, in
 		}
 		if (!guarded) {
 			if (len == SIZE_MAX) {
-				if(_mname) JS_FreeCString(ctx, _mname);
-				return JS_ThrowRangeError(ctx, "source too large");
+				JS_ThrowRangeError(ctx, "source too large");
+				goto fail_source;
 			}
 			source_copy = malloc(len + 1);
 			if (!source_copy) {
-				if(_mname) JS_FreeCString(ctx, _mname);
-				return JS_ThrowOutOfMemory(ctx);
+				JS_ThrowOutOfMemory(ctx);
+				goto fail_source;
 			}
 			if (len) memcpy(source_copy, source, len);
 			source_copy[len] = 0;
 			source = source_copy;
 		}
 	}
-    JSValue compiled = JS_Eval(ctx, source, len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_BACKTRACE_BARRIER);
+	JSValue compiled = deferred
+		? JS_EvalModuleDeferred(ctx, source, len, module_name, host_names, host_name_count)
+		: JS_Eval(ctx, source, len, module_name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY | JS_EVAL_FLAG_BACKTRACE_BARRIER);
     if(JS_IsException(compiled)) goto fail;
 
 	if (source_is_string) JS_FreeCString(ctx, source);
 	free(source_copy);
+	for (size_t i = 0; i < host_name_count; i++) JS_FreeCString(ctx, host_names[i]);
+	free(host_names);
 	if(_mname) JS_FreeCString(ctx, _mname);
     JSModuleDef* def = (JSModuleDef*)JS_VALUE_GET_PTR(compiled);
-    JSValue result = module_new(ctx, def);
+    JSValue result = module_new(ctx, def, JS_UNDEFINED);
     JS_FreeValue(ctx, compiled);  // Release the compiled JSValue; module_new now owns the def
     return result;
 fail:
 	if (source_is_string) JS_FreeCString(ctx, source);
 	free(source_copy);
+	fail_host_names:
+	for (size_t i = 0; i < host_name_count; i++) JS_FreeCString(ctx, host_names[i]);
+	free(host_names);
 	if(_mname) JS_FreeCString(ctx, _mname);
 	return JS_EXCEPTION;
+	fail_source:
+	free(source_copy);
+	goto fail_host_names;
 }
 
 static JSValue js_module_eval(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -360,6 +511,31 @@ static JSValue js_module_eval(JSContext *ctx, JSValueConst this_val, int argc, J
     /* JS_EvalFunction expects the module value to have ref_count >= 2,
      * as it will JS_FreeValue it internally */
     return JS_EvalFunction(ctx, JS_DupValue(ctx, mod_val));
+}
+
+static JSValue js_module_observe_evaluation(JSContext *ctx, JSValueConst this_val,
+                                            int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    int state;
+    (void) argc;
+    (void) argv;
+    if (!module)
+        return JS_EXCEPTION;
+    state = JS_GetModuleState(ctx, module->def);
+    if (state < 0)
+        return JS_EXCEPTION;
+    switch (state) {
+    case JS_MODULE_STATE_EVALUATING_ASYNC:
+    case JS_MODULE_STATE_EVALUATED:
+    case JS_MODULE_STATE_FAILED:
+        return JS_EvalFunction(ctx,
+                               JS_DupValue(ctx, JS_MKPTR(JS_TAG_MODULE, module->def)));
+    case JS_MODULE_STATE_EVALUATING:
+        return JS_ThrowTypeError(ctx, "cannot observe synchronous module evaluation");
+    default:
+        return JS_ThrowTypeError(ctx, "module evaluation is not observable");
+    }
 }
 
 static JSValue js_module_resolve(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -419,6 +595,26 @@ end:
     return JS_UNDEFINED;
 }
 
+static JSValue js_module_bind(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    tjs_module_t* mt = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    if (!mt) return JS_EXCEPTION;
+    if (argc < 2 || !JS_IsString(argv[0])) {
+        return JS_ThrowTypeError(ctx, "bind() requires 2 arguments: name string and value");
+    }
+
+    size_t name_length;
+    const char *name = JS_ToCStringLen(ctx, &name_length, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    if (memchr(name, '\0', name_length)) {
+        JS_FreeCString(ctx, name);
+        return JS_ThrowTypeError(ctx, "module host binding names cannot contain NUL");
+    }
+    int result = JS_SetModuleHostBinding(ctx, JS_MKPTR(JS_TAG_MODULE, mt->def),
+                                         name, JS_DupValue(ctx, argv[1]));
+    JS_FreeCString(ctx, name);
+    return result < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
 static JSValue js_module_unref(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv){
     tjs_module_t* mt = JS_GetOpaque2(ctx, this_val, js_module_class_id);
     if(!mt) return JS_EXCEPTION;
@@ -451,7 +647,12 @@ static JSValue js_module_unref(JSContext *ctx, JSValueConst this_val, int argc, 
 
 static JSValue js_module_get_ptr(JSContext *ctx, JSValueConst this_val){
     tjs_module_t* mt = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    JSAtom name;
     if(!mt) return JS_EXCEPTION;
+    name = JS_GetModuleName(ctx, mt->def);
+    if (name == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    JS_FreeAtom(ctx, name);
     return 
 #if __SIZEOF_POINTER__ == 8
     JS_NewInt64
@@ -466,6 +667,402 @@ static JSValue js_module_get_namespace(JSContext *ctx, JSValueConst this_val){
     if(!mt) return JS_EXCEPTION;
 
     return JS_GetModuleNamespace(ctx, mt->def);
+}
+
+static JSValue js_module_requests(JSContext *ctx, JSValueConst this_val)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    JSValue requests, request, attributes, specifier;
+    JSModuleDef *def;
+    int count, index;
+    if (!module)
+        return JS_EXCEPTION;
+    def = module->def;
+    count = JS_GetModuleRequestCount(ctx, def);
+    if (count < 0)
+        return JS_EXCEPTION;
+    requests = JS_NewArray(ctx);
+    if (JS_IsException(requests))
+        return requests;
+    for (index = 0; index < count; index++) {
+        JSAtom name = JS_GetModuleRequestName(ctx, def, index);
+        if (name == JS_ATOM_NULL)
+            goto fail;
+        specifier = JS_AtomToString(ctx, name);
+        JS_FreeAtom(ctx, name);
+        if (JS_IsException(specifier))
+            goto fail;
+        request = JS_NewObjectProto(ctx, JS_NULL);
+        if (JS_IsException(request)) {
+            JS_FreeValue(ctx, specifier);
+            goto fail;
+        }
+        if (JS_DefinePropertyValueStr(ctx, request, "specifier", specifier,
+                                      JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, request);
+            goto fail;
+        }
+        attributes = JS_GetModuleRequestAttributes(ctx, def, index);
+        if (JS_IsException(attributes)) {
+            JS_FreeValue(ctx, request);
+            goto fail;
+        }
+        if (!JS_IsUndefined(attributes) &&
+            JS_DefinePropertyValueStr(ctx, request, "attributes", attributes,
+                                      JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, request);
+            goto fail;
+        }
+        if (JS_SetPropertyUint32(ctx, requests, (uint32_t)index, request) < 0)
+            goto fail;
+    }
+    return requests;
+fail:
+    JS_FreeValue(ctx, requests);
+    return JS_EXCEPTION;
+}
+
+static JSValue js_module_set_dependency(JSContext *ctx, JSValueConst this_val,
+                                        int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    tjs_module_t *target;
+    int32_t index;
+    if (!module)
+        return JS_EXCEPTION;
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "setDependency() requires an index and Module");
+    if (JS_ToInt32(ctx, &index, argv[0]) < 0)
+        return JS_EXCEPTION;
+    target = JS_GetOpaque2(ctx, argv[1], js_module_class_id);
+    if (!target)
+        return JS_EXCEPTION;
+    if (JS_SetModuleDependency(ctx, module->def, index, target->def) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_module_get_async(JSContext *ctx, JSValueConst this_val)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    int result;
+    if (!module)
+        return JS_EXCEPTION;
+    result = JS_IsModuleAsync(ctx, module->def);
+    if (result < 0)
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, result != 0);
+}
+
+static JSValue js_module_get_state(JSContext *ctx, JSValueConst this_val)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    int state;
+    if (!module)
+        return JS_EXCEPTION;
+    state = JS_GetModuleState(ctx, module->def);
+    if (state < 0)
+        return JS_EXCEPTION;
+    return JS_NewInt32(ctx, state);
+}
+
+static JSValue js_module_get_result(JSContext *ctx, JSValueConst this_val)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    if (!module)
+        return JS_EXCEPTION;
+    return JS_GetModuleResult(ctx, module->def);
+}
+
+static JSValue js_module_get_has_result(JSContext *ctx, JSValueConst this_val)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    int has_result;
+    if (!module)
+        return JS_EXCEPTION;
+    has_result = JS_ModuleHasResult(ctx, module->def);
+    if (has_result < 0)
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, has_result != 0);
+}
+
+static JSValue js_module_set_result(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    if (!module)
+        return JS_EXCEPTION;
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "setResult() requires a value");
+    if (JS_SetModuleResult(ctx, module->def, argv[0]) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_module_set_export(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    JSAtom name;
+    int result;
+    if (!module)
+        return JS_EXCEPTION;
+    if (argc < 2 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(ctx, "setExport() requires a name and value");
+    name = JS_ValueToAtom(ctx, argv[0]);
+    if (name == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    result = JS_SetModuleRuntimeExport(ctx, module->def, name,
+                                       JS_DupValue(ctx, argv[1]));
+    JS_FreeAtom(ctx, name);
+    if (result < 0)
+        return JS_EXCEPTION;
+    return JS_NewBool(ctx, result != 0);
+}
+
+static JSValue js_module_enable_open_exports(JSContext *ctx,
+                                             JSValueConst this_val,
+                                             int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    (void) argc;
+    (void) argv;
+    if (!module)
+        return JS_EXCEPTION;
+    if (JS_SetModuleOpenExports(ctx, module->def, true) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_module_hide_namespace_export(JSContext *ctx,
+                                               JSValueConst this_val,
+                                               int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    JSAtom name;
+    int result;
+    if (!module)
+        return JS_EXCEPTION;
+    if (argc < 1 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(ctx, "hideNamespaceExport() requires a name");
+    name = JS_ValueToAtom(ctx, argv[0]);
+    if (name == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    result = JS_HideModuleNamespaceExport(ctx, module->def, name);
+    JS_FreeAtom(ctx, name);
+    return result < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+}
+
+static JSValue js_module_eval_sync(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    if (!module)
+        return JS_EXCEPTION;
+    if (JS_EvalModuleSync(ctx,
+                          JS_DupValue(ctx, JS_MKPTR(JS_TAG_MODULE, module->def))) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_module_transaction_prepare(JSContext *ctx,
+                                             JSValueConst this_val,
+                                             int argc, JSValueConst *argv,
+                                             int restore)
+{
+    tjs_module_transaction_t *transaction = js_module_transaction_get(ctx, this_val);
+    const char **host_names = NULL;
+    size_t host_count = 0, length = 0, filename_length;
+    const char *source = NULL;
+    char *source_copy = NULL;
+    JSValue compiled, result;
+    const char *filename = NULL;
+    const char *operation = restore ? "restore" : "compile";
+    bool source_is_string = false;
+    int64_t array_length, index;
+    if (!transaction)
+        return JS_EXCEPTION;
+    if (argc < 2 || !JS_IsString(argv[1]))
+        goto invalid_arguments;
+    filename = JS_ToCStringLen(ctx, &filename_length, argv[1]);
+    if (!filename)
+        goto fail;
+    if (memchr(filename, '\0', filename_length)) {
+        JS_ThrowTypeError(ctx, "%s() module id cannot contain NUL", operation);
+        goto fail;
+    }
+    if (argc >= 3 && !JS_IsUndefined(argv[2])) {
+        if (!JS_IsArray(argv[2]))
+            goto invalid_hosts;
+        if (JS_GetLength(ctx, argv[2], &array_length) < 0)
+            goto fail;
+        if (array_length < 0 || (uint64_t)array_length > UINT16_MAX ||
+            (uint64_t)array_length > SIZE_MAX / sizeof(*host_names))
+            goto too_many_hosts;
+        if (array_length != 0) {
+            host_names = malloc((size_t)array_length * sizeof(*host_names));
+            if (!host_names)
+                goto oom;
+        }
+        for (index = 0; index < array_length; index++) {
+            JSValue name = JS_GetPropertyUint32(ctx, argv[2], (uint32_t)index);
+            const char *host_name;
+            size_t name_length;
+            if (JS_IsException(name))
+                goto fail;
+            if (!JS_IsString(name)) {
+                JS_FreeValue(ctx, name);
+                goto invalid_hosts;
+            }
+            host_name = JS_ToCStringLen(ctx, &name_length, name);
+            JS_FreeValue(ctx, name);
+            if (!host_name)
+                goto fail;
+            if (memchr(host_name, '\0', name_length)) {
+                JS_FreeCString(ctx, host_name);
+                goto invalid_hosts;
+            }
+            host_names[host_count++] = host_name;
+        }
+    }
+    if (restore) {
+        if (!JS_IsArrayBuffer(argv[0]) &&
+            JS_GetTypedArrayType(argv[0]) != JS_TYPED_ARRAY_UINT8)
+            goto invalid_source;
+        source = (const char *)JS_GetAnyBuffer(ctx, &length, argv[0]);
+        if (!source && JS_HasException(ctx))
+            goto fail;
+        if (length == SIZE_MAX)
+            goto too_large;
+        source_copy = malloc(length ? length : 1);
+        if (!source_copy)
+            goto oom;
+        if (length)
+            memcpy(source_copy, source, length);
+        source = source_copy;
+    } else if (JS_IsString(argv[0])) {
+        source_is_string = true;
+        source = JS_ToCStringLen(ctx, &length, argv[0]);
+        if (!source)
+            goto fail;
+    } else {
+        source = (const char *)JS_GetAnyBuffer(ctx, &length, argv[0]);
+        if (!source && JS_HasException(ctx))
+            goto fail;
+        if (!source)
+            goto invalid_source;
+        if (length == SIZE_MAX)
+            goto too_large;
+        source_copy = malloc(length + 1);
+        if (!source_copy)
+            goto oom;
+        if (length)
+            memcpy(source_copy, source, length);
+        source_copy[length] = 0;
+        source = source_copy;
+    }
+    compiled = restore
+        ? JS_ReadModuleStaged(ctx, transaction->txn, (const uint8_t *)source,
+                              length, filename, host_names, host_count)
+        : JS_EvalModuleStaged(ctx, transaction->txn, source, length,
+                              filename, host_names, host_count);
+    if (JS_IsException(compiled))
+        goto fail;
+    result = module_new(ctx, (JSModuleDef *)JS_VALUE_GET_PTR(compiled), this_val);
+    JS_FreeValue(ctx, compiled);
+    if (JS_IsException(result))
+        goto fail;
+    if (source_is_string)
+        JS_FreeCString(ctx, source);
+    free(source_copy);
+    for (size_t i = 0; i < host_count; i++)
+        JS_FreeCString(ctx, host_names[i]);
+    free(host_names);
+    JS_FreeCString(ctx, filename);
+    return result;
+invalid_arguments:
+    JS_ThrowTypeError(ctx, "%s() requires content and module id", operation);
+    goto fail;
+too_many_hosts:
+    JS_ThrowRangeError(ctx, "%s() too many module host bindings", operation);
+    goto fail;
+invalid_hosts:
+    JS_ThrowTypeError(ctx, "%s() hostNames must be an array of strings", operation);
+    goto fail;
+invalid_source:
+    JS_ThrowTypeError(ctx, "%s() content must be %s", operation,
+                      restore ? "a Uint8Array or ArrayBuffer" :
+                                "a string or UTF-8 bytes");
+    goto fail;
+too_large:
+    JS_ThrowRangeError(ctx, "%s() content too large", operation);
+    goto fail;
+oom:
+    JS_ThrowOutOfMemory(ctx);
+fail: {
+    JSValue exception = JS_GetException(ctx);
+    if (source_is_string && source)
+        JS_FreeCString(ctx, source);
+    free(source_copy);
+    for (size_t i = 0; i < host_count; i++)
+        JS_FreeCString(ctx, host_names[i]);
+    free(host_names);
+    if (filename)
+        JS_FreeCString(ctx, filename);
+    if (JS_RollbackModuleTransaction(ctx, transaction->txn) < 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    return JS_Throw(ctx, exception);
+}
+}
+
+static JSValue js_module_transaction_commit(JSContext *ctx,
+                                            JSValueConst this_val,
+                                            int argc, JSValueConst *argv)
+{
+    tjs_module_transaction_t *transaction = js_module_transaction_get(ctx, this_val);
+    if (!transaction)
+        return JS_EXCEPTION;
+    if (JS_CommitModuleTransaction(ctx, transaction->txn) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_module_transaction_rollback(JSContext *ctx,
+                                              JSValueConst this_val,
+                                              int argc, JSValueConst *argv)
+{
+    tjs_module_transaction_t *transaction = js_module_transaction_get(ctx, this_val);
+    if (!transaction)
+        return JS_EXCEPTION;
+    if (JS_RollbackModuleTransaction(ctx, transaction->txn) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
+static JSValue js_engine_create_module_transaction(JSContext *ctx,
+                                                   JSValueConst this_val,
+                                                   int argc, JSValueConst *argv)
+{
+    JSModuleTransaction *native_transaction = JS_NewModuleTransaction(ctx);
+    JSValue object;
+    tjs_module_transaction_t *transaction;
+    if (!native_transaction)
+        return JS_EXCEPTION;
+    object = JS_NewObjectClass(ctx, js_module_transaction_class_id);
+    if (JS_IsException(object)) {
+        JS_FreeModuleTransaction(JS_GetRuntime(ctx), native_transaction);
+        return object;
+    }
+    transaction = js_malloc(ctx, sizeof(*transaction));
+    if (!transaction) {
+        JS_FreeValue(ctx, object);
+        JS_FreeModuleTransaction(JS_GetRuntime(ctx), native_transaction);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    transaction->txn = native_transaction;
+    transaction->ctx = ctx;
+    JS_SetOpaque(object, transaction);
+    return object;
 }
 
 static void *free_js_malloc(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
@@ -498,6 +1095,20 @@ static JSValue js_module_get_meta(JSContext* ctx, JSValueConst this_val){
     return JS_GetImportMeta(ctx, mt->def);
 }
 
+static JSValue js_module_mark_meta_initialized(JSContext *ctx,
+                                              JSValueConst this_val,
+                                              int argc, JSValueConst *argv)
+{
+    tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
+    (void) argc;
+    (void) argv;
+    if (!module)
+        return JS_EXCEPTION;
+    if (JS_MarkModuleImportMetaInitialized(ctx, module->def) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+}
+
 JSModuleDef* tjs__module_getdef(JSContext* ctx, JSValueConst this_val){
     tjs_module_t* mt = JS_GetOpaque2(ctx, this_val, js_module_class_id);
     if (!mt) return NULL;
@@ -505,23 +1116,59 @@ JSModuleDef* tjs__module_getdef(JSContext* ctx, JSValueConst this_val){
 }
 
 JSValue tjs__new_module(JSContext* ctx, JSModuleDef* mt){
-    return module_new(ctx, mt);
+    return module_new(ctx, mt, JS_UNDEFINED);
 }
 
 static const JSClassDef js_module_class = {
     "Module",
     .finalizer = js_module_finalizer,
+    .gc_mark = js_module_gc_mark,
+};
+
+static const JSClassDef js_module_transaction_class = {
+    "ModuleTransaction",
+    .finalizer = js_module_transaction_finalizer,
+};
+
+static const JSClassDef js_module_hooks_class = {
+    "ModuleHooks",
+    .finalizer = js_module_hooks_finalizer,
 };
 
 static const JSCFunctionListEntry js_module_proto_funcs[] = {
     JS_CGETSET_DEF("ptr", js_module_get_ptr, NULL),
     JS_CFUNC_DEF("dump", 0, js_module_dump),
     JS_CGETSET_DEF("meta", js_module_get_meta, NULL),
+    JS_CFUNC_DEF("markMetaInitialized", 0, js_module_mark_meta_initialized),
     JS_CGETSET_DEF("namespace", js_module_get_namespace, NULL),
+    JS_CGETSET_DEF("requests", js_module_requests, NULL),
+    JS_CGETSET_DEF("isAsync", js_module_get_async, NULL),
+    JS_CGETSET_DEF("state", js_module_get_state, NULL),
+    JS_CGETSET_DEF("result", js_module_get_result, NULL),
+    JS_CGETSET_DEF("hasResult", js_module_get_has_result, NULL),
     JS_CFUNC_DEF("eval", 0, js_module_eval),
+    JS_CFUNC_DEF("observeEvaluation", 0, js_module_observe_evaluation),
+    JS_CFUNC_DEF("evalSync", 0, js_module_eval_sync),
     JS_CFUNC_DEF("resolve", 0, js_module_resolve),
+    JS_CFUNC_DEF("bind", 2, js_module_bind),
+    JS_CFUNC_DEF("setDependency", 2, js_module_set_dependency),
+    JS_CFUNC_DEF("setResult", 1, js_module_set_result),
+    JS_CFUNC_DEF("setExport", 2, js_module_set_export),
+    JS_CFUNC_DEF("enableOpenExports", 0, js_module_enable_open_exports),
+    JS_CFUNC_DEF("hideNamespaceExport", 1, js_module_hide_namespace_export),
     JS_CFUNC_DEF("export", 0, js_module_export),
     JS_CFUNC_DEF("unref", 0, js_module_unref),
+};
+
+static const JSCFunctionListEntry js_module_transaction_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("compile", 3, js_module_transaction_prepare, 0),
+    JS_CFUNC_MAGIC_DEF("restore", 3, js_module_transaction_prepare, 1),
+    JS_CFUNC_DEF("commit", 0, js_module_transaction_commit),
+    JS_CFUNC_DEF("rollback", 0, js_module_transaction_rollback),
+};
+
+static const JSCFunctionListEntry js_module_hooks_proto_funcs[] = {
+    JS_CFUNC_DEF("dispose", 0, js_module_hooks_dispose),
 };
 
 /* ── Sandbox class ─────────────────────────────────────────────────────── */
@@ -920,6 +1567,14 @@ static JSValue tjs_serialize(JSContext *ctx, JSValue this_val, int argc, JSValue
 static JSValue tjs_deserialize(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     size_t len = 0;
     int flags = JS_READ_OBJ_BYTECODE | JS_READ_OBJ_REFERENCE | JS_READ_OBJ_SAB;
+    if (argc == 0) return JS_ThrowTypeError(ctx, "deserialize() requires bytecode");
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        int extra_flags;
+        if (-1 == JS_ToInt32(ctx, &extra_flags, argv[1])) {
+            return JS_ThrowTypeError(ctx, "invalid flags. expect number mask or undefined");
+        }
+        flags |= extra_flags;
+    }
     const uint8_t *buf = JS_GetUint8Array(ctx, &len, argv[0]);
     if (!buf) {
         return JS_EXCEPTION;
@@ -930,7 +1585,7 @@ static JSValue tjs_deserialize(JSContext *ctx, JSValue this_val, int argc, JSVal
     }
     switch (JS_VALUE_GET_NORM_TAG(ret)){
         case JS_TAG_MODULE: {
-            JSValue result = module_new(ctx, (JSModuleDef*)JS_VALUE_GET_PTR(ret));
+            JSValue result = module_new(ctx, (JSModuleDef*)JS_VALUE_GET_PTR(ret), JS_UNDEFINED);
             JS_FreeValue(ctx, ret);  // Release the module JSValue wrapper
             return result;
         }
@@ -949,14 +1604,37 @@ static JSValue tjs_eval_compiled(JSContext *ctx, JSValue this_val, int argc, JSV
     return JS_EvalFunction(ctx, JS_DupValue(ctx, argv[0]));
 }
 
-#define IFOPT(optname, optcheckfunc, then) \
-    valtmp = JS_GetPropertyStr(ctx, argv[0], optname); \
-    if (optcheckfunc(valtmp)) then \
-    else JS_FreeValue(ctx, valtmp)
-#define IFOPT2(optname, optcheckfunc, then) \
-    valtmp = JS_GetPropertyStr(ctx, argv[0], optname); \
-    if (optcheckfunc(ctx, valtmp)) then \
-    else JS_FreeValue(ctx, valtmp)
+static void tjs__module_dynamic_import(JSContext *ctx, const char *basename,
+                                       const char *filename, JSValue token,
+                                       JSValueConst attributes, void *opaque) {
+    TJSRuntime *trt = opaque;
+    JSValue callback = JS_DupValue(ctx, trt->module.dynamic_importer);
+    JSValue args[] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
+    JSValue promise = JS_EXCEPTION;
+    JSValue exception = JS_UNDEFINED;
+
+    args[0] = JS_NewString(ctx, filename);
+    if (JS_IsException(args[0])) goto done;
+    args[1] = basename ? JS_NewString(ctx, basename) : JS_NULL;
+    if (JS_IsException(args[1])) goto done;
+    args[2] = JS_IsUndefined(attributes)
+        ? JS_NewObjectProto(ctx, JS_NULL) : JS_DupValue(ctx, attributes);
+    if (JS_IsException(args[2])) goto done;
+
+    promise = JS_Call(ctx, callback, JS_UNDEFINED, countof(args), args);
+    if (!JS_IsException(promise) && !JS_IsPromise(promise)) {
+        JS_FreeValue(ctx, promise);
+        promise = JS_ThrowTypeError(ctx, "dynamicImport hook must return a Promise");
+    }
+
+done:
+    if (JS_IsException(promise)) exception = JS_GetException(ctx);
+    for (int argument_index = 0; argument_index < countof(args); argument_index++)
+        JS_FreeValue(ctx, args[argument_index]);
+    JS_FreeValue(ctx, callback);
+    JS_FinishDynamicImport(ctx, token, promise, exception);
+}
+
 static JSValue tjs__override_module_options(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if(argc == 0 || !JS_IsObject(argv[0])){
         return JS_ThrowTypeError(ctx, "options must be an object");
@@ -966,28 +1644,78 @@ static JSValue tjs__override_module_options(JSContext *ctx, JSValue this_val, in
 
     TJSRuntime* trt = TJS_GetRuntime(ctx);
     assert(trt != NULL);
-    JSValue valtmp = JS_UNDEFINED;
-    IFOPT2("load", JS_IsFunction, {
-        JS_FreeValue(ctx, trt->module.loader);
-        trt->module.loader = valtmp;
-    });
-    IFOPT2("resolve", JS_IsFunction, {
-        JS_FreeValue(ctx, trt->module.resolver);
-        trt->module.resolver = valtmp;
-    });
-    IFOPT2("init", JS_IsFunction, {
-        JS_FreeValue(ctx, trt->module.metaloader);
-        trt->module.metaloader = valtmp;
-    });
-    IFOPT2("attrchk", JS_IsFunction, {
-        JS_FreeValue(ctx, trt->module.attrchecker);
-        trt->module.attrchecker = valtmp;
-    });
+    const char *names[] = { "load", "resolve", "init", "attrchk" };
+    JSValue *slots[] = { &trt->module.loader, &trt->module.resolver,
+                        &trt->module.metaloader, &trt->module.attrchecker };
+    JSValue hooks[] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
+    JSValue old_hooks[] = { JS_UNDEFINED, JS_UNDEFINED,
+                            JS_UNDEFINED, JS_UNDEFINED };
+    JSValue handle = JS_UNDEFINED;
+    tjs_module_hooks_t *lease;
+    uint64_t generation;
+    JSValue dynamic_importer = JS_GetPropertyStr(ctx, argv[0], "dynamicImport");
+    if (JS_IsException(dynamic_importer)) goto fail;
+    if (!JS_IsUndefined(dynamic_importer) && !JS_IsFunction(ctx, dynamic_importer)) {
+        JS_ThrowTypeError(ctx, "dynamicImport hook must be a function or undefined");
+        goto fail;
+    }
+    for (int hook_index = 0; hook_index < countof(hooks); hook_index++) {
+        hooks[hook_index] = JS_GetPropertyStr(ctx, argv[0], names[hook_index]);
+        if (JS_IsException(hooks[hook_index])) goto fail;
+    }
 
-    return JS_UNDEFINED;
+    if (trt->module.hook_generation == UINT64_MAX) {
+        JS_ThrowInternalError(ctx, "module hook generation exhausted");
+        goto fail;
+    }
+
+    handle = JS_NewObjectClass(ctx, js_module_hooks_class_id);
+    if (JS_IsException(handle)) goto fail;
+    lease = js_malloc(ctx, sizeof(*lease));
+    if (!lease) {
+        JS_FreeValue(ctx, handle);
+        handle = JS_UNDEFINED;
+        JS_ThrowOutOfMemory(ctx);
+        goto fail;
+    }
+    generation = trt->module.hook_generation + 1;
+    lease->generation = generation;
+    JS_SetOpaque(handle, lease);
+
+    for (int hook_index = 0; hook_index < countof(hooks); hook_index++) {
+        if (JS_IsFunction(ctx, hooks[hook_index])) {
+            old_hooks[hook_index] = *slots[hook_index];
+            *slots[hook_index] = hooks[hook_index];
+            hooks[hook_index] = JS_UNDEFINED;
+        } else if (slots[hook_index] == &trt->module.metaloader &&
+                   JS_IsNull(hooks[hook_index])) {
+            old_hooks[hook_index] = *slots[hook_index];
+            *slots[hook_index] = JS_UNDEFINED;
+        }
+    }
+
+    JSValue old_dynamic_importer = trt->module.dynamic_importer;
+    trt->module.dynamic_importer = dynamic_importer;
+    JS_SetDynamicImportFunc(trt->rt,
+        JS_IsUndefined(dynamic_importer) ? NULL : tjs__module_dynamic_import, trt);
+    for (int hook_index = 0; hook_index < countof(hooks); hook_index++) {
+        JS_FreeValue(ctx, hooks[hook_index]);
+        JS_FreeValue(ctx, old_hooks[hook_index]);
+    }
+    JS_FreeValue(ctx, old_dynamic_importer);
+    trt->module.hook_generation = generation;
+    trt->module.hook_owner = generation;
+
+    return handle;
+fail: {
+    JSValue exception = JS_GetException(ctx);
+    for (int hook_index = 0; hook_index < countof(hooks); hook_index++)
+        JS_FreeValue(ctx, hooks[hook_index]);
+    JS_FreeValue(ctx, dynamic_importer);
+    JS_FreeValue(ctx, handle);
+    return JS_Throw(ctx, exception);
 }
-#undef IFOPT
-#undef IFOPT2
+}
 
 static JSValue tjs__getset_promise_hook(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     CHECK_IF_IN_SANDBOX();
@@ -1419,13 +2147,16 @@ static const JSCFunctionListEntry tjs_engine_funcs[] = {
     TJS_CFUNC_DEF("setImmutableArrayBuffer", 2, tjs_immutArrayBuffer),
     TJS_CFUNC_DEF("getGlobalLexVar", 0, tjs_get_global_lexvar),
     TJS_CFUNC_DEF("waitIO", 2, tjs_waitIO),
+    TJS_CFUNC_DEF("createModuleTransaction", 0, js_engine_create_module_transaction),
 
     TJS_CONST2("DUMP_BYTECODE", JS_WRITE_OBJ_BYTECODE),
     TJS_CONST2("DUMP_NODEBUG", JS_WRITE_OBJ_STRIP_DEBUG),
+    TJS_CONST2("DUMP_RAW_DEBUG", JS_WRITE_OBJ_RAW_DEBUG),
     TJS_CONST2("DUMP_NOSOURCE", JS_WRITE_OBJ_STRIP_SOURCE),
     TJS_CONST2("DUMP_DEEP", JS_WRITE_OBJ_REFERENCE),
     TJS_CONST2("DUMP_LOCAL", JS_WRITE_OBJ_SAB),
     TJS_CONST2("DUMP_DEFAULT", JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_REFERENCE),
+    TJS_CONST2("READ_DEFERRED_MODULE", JS_READ_OBJ_DEFERRED_MODULE),
 
     TJS_CONST2("EVAL_MODULE", JS_EVAL_TYPE_MODULE),
     TJS_CONST2("EVAL_GLOBAL", JS_EVAL_TYPE_GLOBAL),
@@ -1459,11 +2190,29 @@ static const JSCFunctionListEntry tjs_event_enum[] = {
     TJS_CONST2("BEFORE_EXIT", EV_BEFORE_EXIT),
 };
 
+static const JSCFunctionListEntry tjs_module_enum[] = {
+    TJS_CONST2("Unlinked", JS_MODULE_STATE_UNLINKED),
+    TJS_CONST2("Linking", JS_MODULE_STATE_LINKING),
+    TJS_CONST2("Linked", JS_MODULE_STATE_LINKED),
+    TJS_CONST2("Evaluating", JS_MODULE_STATE_EVALUATING),
+    TJS_CONST2("EvaluatingAsync", JS_MODULE_STATE_EVALUATING_ASYNC),
+    TJS_CONST2("Evaluated", JS_MODULE_STATE_EVALUATED),
+    TJS_CONST2("Failed", JS_MODULE_STATE_FAILED),
+    TJS_CONST2("Disposed", JS_MODULE_STATE_DISPOSED),
+};
+
+static const JSCFunctionListEntry tjs_module_operation_enum[] = {
+    TJS_CONST2("StaticImport", 0),
+    TJS_CONST2("DynamicImport", 1),
+    TJS_CONST2("Require", 2),
+};
+
 void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyFunctionList(ctx, ns, tjs_engine_funcs, countof(tjs_engine_funcs));
 
     JSValue versions = JS_NewObjectProto(ctx, JS_NULL);
     JS_DefinePropertyValueStr(ctx, versions, "quickjs", JS_NewString(ctx, JS_GetVersion()), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, versions, "bytecodeAbi", JS_NewString(ctx, CJS_BYTECODE_ABI), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "tjs", JS_NewString(ctx, tjs_version()), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "uv", JS_NewString(ctx, uv_version_string()), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "sqlite3", JS_NewString(ctx, sqlite3_libversion()), JS_PROP_C_W_E);
@@ -1514,6 +2263,15 @@ void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyFunctionList(ctx, event_enum, tjs_event_enum, countof(tjs_event_enum));
     JS_DefinePropertyValueStr(ctx, ns, "EventType", event_enum, JS_PROP_C_W_E);
 
+    JSValue module_enum = JS_NewObjectProto(ctx, JS_NULL);
+    JS_SetPropertyFunctionList(ctx, module_enum, tjs_module_enum, countof(tjs_module_enum));
+    JS_DefinePropertyValueStr(ctx, ns, "ModuleState", module_enum, JS_PROP_C_W_E);
+
+    JSValue module_operation_enum = JS_NewObjectProto(ctx, JS_NULL);
+    JS_SetPropertyFunctionList(ctx, module_operation_enum,
+                               tjs_module_operation_enum, countof(tjs_module_operation_enum));
+    JS_DefinePropertyValueStr(ctx, ns, "ModuleOperation", module_operation_enum, JS_PROP_C_W_E);
+
     // class Module
     if (JS_NewClassID(JS_GetRuntime(ctx), &js_module_class_id) == JS_INVALID_CLASS_ID) {
         JS_ThrowInternalError(ctx, "failed to allocate Module class ID");
@@ -1524,12 +2282,44 @@ void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
         JS_ThrowInternalError(ctx, "failed to register Module class");
         return;
     }
+    if (JS_NewClassID(JS_GetRuntime(ctx), &js_module_transaction_class_id) == JS_INVALID_CLASS_ID) {
+        JS_ThrowInternalError(ctx, "failed to allocate ModuleTransaction class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(JS_GetRuntime(ctx), js_module_transaction_class_id) &&
+        JS_NewClass(JS_GetRuntime(ctx), js_module_transaction_class_id,
+                    &js_module_transaction_class) < 0) {
+        JS_ThrowInternalError(ctx, "failed to register ModuleTransaction class");
+        return;
+    }
+    if (JS_NewClassID(JS_GetRuntime(ctx), &js_module_hooks_class_id) == JS_INVALID_CLASS_ID) {
+        JS_ThrowInternalError(ctx, "failed to allocate ModuleHooks class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(JS_GetRuntime(ctx), js_module_hooks_class_id) &&
+        JS_NewClass(JS_GetRuntime(ctx), js_module_hooks_class_id,
+                    &js_module_hooks_class) < 0) {
+        JS_ThrowInternalError(ctx, "failed to register ModuleHooks class");
+        return;
+    }
     JSValue proto = JS_NewObjectProto(ctx, JS_NULL);
     JS_SetPropertyFunctionList(ctx, proto, js_module_proto_funcs, countof(js_module_proto_funcs));
     JS_SetClassProto(ctx, js_module_class_id, proto);
     JSValue ctor = JS_NewCFunction2(ctx, js_module_constructor, "Module", 2, JS_CFUNC_constructor, 0);
     JS_SetConstructor(ctx, ctor, proto);
     JS_DefinePropertyValue(ctx, ns, JS_ATOM_Module, ctor, JS_PROP_C_W_E);
+
+    JSValue transaction_proto = JS_NewObjectProto(ctx, JS_NULL);
+    JS_SetPropertyFunctionList(ctx, transaction_proto,
+                               js_module_transaction_proto_funcs,
+                               countof(js_module_transaction_proto_funcs));
+    JS_SetClassProto(ctx, js_module_transaction_class_id, transaction_proto);
+
+    JSValue hooks_proto = JS_NewObjectProto(ctx, JS_NULL);
+    JS_SetPropertyFunctionList(ctx, hooks_proto,
+                               js_module_hooks_proto_funcs,
+                               countof(js_module_hooks_proto_funcs));
+    JS_SetClassProto(ctx, js_module_hooks_class_id, hooks_proto);
 
     // Module.create
     JSValue mcreate = JS_NewCFunction(ctx, js_module_static_create, "create", 1);

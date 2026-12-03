@@ -393,11 +393,17 @@ JSValue tjs__module_register(JSContext *ctx, JSValueConst this_val, int argc, JS
 
 JSValue tjs__mod_list_init(JSContext* ctx){
 	JSValue obj = JS_NewArray(ctx);
+	if (JS_IsException(obj)) return obj;
 	uint32_t index = 0;
 	for (int i = 0; i < countof(tjs_modules); i ++){
 		const struct TJSModule *m = &tjs_modules[i];
 		if (!m->use) continue;
-		JS_SetPropertyUint32(ctx, obj, index++, JS_NewString(ctx, m->name));
+		JSValue name = JS_NewString(ctx, m->name);
+		if (JS_IsException(name) ||
+		    JS_SetPropertyUint32(ctx, obj, index++, name) < 0) {
+			JS_FreeValue(ctx, obj);
+			return JS_EXCEPTION;
+		}
 	}
 	return obj;
 }
@@ -458,7 +464,8 @@ JSModuleDef *tjs__module_loader(JSContext *ctx, const char *module_name, void *o
 			JSModuleDef* m = tjs__module_getdef(ctx, ret);
 			if (m) {
 				/* JS_MKPTR temp value is safe: the Module instance holds m. */
-				js_module_set_import_meta(ctx, JS_MKPTR(JS_TAG_MODULE, m), false, false);
+				if (js_module_set_import_meta(ctx, JS_MKPTR(JS_TAG_MODULE, m), false, false) < 0)
+					m = NULL;
 			}
 			JS_FreeValue(ctx, ret);
 			return m;
@@ -532,7 +539,7 @@ int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpat
     JSModuleDef *m;
     char buf[PATH_MAX + 16] = { 0 };
     int r;
-    JSValue meta_obj;
+    JSValue meta_obj, value;
     JSAtom module_name_atom;
     const char *module_name;
     char module_dirname[PATH_MAX] = { 0 };
@@ -541,8 +548,13 @@ int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpat
 
     CHECK_EQ(JS_VALUE_GET_TAG(func_val), JS_TAG_MODULE);
     m = JS_VALUE_GET_PTR(func_val);
+    r = JS_IsModuleImportMetaInitialized(ctx, m);
+    if (r != 0)
+        return r < 0 ? -1 : 0;
 
     module_name_atom = JS_GetModuleName(ctx, m);
+    if (module_name_atom == JS_ATOM_NULL)
+        return -1;
     module_name = JS_AtomToCString(ctx, module_name_atom);
     JS_FreeAtom(ctx, module_name_atom);
     if (!module_name) {
@@ -562,28 +574,36 @@ int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpat
     JSValue use_func = JS_NewCFunctionData(
         ctx, tjs__module_use, 1, 0, 1,
         (JSValueConst[]) { trt->module.imod_ns });
-    JS_DefinePropertyValueStr(ctx, meta_obj, "use", use_func, JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, meta_obj, "module",
-                              tjs__mod_list_init(ctx), JS_PROP_C_W_E);
+    if (JS_IsException(use_func) ||
+        JS_DefinePropertyValueStr(ctx, meta_obj, "use", use_func,
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+        goto fail;
+    value = tjs__mod_list_init(ctx);
+    if (JS_IsException(value) ||
+        JS_DefinePropertyValueStr(ctx, meta_obj, "module", value,
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+        goto fail;
     JSValue reg_func =
         JS_NewCFunction(ctx, tjs__module_register, "register", 2);
-    JS_DefinePropertyValueStr(ctx, meta_obj, "register", reg_func,
-                              JS_PROP_C_W_E);
+    if (JS_IsException(reg_func) ||
+        JS_DefinePropertyValueStr(ctx, meta_obj, "register", reg_func,
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+        goto fail;
 #endif
 
 	// try js resolver
 	if(!JS_IsUndefined(trt->module.metaloader)){
-		JSValueConst args[] = { JS_NewString(ctx, module_name), meta_obj };
+		value = JS_NewString(ctx, module_name);
+		if (JS_IsException(value)) goto fail;
+		JSValueConst args[] = { value, meta_obj };
 		JSValue ret = JS_Call(ctx, trt->module.metaloader, JS_UNDEFINED, 2, args);
 		JS_FreeValue(ctx, args[0]);
-		JS_FreeValue(ctx, meta_obj);
-		JS_FreeCString(ctx, module_name);
 		if (JS_IsException(ret)) {
 			JS_FreeValue(ctx, ret);
-			return -1;
+			goto fail;
 		}
 		JS_FreeValue(ctx, ret);
-		return 0;
+		goto done;
 	}
 
     /* realpath() cannot resolve builtin modules: their source may not exist. */
@@ -593,9 +613,7 @@ int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpat
         if (r != 0) {
             uv_fs_req_cleanup(&req);
             JS_ThrowTypeError(ctx, "realpath failure");
-            JS_FreeCString(ctx, module_name);
-			JS_FreeValue(ctx, meta_obj);
-            return -1;
+            goto fail;
         }
         js__pstrcpy(buf, sizeof(buf), "file://");
         js__pstrcat(buf, sizeof(buf), req.ptr);
@@ -618,17 +636,40 @@ int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpat
         js__pstrcat(buf, sizeof(buf), module_name);
     }
 
-    JS_FreeCString(ctx, module_name);
-
-    JS_DefinePropertyValueStr(ctx, meta_obj, "url", JS_NewString(ctx, buf), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, meta_obj, "main", JS_NewBool(ctx, is_main), JS_PROP_C_W_E);
+    value = JS_NewString(ctx, buf);
+    if (JS_IsException(value) ||
+        JS_DefinePropertyValueStr(ctx, meta_obj, "url", value,
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+        goto fail;
+    if (JS_DefinePropertyValueStr(ctx, meta_obj, "main", JS_NewBool(ctx, is_main),
+                                  JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+        goto fail;
     if (use_realpath) {
-        JS_DefinePropertyValueStr(ctx, meta_obj, "dirname", JS_NewString(ctx, module_dirname), JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, meta_obj, "basename", JS_NewString(ctx, module_basename), JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, meta_obj, "path", JS_NewString(ctx, buf + 7), JS_PROP_C_W_E);
+        value = JS_NewString(ctx, module_dirname);
+        if (JS_IsException(value) ||
+            JS_DefinePropertyValueStr(ctx, meta_obj, "dirname", value,
+                                      JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+            goto fail;
+        value = JS_NewString(ctx, module_basename);
+        if (JS_IsException(value) ||
+            JS_DefinePropertyValueStr(ctx, meta_obj, "basename", value,
+                                      JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+            goto fail;
+        value = JS_NewString(ctx, buf + 7);
+        if (JS_IsException(value) ||
+            JS_DefinePropertyValueStr(ctx, meta_obj, "path", value,
+                                      JS_PROP_C_W_E | JS_PROP_THROW) < 0)
+            goto fail;
     }
+done:
+    r = JS_MarkModuleImportMetaInitialized(ctx, m);
+    JS_FreeCString(ctx, module_name);
     JS_FreeValue(ctx, meta_obj);
-    return 0;
+    return r;
+fail:
+    JS_FreeCString(ctx, module_name);
+    JS_FreeValue(ctx, meta_obj);
+    return -1;
 }
 
 static inline void tjs__normalize_pathsep(char *name) {
@@ -645,16 +686,18 @@ static inline void tjs__normalize_pathsep(char *name) {
 #endif
 }
 
-static char *tjs__module_normalizer_impl(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, bool pass_attributes) {
+static char *tjs__module_normalizer_impl(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, int operation, bool pass_attributes, bool pass_operation) {
 #if 0
     printf("normalize: %s %s\n", base_name, name);
 #endif
 
 	TJSRuntime* trt = TJS_GetRuntime(ctx);
 	if (!JS_IsUndefined(trt->module.resolver)){
-		JSValueConst args[] = { JS_NewString(ctx, name), JS_NewString(ctx, base_name), attributes };
-		JSValue ret = JS_Call(ctx, trt->module.resolver, JS_NULL, pass_attributes ? 3 : 2, args);
+		JSValueConst args[] = { JS_NewString(ctx, name), JS_NewString(ctx, base_name), attributes, JS_NewInt32(ctx, operation) };
+		int arg_count = pass_operation ? 4 : pass_attributes ? 3 : 2;
+		JSValue ret = JS_Call(ctx, trt->module.resolver, JS_NULL, arg_count, args);
 		for(int i = 0; i < 2; i++) JS_FreeValue(ctx, args[i]);
+		JS_FreeValue(ctx, args[3]);
 
 		if(JS_IsString(ret)){
 			const char* str = JS_ToCString(ctx, ret);
@@ -751,11 +794,15 @@ static char *tjs__module_normalizer_impl(JSContext *ctx, const char *base_name, 
 }
 
 char *tjs__module_normalizer(JSContext *ctx, const char *base_name, const char *name, void *opaque) {
-    return tjs__module_normalizer_impl(ctx, base_name, name, JS_UNDEFINED, false);
+	return tjs__module_normalizer_impl(ctx, base_name, name, JS_UNDEFINED, 0, false, false);
 }
 
 char *tjs__module_normalizer_attr(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, void *opaque) {
-    return tjs__module_normalizer_impl(ctx, base_name, name, attributes, true);
+	return tjs__module_normalizer_impl(ctx, base_name, name, attributes, 0, true, false);
+}
+
+char *tjs__module_normalizer_operation(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, int operation, void *opaque) {
+	return tjs__module_normalizer_impl(ctx, base_name, name, attributes, operation, true, true);
 }
 
 #undef TJS__PATHSEP

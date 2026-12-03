@@ -531,6 +531,28 @@ endif()
 # the COLUMN_METADATA check probed.
 target_link_libraries(libcjs PRIVATE ${CJS_SQLITE3_LINK})
 
+file(GLOB _CJS_ABI_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/deps/quickjs/*.h")
+set(_CJS_ABI_FILES
+    ${_CJS_ABI_HEADERS}
+    CMakeLists.txt deps/quickjs/CMakeLists.txt
+    deps/quickjs/quickjs.c deps/quickjs/libregexp.c
+    deps/quickjs/libunicode.c deps/quickjs/dtoa.c
+    src/mod_engine.c src/modules.c src/private.h src/utils.c src/vm.c)
+get_target_property(_CJS_QJS_DEFINES qjs COMPILE_DEFINITIONS)
+get_target_property(_CJS_QJS_OPTIONS qjs COMPILE_OPTIONS)
+get_directory_property(_CJS_DIRECTORY_DEFINES COMPILE_DEFINITIONS)
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _CJS_BUILD_TYPE)
+set(_CJS_ABI_INPUT "${CMAKE_SYSTEM_NAME};${CMAKE_SYSTEM_PROCESSOR};${CMAKE_SIZEOF_VOID_P};${CMAKE_C_COMPILER_ID};${CMAKE_C_COMPILER_VERSION};${CMAKE_C_FLAGS};${CMAKE_C_FLAGS_${_CJS_BUILD_TYPE}};${_CJS_QJS_DEFINES};${_CJS_QJS_OPTIONS};${_CJS_DIRECTORY_DEFINES}")
+foreach(_CJS_ABI_FILE IN LISTS _CJS_ABI_FILES)
+    get_filename_component(_CJS_ABI_PATH "${_CJS_ABI_FILE}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    file(SHA256 "${_CJS_ABI_PATH}" _CJS_ABI_HASH)
+    string(APPEND _CJS_ABI_INPUT ";${_CJS_ABI_HASH}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_CJS_ABI_PATH}")
+endforeach()
+string(SHA256 CJS_BYTECODE_ABI "${_CJS_ABI_INPUT}")
+configure_file(src/bytecode-abi.h.in "${CMAKE_CURRENT_BINARY_DIR}/bytecode-abi.h" @ONLY)
+target_include_directories(libcjs PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 add_executable(cjs-cli
     src/cli.c
 )

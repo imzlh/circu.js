@@ -41,6 +41,9 @@ declare namespace CModuleEngine {
      */
     export const DUMP_NODEBUG: number;
 
+    /** Preserve generated debug coordinates instead of applying runtime source maps. */
+    export const DUMP_RAW_DEBUG: number;
+
     /**
      * disable source code in dump function
      */
@@ -61,6 +64,12 @@ declare namespace CModuleEngine {
      * default dump, include bytecode, deep dump
      */
     export const DUMP_DEFAULT: number;
+
+    /**
+     * Read module bytecode without resolving dependencies. Use with
+     * `deserialize()` before binding host names and resolving the module.
+     */
+    export const READ_DEFERRED_MODULE: number;
 
     /**
      * compile code with async eval support
@@ -148,6 +157,8 @@ declare namespace CModuleEngine {
     export interface EngineVersions {
         /** QuickJS engine version */
         quickjs: string;
+        /** Native bytecode and module-host build fingerprint. */
+        bytecodeAbi: string;
         /** txiki.js version */
         tjs: string;
         /** libuv version */
@@ -237,9 +248,11 @@ declare namespace CModuleEngine {
      * their native QuickJS values.
      *
      * @param bytecode Serialized bytecode
+     * @param flags Additional read flags, ORed with the default bytecode,
+     * reference, and shared-array-buffer flags.
      * @returns Deserialized object
      */
-    export function deserialize<T = unknown>(bytecode: Uint8Array): T;
+    export function deserialize<T = unknown>(bytecode: Uint8Array, flags?: number): T;
 
     /**
      * Run a value previously compiled with `eval(..., EVAL_COMPILE_ONLY)`
@@ -299,6 +312,23 @@ declare namespace CModuleEngine {
      */
     export function decodeU16String(buffer: Uint16Array | ArrayBuffer): string;
 
+    export enum ModuleState {
+        Unlinked = 0,
+        Linking,
+        Linked,
+        Evaluating,
+        EvaluatingAsync,
+        Evaluated,
+        Failed,
+        Disposed
+    }
+
+    export enum ModuleOperation {
+        StaticImport = 0,
+        DynamicImport = 1,
+        Require = 2
+    }
+
     /**
      * Low-level QuickJS module wrapper.
      *
@@ -322,9 +352,11 @@ declare namespace CModuleEngine {
          * Compile module source as an ES module.
          *
          * The module is compiled only. Call `resolve()` to link dependencies or
-         * `eval()` to resolve and evaluate it.
+         * `eval()` to resolve and evaluate it. Supplying `hostNames`, including
+         * an empty array, defers dependency resolution so those lexical host
+         * bindings can be initialized with `bind()` first.
          */
-        constructor(content: string | globalThis.Uint8Array | ArrayBuffer, filename: string);
+        constructor(content: string | globalThis.Uint8Array | ArrayBuffer, filename: string, hostNames?: string[]);
 
         /**
          * Get module (JSModuleDef) pointer address
@@ -336,6 +368,9 @@ declare namespace CModuleEngine {
          */
         get meta(): ImportMeta;
 
+        /** Complete host metadata initialization without freezing import.meta. */
+        markMetaInitialized(): void;
+
         /**
          * Get the live module namespace object.
          *
@@ -344,6 +379,23 @@ declare namespace CModuleEngine {
          * source module must be linked or evaluated before reading this property.
          */
         get namespace(): Record<string, unknown>;
+
+        /** Native dependency slots, ordered by index. */
+        get requests(): ReadonlyArray<{
+            specifier: string;
+            attributes?: Record<string, string>;
+        }>;
+
+        /** True when this module or a linked dependency uses top-level await. */
+        get isAsync(): boolean;
+
+        /** Explicit module result slot; initially undefined and independent of namespace. */
+        get result(): unknown;
+
+        /** Whether the explicit result slot has been initialized. */
+        get hasResult(): boolean;
+
+        get state(): ModuleState;
 
         /**
          * Export module as bytecode
@@ -361,9 +413,48 @@ declare namespace CModuleEngine {
         eval(): Promise<any>;
 
         /**
+         * Observe asynchronous or completed evaluation without resolving or
+         * initializing import.meta again. Throws for synchronous evaluation in
+         * progress or when evaluation has not started.
+         */
+        observeEvaluation(): Promise<void>;
+
+        /** Evaluate synchronously, rejecting graphs containing top-level await. */
+        evalSync(): void;
+
+        /**
          * Start resolving dependencies. Throws on error
          */
         resolve(): void;
+
+        /**
+         * Initialize a lexical host binding declared in the constructor's
+         * `hostNames` array. Bindings must be set before `resolve()` or `eval()`;
+         * the first resolution attempt seals host initialization, even if it
+         * fails. A source declaration with the same name shadows the host name.
+         * @param name Host binding name
+         * @param value Binding value
+         */
+        bind(name: string, value: unknown): void;
+
+        /** Bind a staged dependency slot to a staged or committed module. */
+        setDependency(index: number, target: Module): void;
+
+        /** Set the explicit module result, including undefined. */
+        setResult(value: unknown): void;
+
+        /** Enable dynamic named exports for this module's namespace. */
+        enableOpenExports(): void;
+
+        /**
+         * Hide a namespace property while preserving named-import bindings.
+         * Configure before the first resolution attempt or namespace access.
+         * This host policy is not serialized by dump().
+         */
+        hideNamespaceExport(name: string): void;
+
+        /** Publish or update a runtime export; returns false for static exports. */
+        setExport(name: string, value: unknown): boolean;
 
         /**
          * Add or update a live runtime export.
@@ -385,11 +476,47 @@ declare namespace CModuleEngine {
         unref(name: string): void;
     }
 
+    /** Explicit module graph preparation transaction. */
+    export class ModuleTransaction {
+        private constructor();
+
+        /** Compile without publishing; native compilation failure aborts the transaction. */
+        compile(content: string | globalThis.Uint8Array | ArrayBuffer,
+                filename: string, hostNames?: string[]): Module;
+
+        /**
+         * Restore one unstripped module dump without publishing it.
+         * The dump must come from compile().dump() with the exact filename
+         * and hostNames schema; restore failures abort the transaction.
+         */
+        restore(content: globalThis.Uint8Array | ArrayBuffer,
+                filename: string, hostNames?: string[]): Module;
+
+        /** Link and publish all staged modules atomically. */
+        commit(): void;
+
+        /** Discard all staged modules and invalidate their graph edges. */
+        rollback(): void;
+    }
+
+    /** Ownership handle for a module hook installation. */
+    export interface ModuleHooks {
+        /** Clear hooks when still current; returns false when superseded. */
+        dispose(): boolean;
+    }
+
+    /** Create an isolated module graph preparation transaction. */
+    export function createModuleTransaction(): ModuleTransaction;
+
     /**
      * Replace VM module hooks for this runtime.
      *
      * These hooks are replacement hooks, not append-only listeners. Installing
      * a new loader/resolver/init/attr checker overwrites the previous one.
+     * The returned handle clears this installation only while it remains current;
+     * it does not restore hooks that were installed before it.
+     * Omitted load/resolve/init/attrchk hooks preserve their previous callbacks,
+     * while an omitted dynamicImport hook restores native dynamic loading.
      *
      * @param options Options object
      */
@@ -405,19 +532,23 @@ declare namespace CModuleEngine {
          * Module resolver function
          * NOTE: qjs-ng supports import attributes, get from `attr` parameter
          */
-        resolve?: (name: string, parent: string, attr: Record<string, unknown>) => string;
+        resolve?: (name: string, parent: string, attr?: Record<string, unknown>, operation?: ModuleOperation) => string;
+
+        dynamicImport?: (specifier: string, parent: string | null,
+                         attributes: Readonly<Record<string, string>>) => Promise<Record<string, unknown>>;
 
         /**
          * Module initialization function
+         * Pass null to restore native import.meta initialization.
          */
-        init?: (name: string, importMeta: Record<string, unknown>) => void;
+        init?: ((name: string, importMeta: Record<string, unknown>) => void) | null;
 
         /**
          * Import attribute check function
          * Only checks support, full validation should be in `resolve`
          */
         attrchk?: (attr: Record<string, unknown>) => void;
-    }): void;
+    }): ModuleHooks;
 
     /**
      * Get/Set Promise hook

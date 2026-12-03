@@ -948,7 +948,10 @@ static JSValue tjs__eval_module_content(JSContext *ctx,
     /* Compile then run to be able to set import.meta */
     JSValue ret = JS_Eval(ctx, content, len, specifier, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
     if (!JS_IsException(ret)) {
-        js_module_set_import_meta(ctx, ret, use_real_path, is_main);
+        if (js_module_set_import_meta(ctx, ret, use_real_path, is_main) < 0) {
+            JS_FreeValue(ctx, ret);
+            return JS_EXCEPTION;
+        }
         ret = JS_EvalFunction(ctx, ret);
     }
 

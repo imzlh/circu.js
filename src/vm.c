@@ -520,9 +520,12 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
 
     /* loader for ES modules */
     JS_SetModuleLoaderFunc2(rt, tjs__module_normalizer, tjs__module_loader, tjs__module_checkattr, qrt);
-    JS_SetModuleNormalizeFunc2(rt, tjs__module_normalizer_attr);
+	JS_SetModuleNormalizeFunc3(rt, tjs__module_normalizer_operation);
     qrt->module.resolver = qrt->module.loader =
-        qrt->module.metaloader = qrt->module.attrchecker = JS_UNDEFINED;
+        qrt->module.metaloader = qrt->module.attrchecker =
+        qrt->module.dynamic_importer = JS_UNDEFINED;
+    qrt->module.hook_generation = 0;
+    qrt->module.hook_owner = 0;
 
     /* unhandled promise rejection tracker */
     JS_SetHostPromiseRejectionTracker(rt, tjs__promise_rejection_tracker, NULL);
@@ -684,8 +687,13 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     JSValue old_loader = qrt->module.loader;
     JSValue old_metaloader = qrt->module.metaloader;
     JSValue old_attrchecker = qrt->module.attrchecker;
+    JSValue old_dynamic_importer = qrt->module.dynamic_importer;
+    JS_SetDynamicImportFunc(qrt->rt, NULL, NULL);
     qrt->module.resolver = qrt->module.loader =
-        qrt->module.metaloader = qrt->module.attrchecker = JS_UNDEFINED;
+        qrt->module.metaloader = qrt->module.attrchecker =
+        qrt->module.dynamic_importer = JS_UNDEFINED;
+    qrt->module.hook_generation = 0;
+    qrt->module.hook_owner = 0;
 
     /* Now free the JSValues.  If any C closure still holds a reference,
      * ASan will flag the access to old_resolver/old_loader below. */
@@ -693,6 +701,7 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     JS_FreeValue(ctx, old_loader);
     JS_FreeValue(ctx, old_metaloader);
     JS_FreeValue(ctx, old_attrchecker);
+    JS_FreeValue(ctx, old_dynamic_importer);
 
     /* remove built-in data */
     JS_FreeValue(ctx, qrt->builtins.worker_udata);

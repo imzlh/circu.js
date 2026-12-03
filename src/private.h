@@ -166,6 +166,9 @@ struct TJSRuntime {
 		JSValue loader;
 		JSValue metaloader;
 		JSValue attrchecker;
+		JSValue dynamic_importer;
+		uint64_t hook_generation;
+		uint64_t hook_owner;
 
 		JSValue imod_ns;
 		JSValue dyn_registry;       /* name -> path map for external native modules */
@@ -367,6 +370,7 @@ JSValue tjs__mod_list_init(JSContext* ctx);
 JSModuleDef *tjs__module_loader(JSContext *ctx, const char *module_name, void *opaque, JSValueConst attributes);
 char *tjs__module_normalizer(JSContext *ctx, const char *base_name, const char *name, void *opaque);
 char *tjs__module_normalizer_attr(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, void *opaque);
+char *tjs__module_normalizer_operation(JSContext *ctx, const char *base_name, const char *name, JSValueConst attributes, int operation, void *opaque);
 int tjs__module_checkattr(JSContext *ctx, void *opaque, JSValueConst attributes);
 
 int js_module_set_import_meta(JSContext *ctx, JSValue func_val, bool use_realpath, bool is_main);
