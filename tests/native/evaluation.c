@@ -80,6 +80,8 @@ int main(void) {
         "success.then(result => { globalThis.answer = result.value; });"
         "first.cancel();"
     );
+    tjs__evaluation_deliver(ctx);
+    evaluate(ctx, "check(next.pending && !next.cancelled, 'stale targeted delivery');");
     drain_jobs(runtime);
     evaluate(ctx,
         "check(answer === 42 && !next.pending && !next.cancelled, 'subsequent evaluation');"
