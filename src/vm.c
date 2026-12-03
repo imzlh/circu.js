@@ -424,11 +424,6 @@ bool tjs__is_worker_stopping(TJSRuntime* qrt) {
          atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire));
 }
 
-static int tjs__worker_interrupt_handler(JSContext* ctx, void* opaque) {
-    (void) ctx;
-    return tjs__is_worker_stopping(opaque);
-}
-
 TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     JSRuntime* rt = NULL;
     TJSRuntime* qrt = tjs__mallocz(sizeof(*qrt));
@@ -436,6 +431,8 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
         return NULL;
     atomic_init(&qrt->jobs.stop_pending, false);
     atomic_init(&qrt->termination_requested, false);
+    atomic_init(&qrt->evaluation.state, 0);
+    qrt->evaluation.owner = JS_UNDEFINED;
 
     memcpy(&qrt->options, options, sizeof(*options));
 
@@ -477,8 +474,8 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     /* Worker support */
     qrt->is_worker = is_worker;
     JS_SetCanBlock(rt, true);
-    if (is_worker)
-        JS_SetInterruptHandler(rt, tjs__worker_interrupt_handler, qrt);
+    JS_SetInterruptHandler(rt, tjs__evaluation_interrupt, qrt);
+    JS_SetExecutionScopeJobHook(rt, tjs__evaluation_job_hook, qrt);
     init_list_head(&qrt->workers);
     init_list_head(&qrt->streams);
     init_list_head(&qrt->msgpipes);
@@ -622,6 +619,7 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     JS_SetHostPromiseRejectionTracker(qrt->rt, NULL, NULL);
     JS_SetScriptBoundaryHook(qrt->rt, NULL, NULL);
     JS_SetBacktraceHook(qrt->rt, NULL, NULL);
+    tjs__evaluation_cleanup(qrt);
 
     /* Cleanup may pump libuv; stop JS scheduling before any native teardown. */
     uv_close((uv_handle_t*) &qrt->jobs.prepare, NULL);

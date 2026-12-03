@@ -27,11 +27,15 @@
 #include "private.h"
 #include "utils.h"
 
+#include <signal.h>
+#include <uv/embedder.h>
+
 typedef struct {
     JSContext *ctx;
+    TJSRuntime *trt;
     int closed;
     int finalized;
-    uv_signal_t handle;
+    uv_signal_ingress_t handle;
     int sig_num;
     JSValue func;
 
@@ -50,9 +54,11 @@ static void uv__signal_close_cb(uv_handle_t *handle) {
 }
 
 static void maybe_close(TJSSignalHandler *sh) {
-    if (!uv_is_closing((uv_handle_t *) &sh->handle)) {
-        uv_close((uv_handle_t *) &sh->handle, uv__signal_close_cb);
+    if (!uv_is_closing((uv_handle_t *) &sh->handle.handle)) {
+        uv_close((uv_handle_t *) &sh->handle.handle, uv__signal_close_cb);
     }
+    if (sh->trt->evaluation.signal_owner == sh)
+        sh->trt->evaluation.signal_owner = NULL;
 }
 
 static void tjs_signal_handler_finalizer(JSRuntime *rt, JSValue val) {
@@ -87,6 +93,19 @@ static void uv__signal_cb(uv_signal_t *handle, int sig_num) {
     tjs_call_handler(sh->ctx, sh->func, 0, NULL);
 }
 
+static int tjs_signal_ingress(void *opaque, int sig_num) {
+    return tjs__evaluation_request(opaque);
+}
+
+static void tjs_signal_delivery(uv_signal_t *handle, int sig_num, int targeted) {
+    TJSSignalHandler *sh = handle->data;
+    if (targeted)
+        tjs__evaluation_deliver(sh->ctx);
+    JSValue arg = JS_NewBool(sh->ctx, targeted);
+    tjs_call_handler(sh->ctx, sh->func, 1, &arg);
+    JS_FreeValue(sh->ctx, arg);
+}
+
 static JSValue tjs_signal(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     TJSRuntime *qrt = TJS_GetRuntime(ctx);
     if (!qrt || qrt->is_worker) {
@@ -104,6 +123,12 @@ static JSValue tjs_signal(JSContext *ctx, JSValue this_val, int argc, JSValue *a
         return JS_ThrowTypeError(ctx, "not a function");
     }
 
+    bool interrupt_evaluation = argc >= 3 && JS_ToBool(ctx, argv[2]);
+    if (interrupt_evaluation && sig_num != SIGINT)
+        return JS_ThrowTypeError(ctx, "evaluation interruption requires SIGINT");
+    if (interrupt_evaluation && !atomic_is_lock_free(&qrt->evaluation.state))
+        return JS_ThrowTypeError(ctx, "evaluation interruption requires lock-free atomics");
+
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_PROCESS | TJS_CAP_IO_WATCH, TJS_CAP_FLAG_REPLACEABLE, "signals.watch"), (void)0);
 
     JSValue obj = JS_NewObjectClass(ctx, tjs_signal_handler_class_id);
@@ -117,31 +142,41 @@ static JSValue tjs_signal(JSContext *ctx, JSValue this_val, int argc, JSValue *a
         return JS_ThrowOutOfMemory(ctx);
     }
 
-    int r = uv_signal_init(tjs_get_loop(ctx), &sh->handle);
+    if (interrupt_evaluation && qrt->evaluation.signal_owner) {
+        JS_FreeValue(ctx, obj);
+        tjs__free(sh);
+        return JS_ThrowTypeError(ctx, "an evaluation interrupt signal handler is already active");
+    }
+
+    sh->ctx = ctx;
+    sh->trt = qrt;
+    sh->sig_num = sig_num;
+    if (interrupt_evaluation)
+        qrt->evaluation.signal_owner = sh;
+
+    int r = interrupt_evaluation
+        ? uv_signal_ingress_init(tjs_get_loop(ctx), &sh->handle,
+                                 tjs_signal_ingress, tjs_signal_delivery, qrt)
+        : uv_signal_init(tjs_get_loop(ctx), &sh->handle.handle);
     if (r != 0) {
+        if (qrt->evaluation.signal_owner == sh)
+            qrt->evaluation.signal_owner = NULL;
         JS_FreeValue(ctx, obj);
         tjs__free(sh);
         return tjs_throw_errno(ctx, r);
     }
 
-    sh->handle.data = sh;
+    sh->handle.handle.data = sh;
+    sh->func = JS_DupValue(ctx, func);
+    JS_SetOpaque(obj, sh);
 
-    r = uv_signal_start(&sh->handle, uv__signal_cb, sig_num);
+    r = uv_signal_start(&sh->handle.handle, uv__signal_cb, sig_num);
     if (r != 0) {
-        /* uv_close before free; close cb frees sh when closed && finalized. */
-        sh->finalized = 1;
-        uv_close((uv_handle_t *) &sh->handle, uv__signal_close_cb);
         JS_FreeValue(ctx, obj);
         return tjs_throw_errno(ctx, r);
     }
-    uv_unref((uv_handle_t *) &sh->handle);
+    uv_unref((uv_handle_t *) &sh->handle.handle);
 
-    sh->ctx = ctx;
-    sh->sig_num = sig_num;
-    sh->handle.data = sh;
-    sh->func = JS_DupValue(ctx, func);
-
-    JS_SetOpaque(obj, sh);
     return obj;
 }
 
@@ -173,7 +208,7 @@ static const JSCFunctionListEntry tjs_signal_handler_proto_funcs[] = {
 };
 
 static const JSCFunctionListEntry tjs_signal_funcs[] = {
-    TJS_CFUNC_DEF("signal", 2, tjs_signal),
+    TJS_CFUNC_DEF("signal", 3, tjs_signal),
 };
 
 void tjs__mod_signals_init(JSContext *ctx, JSValue ns) {

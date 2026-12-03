@@ -334,6 +334,7 @@ add_library(libcjs STATIC
     src/mod_bjson.c
     src/mod_dns.c
     src/mod_engine.c
+    src/evaluation.c
     src/mod_ffi.c
     src/mod_fs.c
     src/mod_asyncfs.c
@@ -597,6 +598,8 @@ if(BUILD_TESTING)
         target_compile_definitions(class_ids_test PRIVATE CJS_HAVE_BROTLI)
     endif()
     cjs_add_native_test(evbus_api_test tests/native/evbus_api.c)
+    cjs_add_native_test(evaluation_test tests/native/evaluation.c)
+    set_tests_properties(evaluation_test PROPERTIES TIMEOUT 10)
     cjs_add_native_test(message_clone_test tests/native/message_clone.c)
     cjs_add_native_test(dns_error_test tests/native/dns_error.c)
     cjs_add_native_test(streams_runtime_test tests/native/streams_runtime.c)

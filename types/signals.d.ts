@@ -73,7 +73,12 @@ declare namespace CModuleSignals {
     /**
      * Register a callback for a signal number.
      *
-     * @throws {TypeError} When called inside a worker.
+     * With `interruptEvaluation: true`, SIGINT requests cancellation of the
+     * active engine Evaluation. Its callback receives whether that delivery
+     * targeted an evaluation; only one interrupt handler may be active per runtime.
+     *
+     * @throws {TypeError} When called inside a worker, when interruption is
+     * requested for another signal, or when an interrupt handler is already active.
      *
      * The native handle is immediately `uv_unref()`'d, so it does not keep the
      * runtime alive by itself.
@@ -84,5 +89,7 @@ declare namespace CModuleSignals {
      *   sigint.close();
      * });
      */
-    export function signal(sigNum: Signal, handler: () => void): SignalHandler;
+    export function signal(sigNum: Signal, handler: () => void, interruptEvaluation?: false): SignalHandler;
+    export function signal(sigNum: Signal, handler: (targeted: boolean) => void, interruptEvaluation: true): SignalHandler;
+    export function signal(sigNum: Signal, handler: (targeted?: boolean) => void, interruptEvaluation: boolean): SignalHandler;
 }

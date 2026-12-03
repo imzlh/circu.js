@@ -2025,6 +2025,10 @@ static JSValue tjs_waitIO(JSContext* ctx, JSValue this_val, int argc, JSValue *a
     const int MAX_ITERATIONS = 1000;
 
     while (JS_PromiseState(ctx, argv[0]) == JS_PROMISE_PENDING) {
+        if (JS_IsException(tjs__evaluation_check_interrupt(ctx))) {
+            abort_exception = JS_EXCEPTION;
+            break;
+        }
         // Safety: prevent infinite loops
         if (++loop_iterations > MAX_ITERATIONS) {
             abort_exception = JS_ThrowInternalError(ctx, "waitIO: too many iterations");
@@ -2033,7 +2037,13 @@ static JSValue tjs_waitIO(JSContext* ctx, JSValue this_val, int argc, JSValue *a
         }
 
         // Run event loop to process I/O
+        JSExecutionScope *scope = JS_SetExecutionScope(trt->rt, NULL);
         int uv_result = uv_run(loop, UV_RUN_ONCE);
+        JS_SetExecutionScope(trt->rt, scope);
+        if (JS_IsException(tjs__evaluation_check_interrupt(ctx))) {
+            abort_exception = JS_EXCEPTION;
+            break;
+        }
 
         // Check if loop is dead and no pending jobs
         if (uv_result == 0 && uv_loop_alive(loop) == 0 && !JS_IsJobPending(JS_GetRuntime(ctx))) {
@@ -2044,7 +2054,7 @@ static JSValue tjs_waitIO(JSContext* ctx, JSValue this_val, int argc, JSValue *a
         if (!JS_IsUndefined(abort_check)) {
             JSValue ret = JS_Call(ctx, abort_check, this_val, 0, NULL);
             if (JS_IsException(ret)) {
-                abort_exception = JS_GetException(ctx);
+                abort_exception = JS_EXCEPTION;
                 aborted = true;
                 break;
             }
@@ -2053,7 +2063,7 @@ static JSValue tjs_waitIO(JSContext* ctx, JSValue this_val, int argc, JSValue *a
             JS_FreeValue(ctx, ret);
 
             if (is_true == -1) {
-                abort_exception = JS_GetException(ctx);
+                abort_exception = JS_EXCEPTION;
                 aborted = true;
                 break;
             }
@@ -2209,6 +2219,7 @@ static const JSCFunctionListEntry tjs_module_operation_enum[] = {
 
 void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
     JS_SetPropertyFunctionList(ctx, ns, tjs_engine_funcs, countof(tjs_engine_funcs));
+    tjs__evaluation_init(ctx, ns);
 
     JSValue versions = JS_NewObjectProto(ctx, JS_NULL);
     JS_DefinePropertyValueStr(ctx, versions, "quickjs", JS_NewString(ctx, JS_GetVersion()), JS_PROP_C_W_E);

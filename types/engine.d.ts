@@ -227,6 +227,17 @@ declare namespace CModuleEngine {
      */
     export function eval<T = unknown>(code: string, moduleName: string, flags?: number): T | globalThis.Promise<T>;
 
+    export interface Evaluation {
+        run<T = unknown>(code: string, moduleName?: string): globalThis.Promise<{ value: T }>;
+        /** Cancel engine-managed continuations after active frames unwind. */
+        cancel(): void;
+        readonly pending: boolean;
+        readonly cancelled: boolean;
+    }
+
+    /** Create a single-use global async evaluation. Only one may be pending. */
+    export function createEvaluation(): Evaluation;
+
     /**
      * Serialize a QuickJS object or bytecode-bearing value with `JS_WriteObject`.
      *

@@ -107,6 +107,12 @@ struct TJSRuntime {
 
     bool is_worker;
     _Atomic bool termination_requested;
+    struct {
+        atomic_uint state;
+        unsigned int next_epoch;
+        JSValue owner;
+        void *signal_owner;
+    } evaluation;
     TJSEvBus *evbus;
     /* Worker exit uses an uncatchable exception only to unwind JS. */
     bool explicit_exit;
@@ -258,6 +264,15 @@ const char *tjs__dns_uv_gai_code(int status);
 void tjs__mod_dns_cleanup_runtime(TJSRuntime *trt);
 void tjs__mod_dns_drain_runtime(TJSRuntime *trt);
 void tjs__mod_engine_init(JSContext *ctx, JSValue ns);
+void tjs__evaluation_init(JSContext *ctx, JSValue ns);
+void tjs__evaluation_cleanup(TJSRuntime *trt);
+int tjs__evaluation_request(TJSRuntime *trt);
+int tjs__evaluation_interrupt(JSContext *ctx, void *opaque);
+JSValue tjs__evaluation_check_interrupt(JSContext *ctx);
+void tjs__evaluation_deliver(JSContext *ctx);
+void tjs__evaluation_job_hook(JSRuntime *rt, JSContext *ctx,
+                              JSExecutionScope *scope, JSValue *result,
+                              void *opaque);
 void tjs__mod_evbus_init(JSContext *ctx, JSValue ns);
 JSValue tjs__mod_evbus_dispatch_runtime_event(JSContext *ctx, int32_t event_name,
                                               JSValueConst data);
