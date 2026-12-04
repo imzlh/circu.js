@@ -800,7 +800,7 @@ static JSValue js_module_set_result(JSContext *ctx, JSValueConst this_val,
 }
 
 static JSValue js_module_set_export(JSContext *ctx, JSValueConst this_val,
-                                    int argc, JSValueConst *argv)
+                                    int argc, JSValueConst *argv, int accessor)
 {
     tjs_module_t *module = JS_GetOpaque2(ctx, this_val, js_module_class_id);
     JSAtom name;
@@ -808,12 +808,14 @@ static JSValue js_module_set_export(JSContext *ctx, JSValueConst this_val,
     if (!module)
         return JS_EXCEPTION;
     if (argc < 2 || !JS_IsString(argv[0]))
-        return JS_ThrowTypeError(ctx, "setExport() requires a name and value");
+        return JS_ThrowTypeError(ctx, "%s() requires a name and %s",
+            accessor ? "setExportGetter" : "setExport", accessor ? "getter" : "value");
     name = JS_ValueToAtom(ctx, argv[0]);
     if (name == JS_ATOM_NULL)
         return JS_EXCEPTION;
-    result = JS_SetModuleRuntimeExport(ctx, module->def, name,
-                                       JS_DupValue(ctx, argv[1]));
+    result = accessor
+        ? JS_SetModuleRuntimeExportGetter(ctx, module->def, name, JS_DupValue(ctx, argv[1]))
+        : JS_SetModuleRuntimeExport(ctx, module->def, name, JS_DupValue(ctx, argv[1]));
     JS_FreeAtom(ctx, name);
     if (result < 0)
         return JS_EXCEPTION;
@@ -1153,7 +1155,8 @@ static const JSCFunctionListEntry js_module_proto_funcs[] = {
     JS_CFUNC_DEF("bind", 2, js_module_bind),
     JS_CFUNC_DEF("setDependency", 2, js_module_set_dependency),
     JS_CFUNC_DEF("setResult", 1, js_module_set_result),
-    JS_CFUNC_DEF("setExport", 2, js_module_set_export),
+    JS_CFUNC_MAGIC_DEF("setExport", 2, js_module_set_export, 0),
+    JS_CFUNC_MAGIC_DEF("setExportGetter", 2, js_module_set_export, 1),
     JS_CFUNC_DEF("enableOpenExports", 0, js_module_enable_open_exports),
     JS_CFUNC_DEF("hideNamespaceExport", 1, js_module_hide_namespace_export),
     JS_CFUNC_DEF("export", 0, js_module_export),
@@ -1986,6 +1989,55 @@ TJS_ENGINE_PREDICATE(isWeakSet, JS_IsWeakSet)
 
 #undef TJS_ENGINE_PREDICATE
 
+static JSValue tjs_getModuleNamespaceExportDescriptor(JSContext *ctx, JSValue this_val,
+                                                       int argc, JSValue *argv) {
+    JSPropertyDescriptor descriptor;
+    JSAtom name;
+    JSValue object;
+    int found, result = 0;
+    if (argc < 2 || !JS_IsString(argv[1]))
+        return JS_ThrowTypeError(ctx, "getModuleNamespaceExportDescriptor() requires a namespace and name");
+    name = JS_ValueToAtom(ctx, argv[1]);
+    if (name == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    found = JS_GetModuleNamespaceExportDescriptor(ctx, &descriptor, argv[0], name);
+    JS_FreeAtom(ctx, name);
+    if (found < 0)
+        return JS_EXCEPTION;
+    if (!found)
+        return JS_UNDEFINED;
+    object = JS_NewObject(ctx);
+    if (!JS_IsException(object)) {
+        if (descriptor.flags & JS_PROP_GETSET) {
+            result = JS_DefinePropertyValueStr(ctx, object, "get",
+                JS_DupValue(ctx, descriptor.getter), JS_PROP_C_W_E);
+            if (result >= 0)
+                result = JS_DefinePropertyValueStr(ctx, object, "set",
+                    JS_DupValue(ctx, descriptor.setter), JS_PROP_C_W_E);
+        } else {
+            result = JS_DefinePropertyValueStr(ctx, object, "value",
+                JS_DupValue(ctx, descriptor.value), JS_PROP_C_W_E);
+            if (result >= 0)
+                result = JS_DefinePropertyValueStr(ctx, object, "writable",
+                    JS_NewBool(ctx, descriptor.flags & JS_PROP_WRITABLE), JS_PROP_C_W_E);
+        }
+        if (result >= 0)
+            result = JS_DefinePropertyValueStr(ctx, object, "enumerable",
+                JS_NewBool(ctx, descriptor.flags & JS_PROP_ENUMERABLE), JS_PROP_C_W_E);
+        if (result >= 0)
+            result = JS_DefinePropertyValueStr(ctx, object, "configurable",
+                JS_NewBool(ctx, descriptor.flags & JS_PROP_CONFIGURABLE), JS_PROP_C_W_E);
+        if (result < 0) {
+            JS_FreeValue(ctx, object);
+            object = JS_EXCEPTION;
+        }
+    }
+    JS_FreeValue(ctx, descriptor.value);
+    JS_FreeValue(ctx, descriptor.getter);
+    JS_FreeValue(ctx, descriptor.setter);
+    return object;
+}
+
 static JSValue tjs_detachArrayBuffer(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if(argc == 0 || !JS_IsArrayBuffer(argv[0]))
         return JS_ThrowTypeError(ctx, "first argument is not an ArrayBuffer");
@@ -2144,6 +2196,7 @@ static const JSCFunctionListEntry tjs_engine_funcs[] = {
     TJS_CFUNC_DEF("isMapIterator", 1, tjs_isMapIterator),
     TJS_CFUNC_DEF("isSetIterator", 1, tjs_isSetIterator),
     TJS_CFUNC_DEF("isModuleNamespaceObject", 1, tjs_isModuleNamespaceObject),
+    TJS_CFUNC_DEF("getModuleNamespaceExportDescriptor", 2, tjs_getModuleNamespaceExportDescriptor),
     TJS_CFUNC_DEF("isDate", 1, tjs_isDate),
     TJS_CFUNC_DEF("isError", 1, tjs_isError),
     TJS_CFUNC_DEF("isMap", 1, tjs_isMap),

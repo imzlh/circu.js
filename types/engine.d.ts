@@ -467,6 +467,9 @@ declare namespace CModuleEngine {
         /** Publish or update a runtime export; returns false for static exports. */
         setExport(name: string, value: unknown): boolean;
 
+        /** Publish a lazy runtime export on a compiled module; returns false for static exports. */
+        setExportGetter(name: string, getter: () => unknown): boolean;
+
         /**
          * Add or update a live runtime export.
          *
@@ -596,6 +599,8 @@ declare namespace CModuleEngine {
     export function isMapIterator(value: unknown): boolean;
     export function isSetIterator(value: unknown): boolean;
     export function isModuleNamespaceObject(value: unknown): boolean;
+    /** Snapshot a native export descriptor without evaluating runtime getters. */
+    export function getModuleNamespaceExportDescriptor(namespace: object, name: string): PropertyDescriptor | undefined;
     export function isDate(value: unknown): boolean;
     export function isError(value: unknown): boolean;
     export function isMap(value: unknown): boolean;
