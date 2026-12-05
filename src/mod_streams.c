@@ -33,6 +33,7 @@
 
 #ifndef _WIN32
 #include <unistd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
@@ -1558,6 +1559,30 @@ static TJSStream *tjs_tcp_get(JSContext *ctx, JSValue obj) {
     return JS_GetOpaque2(ctx, obj, tjs_tcp_class_id);
 }
 
+static JSValue tjs_tcp_has_pending_read(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSStream *stream = tjs_tcp_get(ctx, this_val);
+    if (!stream) return JS_EXCEPTION;
+    if (uv_is_closing(&stream->h.handle)) return JS_TRUE;
+    TJS_CAPABILITY_REVALIDATE(tjs__capability_network(ctx, TJS_CAP_NETWORK | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "tcp.hasPendingRead", NULL), (void)0, if (uv_is_closing(&stream->h.handle)) return JS_TRUE);
+    uv_os_fd_t descriptor;
+    if (uv_fileno(&stream->h.handle, &descriptor) != 0) return JS_TRUE;
+#ifdef _WIN32
+    fd_set readable;
+    fd_set errors;
+    FD_ZERO(&readable);
+    FD_ZERO(&errors);
+    SOCKET socket = (SOCKET)(uintptr_t)descriptor;
+    FD_SET(socket, &readable);
+    FD_SET(socket, &errors);
+    struct timeval timeout = { 0, 0 };
+    int result = select(0, &readable, NULL, &errors, &timeout);
+#else
+    struct pollfd pending = { .fd = descriptor, .events = POLLIN };
+    int result = poll(&pending, 1, 0);
+#endif
+    return JS_NewBool(ctx, result != 0);
+}
+
 /* Forceful close: send RST instead of the graceful shutdown-and-drain that
  * uv_close performs, so the peer observes ECONNRESET immediately. Mirrors
  * tjs_stream_close, but routes the handle through uv_tcp_close_reset. */
@@ -2289,6 +2314,7 @@ static const JSCFunctionListEntry tjs_tcp_proto_funcs[] = {
     TJS_CFUNC_DEF("bind",         2, tjs_tcp_bind),
     TJS_CFUNC_DEF("setKeepAlive", 2, tjs_tcp_keepalive),
     TJS_CFUNC_DEF("setNoDelay",   1, tjs_tcp_nodelay),
+    TJS_CFUNC_DEF("hasPendingRead", 0, tjs_tcp_has_pending_read),
     TJS_CFUNC_DEF("reset",        0, tjs_tcp_reset),
 };
 

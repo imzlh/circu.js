@@ -181,6 +181,9 @@ declare namespace CModuleStreams {
      * TCP stream interface
      */
     export interface TCP extends Stream {
+        /** Check for data, EOF or an unusable socket without waiting or consuming bytes. */
+        hasPendingRead(): boolean;
+
         /**
          * Get local socket address info
          * @returns Object with address, port, family info
