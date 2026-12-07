@@ -765,6 +765,60 @@ await test('ffi callbacks support reentry and logical self-close', () => {
     }
 });
 
+await test('ffi stored callbacks survive releasing their last owner during invocation', async () => {
+    const library = ffi.open(fixturePath());
+    const store = library.bind([
+        types.void,
+        'ffi_fixture_store_callback',
+        types.function,
+    ]);
+    const invoke = library.bind([
+        types.i32,
+        'ffi_fixture_invoke_callback_once',
+        types.i32,
+        types.i32,
+    ]);
+    const call = library.bind([
+        types.i32,
+        'ffi_fixture_call_callback',
+        types.function,
+        types.i32,
+        types.i32,
+    ]);
+    const nested = ffi.callback([types.i32, types.i32, types.i32], (left, right) => {
+        engine.gc.run();
+        return left * 10 + right;
+    });
+    try {
+        for (const collect of [false, true]) {
+            let callback = ffi.callback([types.i32, types.i32, types.i32], (left, right) => {
+                callback = null;
+                if (collect) engine.gc.run();
+                return call(nested.pointer, left, right);
+            });
+            const weak = new WeakRef(callback);
+            store(callback.pointer);
+            assertEquals(invoke(4, 2), 42);
+            await collectUnreachableFfiOwners();
+            assertEquals(weak.deref(), undefined);
+        }
+
+        let throwing = ffi.callback([types.i32, types.i32, types.i32], () => {
+            throwing.close();
+            throwing = null;
+            engine.gc.run();
+            throw new Error('stored callback sentinel');
+        });
+        store(throwing.pointer);
+        assertThrows(() => invoke(4, 2), 'stored callback sentinel');
+        await collectUnreachableFfiOwners();
+    } finally {
+        store(null);
+        nested.close();
+        library.close();
+    }
+});
+
 await test('ffi callbacks reject calls from a foreign native thread safely', () => {
     const library = ffi.open(fixturePath());
     let entered = false;

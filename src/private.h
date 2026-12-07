@@ -139,6 +139,8 @@ struct TJSRuntime {
 
     /* Opaque cleanup queue owned by mod_ffi.c. */
     void *ffi_cleanup;
+    size_t ffi_native_depth;
+    bool ffi_cleanup_draining;
 
 	bool freeing;
     struct {

@@ -39,6 +39,7 @@ FFI_FIXTURE_EXPORT int32_t ffi_fixture_global = 0x12345678;
 static const char ffi_fixture_message[] = "circu ffi fixture";
 static void *ffi_fixture_message_pointer = (void *)ffi_fixture_message;
 static uint32_t ffi_fixture_disposed_count;
+static ffi_fixture_binary_callback ffi_fixture_saved_callback;
 
 FFI_FIXTURE_EXPORT int32_t ffi_fixture_add_i32(int32_t left, int32_t right) {
     return left + right;
@@ -127,6 +128,16 @@ ffi_fixture_transform_array_record(ffi_fixture_array_record record) {
 FFI_FIXTURE_EXPORT int32_t ffi_fixture_call_callback(ffi_fixture_binary_callback callback,
                                                      int32_t left,
                                                      int32_t right) {
+    return callback(left, right);
+}
+
+FFI_FIXTURE_EXPORT void ffi_fixture_store_callback(ffi_fixture_binary_callback callback) {
+    ffi_fixture_saved_callback = callback;
+}
+
+FFI_FIXTURE_EXPORT int32_t ffi_fixture_invoke_callback_once(int32_t left, int32_t right) {
+    ffi_fixture_binary_callback callback = ffi_fixture_saved_callback;
+    ffi_fixture_saved_callback = NULL;
     return callback(left, right);
 }
 

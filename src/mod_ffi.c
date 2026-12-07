@@ -54,7 +54,9 @@ static JSClassID type_class, pointer_class, owned_class;
 static JSClassID library_class, bound_class, callback_class;
 static thread_local int last_errno;
 
-typedef enum { CLEANUP_STATE_UNREF, CLEANUP_DISPOSE } CleanupKind;
+typedef enum {
+    CLEANUP_STATE_UNREF, CLEANUP_DISPOSE, CLEANUP_CALLBACK_RELEASE,
+} CleanupKind;
 
 struct FfiCleanupNode {
     FfiCleanupNode *next;
@@ -130,15 +132,16 @@ struct FfiBindCache {
 };
 
 struct FfiCallback {
+    FfiCleanupNode cleanup;
     FfiSignature sig;
     ffi_closure *closure;
     void *code;
-    JSValue function;
+    JSValue function, self;
     JSContext *ctx;
     uv_thread_t thread;
     atomic_uint_fast64_t foreign_calls;
     atomic_bool foreign_reported;
-    bool closed;
+    bool closed, pinned;
 };
 
 typedef struct {
@@ -311,11 +314,13 @@ static void state_defer_unref(JSRuntime *rt, FfiLibraryState *state) {
         cleanup_enqueue(JS_GetRuntimeOpaque(rt), &state->cleanup);
     }
 }
-static void dispose_job_run(FfiDisposeJob *job, bool capture) {
+static void dispose_job_run(TJSRuntime *trt, FfiDisposeJob *job, bool capture) {
     void *resource = job->resource_addr;
     void *args[] = { &resource };
     if (job->state) job->state->active_calls++;
+    trt->ffi_native_depth++;
     ffi_call(&job->cif, FFI_FN(job->disposer_addr), NULL, args);
+    trt->ffi_native_depth--;
     if (capture) capture_errno(job->state);
     if (job->state) {
         assert(job->state->active_calls > 0);
@@ -325,15 +330,18 @@ static void dispose_job_run(FfiDisposeJob *job, bool capture) {
     state_owned_unref(job->state);
     tjs__free(job);
 }
-static thread_local bool cleanup_draining;
 void tjs__mod_ffi_drain_runtime(TJSRuntime *trt) {
-    if (!trt || cleanup_draining) return;
-    cleanup_draining = true;
+    if (!trt || trt->ffi_cleanup_draining || trt->ffi_native_depth) return;
+    trt->ffi_cleanup_draining = true;
     FfiCleanupNode *node;
     while ((node = trt->ffi_cleanup) != NULL) {
         trt->ffi_cleanup = node->next;
         if (node->kind == CLEANUP_DISPOSE) {
-            dispose_job_run((FfiDisposeJob *)node, false);
+            dispose_job_run(trt, (FfiDisposeJob *)node, false);
+        } else if (node->kind == CLEANUP_CALLBACK_RELEASE) {
+            FfiCallback *callback = (FfiCallback *)node;
+            callback->pinned = false;
+            JS_FreeValueRT(trt->rt, callback->self);
         } else {
             FfiLibraryState *state = (FfiLibraryState *)node;
             state->cleanup_queued = false;
@@ -342,7 +350,7 @@ void tjs__mod_ffi_drain_runtime(TJSRuntime *trt) {
             while (count--) state_unref(state);
         }
     }
-    cleanup_draining = false;
+    trt->ffi_cleanup_draining = false;
 }
 
 /* Pointer objects */
@@ -1216,8 +1224,11 @@ static JSValue call_bound(JSContext *ctx, JSValueConst func, FfiBound *bound,
     };
     active_call = &call_frame;
     if (bound->state) bound->state->active_calls++;
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    trt->ffi_native_depth++;
     ffi_call(&signature->cif, FFI_FN(bound->addr),
              result_size ? result : NULL, args);
+    trt->ffi_native_depth--;
     capture_errno(bound->state);
     if (bound->state) {
         assert(bound->state->active_calls > 0);
@@ -1712,19 +1723,27 @@ static void callback_invoke(ffi_cif *cif, void *result, void **args,
         return;
     }
     JSContext *ctx = callback->ctx;
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    trt->ffi_native_depth++;
+    if (!callback->pinned) {
+        callback->pinned = true;
+        JS_DupValue(ctx, callback->self);
+        /* Reclaim only after the libffi trampoline has returned. */
+        cleanup_enqueue(trt, &callback->cleanup);
+    }
     unsigned nargs = callback->sig.nargs;
     size_t values_size;
     if (!size_mul((size_t)nargs, sizeof(JSValue), &values_size)) {
         JS_ThrowRangeError(ctx, "callback argument array is too large");
         callback_zero(callback, result);
         latch_exception(callback);
-        return;
+        goto done;
     }
     JSValue *values = nargs ? js_malloc(ctx, values_size) : NULL;
     if (nargs && !values) {
         callback_zero(callback, result);
         latch_exception(callback);
-        return;
+        goto done;
     }
     unsigned made = 0;
     for (; made < nargs; made++) {
@@ -1750,6 +1769,8 @@ static void callback_invoke(ffi_cif *cif, void *result, void **args,
         }
         JS_FreeValue(ctx, return_value);
     }
+done:
+    trt->ffi_native_depth--;
 }
 static JSValue callback_create(JSContext *ctx, JSValueConst self, int argc,
                                JSValueConst *argv) {
@@ -1792,6 +1813,8 @@ static JSValue callback_create(JSContext *ctx, JSValueConst self, int argc,
             ctx, "cannot prepare callback: %s", status_name(status));
     }
     callback->function = JS_DupValue(ctx, argv[1]);
+    callback->self = obj;
+    callback->cleanup.kind = CLEANUP_CALLBACK_RELEASE;
     callback->ctx = ctx;
     callback->thread = uv_thread_self();
     JS_SetOpaque(obj, callback);
@@ -1836,14 +1859,14 @@ static JSClassDef callback_def = {
 
 /* Owned pointers copy the disposer address/CIF and pin the relevant library
  * states until disposal completes outside the GC finalizer. */
-static void owned_dispose(OwnedPointer *owned) {
+static void owned_dispose(TJSRuntime *trt, OwnedPointer *owned) {
     if (!owned->armed || !owned->pointer.valid) return;
     owned->armed = false;
     owned->pointer.addr = NULL;
     owned->pointer.valid = false;
     FfiDisposeJob *job = owned->job;
     owned->job = NULL;
-    dispose_job_run(job, true);
+    dispose_job_run(trt, job, true);
 }
 static JSValue owned_close(JSContext *ctx, JSValueConst self, int argc,
                            JSValueConst *argv) {
@@ -1851,7 +1874,7 @@ static JSValue owned_close(JSContext *ctx, JSValueConst self, int argc,
     (void)argv;
     OwnedPointer *owned = JS_GetOpaque2(ctx, self, owned_class);
     if (!owned) return JS_EXCEPTION;
-    owned_dispose(owned);
+    owned_dispose(TJS_GetRuntime(ctx), owned);
     return JS_UNDEFINED;
 }
 static JSValue owned_release(JSContext *ctx, JSValueConst self, int argc,
