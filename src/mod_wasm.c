@@ -394,6 +394,18 @@ static void tjs_wasm_instance_mark(JSRuntime *rt, JSValue val, JS_MarkFunc *mark
         }
         for (uint32_t j = 0; j < i->function_import_count; j++)
             JS_MarkValue(rt, i->function_imports[j].func, mark_func);
+        for (TJSWasmImportGroup *group = i->owned_function_groups; group;
+             group = group->next) {
+            for (uint32_t index = 0; index < group->count; index++)
+                JS_MarkValue(rt, group->ctxs[index].func, mark_func);
+        }
+        for (uint32_t index = 0; index < i->owned_function_extern_count;
+             index++) {
+            JS_MarkValue(rt, i->owned_function_externs[index].provider,
+                         mark_func);
+            JS_MarkValue(rt, i->owned_function_externs[index].owner,
+                         mark_func);
+        }
     }
 }
 
@@ -1629,7 +1641,9 @@ static TJSWasmExternImport *tjs__wasm_configured_extern_at(
     return index < instance_import_count ? instance_imports + index : NULL;
 }
 
-static JSValue tjs_wasm_buildinstance(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
+                                       int argc, JSValue *argv,
+                                       JSValueConst before_initialize) {
     TJSWasmModule *m = tjs_wasm_module_get(ctx, this_val);
     if (!m) {
         return JS_EXCEPTION;
@@ -1648,9 +1662,6 @@ static JSValue tjs_wasm_buildinstance(JSContext *ctx, JSValue this_val, int argc
     TJSWasmExternImport *instance_function_externs = NULL;
     uint32_t instance_function_extern_count = 0;
     if (argc > 0 && !JS_IsUndefined(argv[0])) {
-        if (!JS_IsObject(argv[0]) || JS_IsNull(argv[0])) {
-            return JS_ThrowTypeError(ctx, "instantiate options must be an object");
-        }
         if (tjs__wasm_get_u32_option(ctx, argv[0], "stackSize",
                                      TJS__WASM_DEFAULT_STACK_SIZE,
                                      TJS__WASM_MIN_STACK_SIZE,
@@ -1878,6 +1889,7 @@ static JSValue tjs_wasm_buildinstance(JSContext *ctx, JSValue this_val, int argc
     inst_args->extern_binding_count = native_binding_count;
     inst_args->host_function_bindings = host_function_bindings;
     inst_args->host_function_binding_count = host_function_binding_count;
+    inst_args->defer_initialize = !JS_IsUndefined(before_initialize);
 
     // Instantiate the module
     i->module_inst = wasm_runtime_instantiate_ex2(m->module, inst_args,
@@ -1939,7 +1951,62 @@ static JSValue tjs_wasm_buildinstance(JSContext *ctx, JSValue this_val, int argc
 
     i->module_owner = JS_DupValue(ctx, this_val);
 
+    if (!JS_IsUndefined(before_initialize)) {
+        JSValue result = JS_Call(ctx, before_initialize, JS_UNDEFINED, 1, &obj);
+        if (JS_IsException(result)) {
+            JS_FreeValue(ctx, obj);
+            return result;
+        }
+        JS_FreeValue(ctx, result);
+        if (!wasm_initialize((WASMModuleInstance *)i->module_inst, false,
+                             i->exec_env)) {
+            JSValue error;
+            if (i->has_pending_exception) {
+                JSValue exception = i->pending_exception;
+                i->pending_exception = JS_UNDEFINED;
+                i->has_pending_exception = false;
+                tjs__wasm_clear_pending_exception_traps(i);
+                error = JS_Throw(ctx, exception);
+            }
+            else {
+                const char *exception =
+                    wasm_runtime_get_exception(i->module_inst);
+                error = tjs_throw_wasm_error(
+                    ctx, "RuntimeError", exception ? exception : "initialization failed");
+                wasm_runtime_clear_exception(i->module_inst);
+            }
+            JS_FreeValue(ctx, obj);
+            return error;
+        }
+    }
+
     return obj;
+}
+
+static JSValue tjs_wasm_buildinstance(JSContext *ctx, JSValue this_val,
+                                     int argc, JSValue *argv) {
+    TJSWasmModule *module = tjs_wasm_module_get(ctx, this_val);
+    if (!module)
+        return JS_EXCEPTION;
+    JSValue before_initialize = JS_UNDEFINED;
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+        if (!JS_IsObject(argv[0]) || JS_IsNull(argv[0]))
+            return JS_ThrowTypeError(ctx, "instantiate options must be an object");
+        before_initialize = JS_GetPropertyStr(ctx, argv[0], "beforeInitialize");
+        if (JS_IsException(before_initialize))
+            return JS_EXCEPTION;
+        if (!JS_IsUndefined(before_initialize)
+            && (!JS_IsFunction(ctx, before_initialize)
+                || !tjs__wasm_is_bytecode_module(module->module))) {
+            JS_FreeValue(ctx, before_initialize);
+            return JS_ThrowTypeError(
+                ctx, "beforeInitialize requires a function and a bytecode module");
+        }
+    }
+    JSValue result = tjs__wasm_buildinstance(ctx, this_val, argc, argv,
+                                             before_initialize);
+    JS_FreeValue(ctx, before_initialize);
+    return result;
 }
 
 static const char *tjs__wasm_valkind_name(wasm_valkind_t kind) {

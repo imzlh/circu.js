@@ -134,6 +134,7 @@ declare namespace CModuleWASM {
         boundsChecks?: boolean;
         /** Per-instance host callbacks, matched to function import occurrences. */
         functions?: ImportFunctionDescriptor[];
+        beforeInitialize?: (instance: Instance) => void;
     }
 
     export interface ModuleInfo {
