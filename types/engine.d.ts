@@ -238,6 +238,9 @@ declare namespace CModuleEngine {
     /** Create a single-use global async evaluation. Only one may be pending. */
     export function createEvaluation(): Evaluation;
 
+    /** Call synchronously outside the current evaluation scope; return the result unchanged. */
+    export function runOutsideEvaluation<T>(callback: () => T): T;
+
     /**
      * Serialize a QuickJS object or bytecode-bearing value with `JS_WriteObject`.
      *

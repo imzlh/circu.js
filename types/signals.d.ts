@@ -16,6 +16,12 @@ declare namespace CModuleSignals {
          */
         close(): void;
 
+        /** Keep the runtime alive while monitoring this signal. */
+        ref(): void;
+
+        /** Allow the runtime to exit while this signal remains monitored. */
+        unref(): void;
+
         /**
          * Signal number monitored by this handler.
          */
@@ -80,8 +86,8 @@ declare namespace CModuleSignals {
      * @throws {TypeError} When called inside a worker, when interruption is
      * requested for another signal, or when an interrupt handler is already active.
      *
-     * The native handle is immediately `uv_unref()`'d, so it does not keep the
-     * runtime alive by itself.
+     * The native handle starts unreferenced, so it does not keep the runtime
+     * alive unless `ref()` is called.
      *
      * @example
      * const signalsMod = import.meta.use('signals');

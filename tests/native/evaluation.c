@@ -85,6 +85,155 @@ int main(void) {
     drain_jobs(runtime);
     evaluate(ctx,
         "check(answer === 42 && !next.pending && !next.cancelled, 'subsequent evaluation');"
+        "globalThis.importEntered = globalThis.importFinished = globalThis.importResumed = 0;"
+        "globalThis.importGate = new Promise(resolve => { globalThis.openImportGate = resolve; });"
+        "globalThis.importHooks = engine.onModule({ dynamicImport: async () => {"
+        "  importEntered++;"
+        "  await importGate;"
+        "  importFinished++;"
+        "  return { answer: 42 };"
+        "} });"
+        "globalThis.heldImport = engine.createEvaluation();"
+        "heldImport.run(\"const heldNamespace = await import('evaluation:held');\" +"
+        "  'importResumed++; heldNamespace.answer', '<held-import>').then("
+        "  () => { globalThis.heldFulfilled = true; },"
+        "  error => { globalThis.heldFailure = error; });"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(importEntered === 1 && importFinished === 0 && heldImport.pending, 'import hook suspended');"
+        "heldImport.cancel();"
+    );
+    tjs__evaluation_deliver(ctx);
+    evaluate(ctx, "openImportGate();");
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(!heldImport.pending && heldImport.cancelled, 'import cancellation state');"
+        "check(globalThis.heldFulfilled !== true && heldFailure.name === 'AbortError', 'import cancellation');"
+        "check(heldFailure.code === 'ERR_SCRIPT_EXECUTION_INTERRUPTED', 'import cancellation code');"
+        "check(importFinished === 0 && importResumed === 0, 'cancelled import continuation');"
+        "globalThis.importGate = new Promise(resolve => { globalThis.openImportGate = resolve; });"
+        "globalThis.queuedImport = engine.createEvaluation();"
+        "queuedImport.run(\"await import('evaluation:queued'); importResumed++\", '<queued-import>').then("
+        "  () => { globalThis.queuedFulfilled = true; },"
+        "  error => { globalThis.queuedFailure = error; });"
+        "queuedImport.cancel();"
+    );
+    tjs__evaluation_deliver(ctx);
+    evaluate(ctx, "openImportGate();");
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(!queuedImport.pending && queuedImport.cancelled, 'queued import cancellation state');"
+        "check(globalThis.queuedFulfilled !== true && queuedFailure.name === 'AbortError', 'queued import cancellation');"
+        "check(importEntered === 1 && importFinished === 0 && importResumed === 0, 'cancelled import job');"
+        "globalThis.importGate = new Promise(resolve => { globalThis.openImportGate = resolve; });"
+        "globalThis.normalImport = engine.createEvaluation();"
+        "normalImport.run(\"const normalNamespace = await import('evaluation:normal');\" +"
+        "  'importResumed++; normalNamespace.answer', '<normal-import>').then("
+        "  result => { globalThis.importAnswer = result.value; },"
+        "  error => { globalThis.normalFailure = error; });"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(importEntered === 2 && importFinished === 0 && normalImport.pending, 'subsequent import suspended');"
+        "openImportGate();"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(importAnswer === 42 && importFinished === 1 && importResumed === 1, 'subsequent import completion');"
+        "check(!normalImport.pending && !normalImport.cancelled && !globalThis.normalFailure, 'subsequent import state');"
+        "check(importHooks.dispose(), 'import hooks disposal');"
+        "globalThis.heldImport = globalThis.queuedImport = globalThis.normalImport = null;"
+        "globalThis.importHooks = globalThis.importGate = globalThis.openImportGate = null;"
+        "globalThis.moduleEntered = globalThis.moduleResumed = 0;"
+        "globalThis.moduleGate = new Promise(resolve => { globalThis.openModuleGate = resolve; });"
+        "globalThis.ownedModule = new engine.Module("
+        "  'moduleEntered++; await gate; moduleResumed++; export const answer = 42;',"
+        "  'evaluation:owned-module', ['gate']);"
+        "ownedModule.bind('gate', moduleGate);"
+        "globalThis.startOwnedModule = () => {"
+        "  globalThis.moduleCompletion = ownedModule.eval();"
+        "  return moduleCompletion;"
+        "};"
+        "globalThis.moduleEvaluation = engine.createEvaluation();"
+        "moduleEvaluation.run('await startOwnedModule()', '<owned-module>').then("
+        "  () => { globalThis.moduleEvaluationFulfilled = true; },"
+        "  error => { globalThis.moduleEvaluationFailure = error; });"
+        "moduleCompletion.then("
+        "  () => { globalThis.moduleFulfilled = true; },"
+        "  error => { globalThis.moduleFailure = error; });"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(moduleEntered === 1 && moduleResumed === 0 && moduleEvaluation.pending, 'module suspended');"
+        "check(ownedModule.state === engine.ModuleState.EvaluatingAsync, 'module async state');"
+        "moduleEvaluation.cancel();"
+    );
+    tjs__evaluation_deliver(ctx);
+    evaluate(ctx, "openModuleGate();");
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(!moduleEvaluation.pending && moduleEvaluation.cancelled, 'module cancellation state');"
+        "check(globalThis.moduleEvaluationFulfilled !== true && moduleEvaluationFailure.name === 'AbortError', 'module cancellation');"
+        "check(moduleEvaluationFailure.code === 'ERR_SCRIPT_EXECUTION_INTERRUPTED', 'module cancellation code');"
+        "check(globalThis.moduleFulfilled !== true && moduleFailure === moduleEvaluationFailure, 'module completion cancellation identity');"
+        "check(ownedModule.state === engine.ModuleState.Failed && moduleResumed === 0, 'cancelled module cannot resume');"
+        "globalThis.externalEntered = globalThis.externalResumed = globalThis.parentResumed = 0;"
+        "globalThis.externalGate = new Promise(resolve => { globalThis.openExternalGate = resolve; });"
+        "globalThis.moduleTransaction = engine.createModuleTransaction();"
+        "globalThis.externalModule = moduleTransaction.compile("
+        "  'externalEntered++; await gate; externalResumed++; export const answer = 42;',"
+        "  'evaluation:external-module', ['gate']);"
+        "externalModule.bind('gate', externalGate);"
+        "globalThis.parentModule = moduleTransaction.compile("
+        "  \"import { answer } from 'evaluation:external-module'; parentResumed++; export { answer };\","
+        "  'evaluation:parent-module');"
+        "parentModule.setDependency(0, externalModule);"
+        "moduleTransaction.commit();"
+        "globalThis.externalCompletion = externalModule.eval();"
+        "externalCompletion.then("
+        "  () => { globalThis.externalFulfilled = true; },"
+        "  error => { globalThis.externalFailure = error; });"
+        "globalThis.startParentModule = () => {"
+        "  globalThis.externalObservation = externalModule.observeEvaluation();"
+        "  globalThis.parentCompletion = parentModule.eval();"
+        "  return parentCompletion;"
+        "};"
+        "globalThis.parentEvaluation = engine.createEvaluation();"
+        "parentEvaluation.run('await startParentModule()', '<parent-module>').then("
+        "  () => { globalThis.parentEvaluationFulfilled = true; },"
+        "  error => { globalThis.parentEvaluationFailure = error; });"
+        "parentCompletion.then("
+        "  () => { globalThis.parentFulfilled = true; },"
+        "  error => { globalThis.parentFailure = error; });"
+        "externalObservation.then("
+        "  () => { globalThis.externalObserved = true; },"
+        "  error => { globalThis.externalObservationFailure = error; });"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(externalEntered === 1 && externalResumed === 0 && parentResumed === 0, 'shared dependency suspended');"
+        "check(parentEvaluation.pending && externalModule.state === engine.ModuleState.EvaluatingAsync, 'external module pending');"
+        "check(parentModule.state === engine.ModuleState.EvaluatingAsync, 'parent module pending');"
+        "parentEvaluation.cancel();"
+    );
+    tjs__evaluation_deliver(ctx);
+    evaluate(ctx, "openExternalGate();");
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(!parentEvaluation.pending && parentEvaluation.cancelled, 'parent cancellation state');"
+        "check(globalThis.parentEvaluationFulfilled !== true && parentEvaluationFailure.name === 'AbortError', 'parent cancellation');"
+        "check(parentEvaluationFailure.code === 'ERR_SCRIPT_EXECUTION_INTERRUPTED', 'parent cancellation code');"
+        "check(globalThis.parentFulfilled !== true && parentFailure === parentEvaluationFailure, 'parent completion cancellation identity');"
+        "check(parentModule.state === engine.ModuleState.Failed && parentResumed === 0, 'cancelled parent cannot execute');"
+        "check(externalFulfilled === true && externalObserved === true && externalResumed === 1, 'external module survives observer cancellation');"
+        "check(!globalThis.externalFailure && !globalThis.externalObservationFailure, 'external completion remains successful');"
+        "check(externalModule.state === engine.ModuleState.Evaluated && externalModule.namespace.answer === 42, 'external module evaluated');"
+        "globalThis.ownedModule = globalThis.externalModule = globalThis.parentModule = null;"
+        "globalThis.moduleEvaluation = globalThis.parentEvaluation = globalThis.moduleTransaction = null;"
+        "globalThis.moduleCompletion = globalThis.parentCompletion = globalThis.externalCompletion = null;"
+        "globalThis.externalObservation = globalThis.startOwnedModule = globalThis.startParentModule = null;"
+        "globalThis.moduleGate = globalThis.externalGate = globalThis.openModuleGate = globalThis.openExternalGate = null;"
         "globalThis.first = globalThis.next = globalThis.child = null;"
         "globalThis.output = globalThis.success = null;"
         "globalThis.abandoned = engine.createEvaluation();"

@@ -1548,6 +1548,18 @@ static JSValue tjs_eval(JSContext *ctx, JSValue this_val, int argc, JSValue *arg
     return obj;
 }
 
+static JSValue tjs_run_outside_evaluation(JSContext *ctx, JSValue this_val,
+                                          int argc, JSValue *argv) {
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "runOutsideEvaluation requires a callback");
+
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSExecutionScope *previous = JS_SetExecutionScope(rt, NULL);
+    JSValue result = JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+    JS_SetExecutionScope(rt, previous);
+    return result;
+}
+
 static JSValue tjs_serialize(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     size_t len = 0;
     int flags = JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_REFERENCE;
@@ -2173,6 +2185,7 @@ static const JSCFunctionListEntry tjs_engine_funcs[] = {
     TJS_CFUNC_DEF("setMaxStackSize", 1, tjs_setMaxStackSize),
     TJS_CFUNC_DEF("getScriptOrModuleName", 1, tjs_get_script_or_module_name),
     TJS_CFUNC_DEF("eval", 3, tjs_eval),
+    TJS_CFUNC_DEF("runOutsideEvaluation", 1, tjs_run_outside_evaluation),
     TJS_CFUNC_DEF("serialize", 2, tjs_serialize),
     TJS_CFUNC_DEF("deserialize", 1, tjs_deserialize),
     TJS_CFUNC_DEF("evalCompiled", 1, tjs_eval_compiled),

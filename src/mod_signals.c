@@ -193,6 +193,22 @@ static JSValue tjs_signal_handler_close(JSContext *ctx, JSValue this_val, int ar
     return JS_UNDEFINED;
 }
 
+static JSValue tjs_signal_handler_ref(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSignalHandler *sh = tjs_signal_handler_get(ctx, this_val);
+    if (!sh) return JS_EXCEPTION;
+    if (!uv_is_closing((uv_handle_t *) &sh->handle.handle))
+        uv_ref((uv_handle_t *) &sh->handle.handle);
+    return JS_UNDEFINED;
+}
+
+static JSValue tjs_signal_handler_unref(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSignalHandler *sh = tjs_signal_handler_get(ctx, this_val);
+    if (!sh) return JS_EXCEPTION;
+    if (!uv_is_closing((uv_handle_t *) &sh->handle.handle))
+        uv_unref((uv_handle_t *) &sh->handle.handle);
+    return JS_UNDEFINED;
+}
+
 static JSValue tjs_signal_handler_signal_get(JSContext *ctx, JSValue this_val) {
     TJSSignalHandler *sh = tjs_signal_handler_get(ctx, this_val);
     if (!sh) {
@@ -203,6 +219,8 @@ static JSValue tjs_signal_handler_signal_get(JSContext *ctx, JSValue this_val) {
 
 static const JSCFunctionListEntry tjs_signal_handler_proto_funcs[] = {
     TJS_CFUNC_DEF("close", 0, tjs_signal_handler_close),
+    TJS_CFUNC_DEF("ref", 0, tjs_signal_handler_ref),
+    TJS_CFUNC_DEF("unref", 0, tjs_signal_handler_unref),
     JS_CGETSET_DEF("signal", tjs_signal_handler_signal_get, NULL),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "Signal Handler", JS_PROP_CONFIGURABLE),
 };
