@@ -28,7 +28,7 @@ declare namespace CModuleWASM {
 
     export interface MemoryType {
         initial: number;
-        maximum: number;
+        maximum?: number;
         shared: boolean;
     }
 
@@ -153,7 +153,7 @@ declare namespace CModuleWASM {
 
     export interface MemoryInfo {
         currentPages: number;
-        maximumPages: number;
+        maximumPages?: number;
         bytesPerPage: number;
         shared: boolean;
     }

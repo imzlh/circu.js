@@ -2095,7 +2095,9 @@ static int tjs__wasm_define_external_type(JSContext *ctx, JSValueConst item,
                     JS_PROP_C_W_E) < 0
                 || JS_DefinePropertyValueStr(
                        ctx, item, "maximum",
-                       JS_NewUint32(ctx, wasm_memory_type_get_max_page_count(type)),
+                       type->flags & MAX_PAGE_COUNT_FLAG
+                           ? JS_NewUint32(ctx, wasm_memory_type_get_max_page_count(type))
+                           : JS_UNDEFINED,
                        JS_PROP_C_W_E) < 0)
                 return -1;
             return JS_DefinePropertyValueStr(
@@ -3088,7 +3090,8 @@ static JSValue tjs_wasm_resolvememoryimports(JSContext *ctx, JSValue this_val, i
                     tjs_throw_wasm_error(ctx, "LinkError", "memory initial page count too small");
                     goto fail;
                 }
-                if (has_max && maximum_val > mem_import->mem_type.max_page_count) {
+                if ((mem_import->mem_type.flags & MAX_PAGE_COUNT_FLAG)
+                    && (!has_max || maximum_val > mem_import->mem_type.max_page_count)) {
                     JS_FreeCString(ctx, mod_name);
                     JS_FreeCString(ctx, field_name);
                     JS_FreeValue(ctx, item);
@@ -3108,8 +3111,14 @@ static JSValue tjs_wasm_resolvememoryimports(JSContext *ctx, JSValue this_val, i
                 memset(mem, 0, sizeof(WASMMemory));
                 mem->num_bytes_per_page = 65536;
                 mem->init_page_count = initial_val;
-                mem->max_page_count = has_max ? maximum_val : initial_val;
-                mem->flags = has_max ? 1 : 0;
+                mem->max_page_count = has_max
+                    ? maximum_val
+                    : ((mem_import->mem_type.flags & MEMORY64_FLAG)
+                        ? DEFAULT_MEM64_MAX_PAGES : DEFAULT_MAX_PAGES);
+                mem->flags = mem_import->mem_type.flags
+                    & (MEMORY64_FLAG | SHARED_MEMORY_FLAG);
+                if (has_max)
+                    mem->flags |= MAX_PAGE_COUNT_FLAG;
 
                 /* Track for cleanup */
                 WASMMemory **new_arr = js_realloc(ctx, m->resolved_memories, sizeof(WASMMemory *) * (m->resolved_memory_count + 1));
@@ -4351,7 +4360,9 @@ static JSValue tjs_wasm_instance_memoryinfo_method(JSContext *ctx,
             JS_PROP_C_W_E) < 0
         || JS_DefinePropertyValueStr(
                ctx, info, "maximumPages",
-               JS_NewUint64(ctx, wasm_memory_get_max_page_count(memory)),
+               memory->has_max_page_count
+                   ? JS_NewUint64(ctx, memory->declared_max_page_count)
+                   : JS_UNDEFINED,
                JS_PROP_C_W_E) < 0
         || JS_DefinePropertyValueStr(
                ctx, info, "bytesPerPage",
@@ -4380,7 +4391,9 @@ static JSValue tjs__wasm_memory_info(JSContext *ctx,
             JS_PROP_C_W_E) < 0
         || JS_DefinePropertyValueStr(
                ctx, info, "maximumPages",
-               JS_NewUint64(ctx, wasm_memory_get_max_page_count(memory)),
+               memory->has_max_page_count
+                   ? JS_NewUint64(ctx, memory->declared_max_page_count)
+                   : JS_UNDEFINED,
                JS_PROP_C_W_E) < 0
         || JS_DefinePropertyValueStr(
                ctx, info, "bytesPerPage",
