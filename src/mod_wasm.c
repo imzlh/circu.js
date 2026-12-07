@@ -35,6 +35,7 @@
 
 /* Internal WAMR headers for direct access to import/instance structures */
 #include "../deps/wamr/core/iwasm/interpreter/wasm.h"
+#include "../deps/wamr/core/iwasm/interpreter/wasm_loader.h"
 #include "wasm_runtime.h"
 #if WASM_ENABLE_AOT != 0
 #include "../deps/wamr/core/iwasm/aot/aot_runtime.h"
@@ -2115,7 +2116,9 @@ static int tjs__wasm_define_external_type(JSContext *ctx, JSValueConst item,
                        JS_PROP_C_W_E) < 0
                 || JS_DefinePropertyValueStr(
                        ctx, item, "maximum",
-                       JS_NewUint32(ctx, wasm_table_type_get_max_size(type)),
+                       type->flags & MAX_TABLE_SIZE_FLAG
+                           ? JS_NewUint32(ctx, wasm_table_type_get_max_size(type))
+                           : JS_UNDEFINED,
                        JS_PROP_C_W_E) < 0)
                 return -1;
             return JS_DefinePropertyValueStr(
@@ -2901,7 +2904,8 @@ static JSValue tjs_wasm_resolvetableimports(JSContext *ctx, JSValue this_val, in
                     goto fail;
                 }
                 uint32_t import_max = tbl_import->table_type.max_size;
-                if (has_max && maximum_val > import_max) {
+                if ((tbl_import->table_type.flags & MAX_TABLE_SIZE_FLAG)
+                    && (!has_max || maximum_val > import_max)) {
                     JS_FreeCString(ctx, mod_name);
                     JS_FreeCString(ctx, field_name);
                     JS_FreeValue(ctx, item);
@@ -2921,9 +2925,11 @@ static JSValue tjs_wasm_resolvetableimports(JSContext *ctx, JSValue this_val, in
                 memset(tbl, 0, sizeof(WASMTable));
                 tbl->table_type.elem_type = elem_type;
                 tbl->table_type.init_size = initial_val;
-                tbl->table_type.max_size = has_max ? maximum_val : initial_val;
+                tbl->table_type.max_size = maximum_val;
                 tbl->table_type.flags = has_max ? 1 : 0;
-                tbl->table_type.possible_grow = has_max;
+                tbl->table_type.possible_grow = true;
+                wasm_loader_adjust_table_max_size(
+                    false, initial_val, has_max, &tbl->table_type.max_size);
 
                 /* Track for cleanup */
                 WASMTable **new_arr = js_realloc(ctx, m->resolved_tables, sizeof(WASMTable *) * (m->resolved_table_count + 1));
@@ -3521,14 +3527,8 @@ static int tjs__wasm_table_value(JSContext *ctx, TJSWasmInstance *owner,
     return -1;
 }
 
-static JSValue tjs_wasm_gettableinfoat(JSContext *ctx, JSValue this_val,
-                                       int argc, JSValue *argv) {
-    TJSWasmInstance *i = tjs_wasm_instance_get(ctx, argv[0]);
-    uint32_t index;
-    if (!i || JS_ToUint32(ctx, &index, argv[1])) return JS_EXCEPTION;
-    TJSWasmInstance *owner = tjs__wasm_canonical_extern(
-        ctx, i, WASM_IMPORT_EXPORT_KIND_TABLE, &index);
-    WASMTableInstance *table = tjs__wasm_table_at(owner, index);
+static JSValue tjs__wasm_table_info(JSContext *ctx,
+                                    const WASMTableInstance *table) {
     if (!table)
         return tjs_throw_wasm_error(ctx, "RuntimeError", "table not found");
     JSValue info = JS_NewObjectProto(ctx, JS_NULL);
@@ -3542,7 +3542,22 @@ static JSValue tjs_wasm_gettableinfoat(JSContext *ctx, JSValue this_val,
                               JS_NewUint32(ctx, table->cur_size), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, info, "max_size",
                               JS_NewUint32(ctx, table->max_size), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx, info, "maximum",
+        table->has_max_size ? JS_NewUint32(ctx, table->declared_max_size)
+                            : JS_UNDEFINED,
+        JS_PROP_C_W_E);
     return info;
+}
+
+static JSValue tjs_wasm_gettableinfoat(JSContext *ctx, JSValue this_val,
+                                       int argc, JSValue *argv) {
+    TJSWasmInstance *i = tjs_wasm_instance_get(ctx, argv[0]);
+    uint32_t index;
+    if (!i || JS_ToUint32(ctx, &index, argv[1])) return JS_EXCEPTION;
+    TJSWasmInstance *owner = tjs__wasm_canonical_extern(
+        ctx, i, WASM_IMPORT_EXPORT_KIND_TABLE, &index);
+    return tjs__wasm_table_info(ctx, tjs__wasm_table_at(owner, index));
 }
 
 static JSValue tjs_wasm_tablesizeat(JSContext *ctx, JSValue this_val,
@@ -3886,32 +3901,24 @@ static JSValue tjs_wasm_gettableinfo(JSContext *ctx, JSValue this_val, int argc,
         return JS_EXCEPTION;
     }
 
-    wasm_table_inst_t tbl;
-    if (!wasm_runtime_get_export_table_inst(i->module_inst, name, &tbl)) {
-        JS_FreeCString(ctx, name);
-        return tjs_throw_wasm_error(ctx, "RuntimeError", "table not found");
-    }
+    uint32_t index;
+    bool found = tjs__wasm_export_index(
+        i, name, WASM_IMPORT_EXPORT_KIND_TABLE, &index);
     JS_FreeCString(ctx, name);
-
-    const char *elem_kind_str;
-    switch (tbl.elem_kind) {
-        case WASM_FUNCREF:
-            elem_kind_str = "funcref";
-            break;
-        case WASM_EXTERNREF:
-            elem_kind_str = "externref";
-            break;
-        default:
-            elem_kind_str = "unknown";
-            break;
+    if (!found)
+        return tjs_throw_wasm_error(ctx, "RuntimeError", "table not found");
+    TJSWasmInstance *owner = tjs__wasm_canonical_extern(
+        ctx, i, WASM_IMPORT_EXPORT_KIND_TABLE, &index);
+    WASMTableInstance *table = tjs__wasm_table_at(owner, index);
+#if WASM_ENABLE_AOT != 0
+    if (!table) {
+        AOTModuleInstance *instance = (AOTModuleInstance *)owner->module_inst;
+        if (instance->module_type == Wasm_Module_AoT
+            && index < instance->table_count)
+            table = instance->tables[index];
     }
-
-    JSValue obj = JS_NewObject(ctx);
-    JS_DefinePropertyValueStr(ctx, obj, "element", JS_NewString(ctx, elem_kind_str), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, obj, "cur_size", JS_NewUint32(ctx, tbl.cur_size), JS_PROP_C_W_E);
-    JS_DefinePropertyValueStr(ctx, obj, "max_size", JS_NewUint32(ctx, tbl.max_size), JS_PROP_C_W_E);
-
-    return obj;
+#endif
+    return tjs__wasm_table_info(ctx, table);
 }
 
 static JSValue tjs_wasm_tablesize(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {

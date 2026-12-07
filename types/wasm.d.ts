@@ -35,7 +35,7 @@ declare namespace CModuleWASM {
     export interface TableType {
         element: ValueType;
         initial: number;
-        maximum: number;
+        maximum?: number;
         shared: boolean;
     }
 
@@ -115,6 +115,7 @@ declare namespace CModuleWASM {
         element: 'funcref' | 'externref' | 'unknown';
         cur_size: number;
         max_size: number;
+        maximum?: number;
     }
 
     export interface WasiOptions {
