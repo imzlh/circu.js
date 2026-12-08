@@ -176,12 +176,14 @@ static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at
 		return 0;
 	}
 
+	int callback_result = ev == EV_HEADERS_COMPLETE &&
+		JS_IsStrictEqual(ctx, ret, JS_NewInt32(ctx, 1));
 	JS_FreeValue(ctx, ret);
 	if (p->pause_requested) {
 		p->pause_requested = false;
 		return HPE_PAUSED;
 	}
-	return 0;
+	return callback_result;
 }
 
 /* ------------------------- llhttp callbacks -------------------------- */

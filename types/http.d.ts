@@ -151,6 +151,13 @@ declare namespace CModuleHTTP {
         length: number
     ) => void | Promise<void>;
 
+    /** Return 1 synchronously to complete the message without a body. */
+    export type HeadersCompleteCallback = (
+        buffer: BufferSource,
+        offset: number,
+        length: number
+    ) => void | 1 | Promise<void>;
+
     /**
      * HTTP Parser for requests and responses
      * 
@@ -233,7 +240,7 @@ declare namespace CModuleHTTP {
         onStatus: HttpCallback | undefined;
         onHeaderField: HttpCallback | undefined;
         onHeaderValue: HttpCallback | undefined;
-        onHeadersComplete: HttpCallback | undefined;
+        onHeadersComplete: HeadersCompleteCallback | undefined;
         onBody: HttpCallback | undefined;
         onMessageComplete: HttpCallback | undefined;
         onChunkHeader: HttpCallback | undefined;
