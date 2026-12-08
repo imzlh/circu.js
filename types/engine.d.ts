@@ -394,7 +394,7 @@ declare namespace CModuleEngine {
          */
         get namespace(): Record<string, unknown>;
 
-        /** Native dependency slots, ordered by index. */
+        /** Native dependency slots in static statement order, including repeated specifier/attribute pairs. */
         get requests(): ReadonlyArray<{
             specifier: string;
             attributes?: Record<string, string>;

@@ -87,6 +87,82 @@ await test('compiled ES modules expose live runtime-defined exports', async () =
   assertEquals(Object.keys(provider.namespace).sort().join(','), 'extra,fixed');
 });
 
+await test('transactions preserve repeated static slots, forwards and shared async evaluation', async () => {
+  const definitions = [
+    { name: 'first', source: 'export default 11; export const value = 10;', hosts: [] },
+    { name: 'second', source: 'export const value = 20;', hosts: [] },
+    { name: 'named', source: 'export const value = 30;', hosts: [] },
+    { name: 'namespace', source: 'export const value = 40;', hosts: [] },
+    { name: 'star', source: 'export const starValue = 50;', hosts: [] },
+    { name: 'async', source: `
+      state.started++;
+      await gate;
+      state.finished++;
+      export const value = 60;
+    `, hosts: ['state', 'gate'] },
+    { name: 'entry', source: `
+      import firstDefault, { value as first } from 'dynmod-slot-request' with { type: 'text' };
+      import { value as second } from 'dynmod-slot-request' with { type: 'text' };
+      export { value as forwarded } from 'dynmod-slot-request' with { type: 'text' };
+      export * as forwardedNamespace from 'dynmod-slot-request' with { type: 'text' };
+      export * from 'dynmod-slot-request' with { type: 'text' };
+      import { value as asyncFirst } from 'dynmod-slot-request' with { type: 'text' };
+      import { value as asyncSecond } from 'dynmod-slot-request' with { type: 'text' };
+      import 'dynmod-slot-request' with { type: 'text' };
+      state.parent++;
+      export function read() { return [firstDefault, first, second, asyncFirst, asyncSecond]; }
+    `, hosts: ['state'] },
+  ];
+  for (const mode of ['cold', 'restored']) {
+    const prefix = `dynmod-static-slots-${mode}`;
+    let transaction = engine.createModuleTransaction();
+    let modules = definitions.map(({ name, source, hosts }) =>
+      transaction.compile(source, `${prefix}/${name}.mjs`, hosts));
+    if (mode === 'restored') {
+      const dumps = modules.map(module => module.dump(engine.DUMP_DEFAULT | engine.DUMP_RAW_DEBUG));
+      transaction.rollback();
+      transaction = engine.createModuleTransaction();
+      modules = definitions.map(({ name, hosts }, index) =>
+        transaction.restore(dumps[index], `${prefix}/${name}.mjs`, hosts));
+    }
+    const shared = modules[5];
+    const importer = modules[6];
+    const state = { started: 0, finished: 0, parent: 0 };
+    let openGate;
+    const gate = new Promise(resolve => { openGate = resolve; });
+    shared.bind('state', state);
+    shared.bind('gate', gate);
+    importer.bind('state', state);
+    const requests = importer.requests;
+    assertEquals(requests.length, 8, mode);
+    for (const request of requests) {
+      assertEquals(request.specifier, 'dynmod-slot-request', mode);
+      assertEquals(request.attributes?.type, 'text', mode);
+    }
+    for (let index = 0; index < requests.length; index++) {
+      importer.setDependency(index, index < 5 ? modules[index] : shared);
+    }
+    assertThrowsTypeError(() => importer.setDependency(0, modules[1]));
+    transaction.commit();
+    assertEquals(importer.isAsync, true, mode);
+    const completion = importer.eval();
+    const observation = shared.observeEvaluation();
+    assertEquals(state.started, 1, mode);
+    assertEquals(state.finished, 0, mode);
+    assertEquals(state.parent, 0, mode);
+    openGate();
+    await Promise.all([completion, observation]);
+    const namespace = importer.namespace;
+    assertEquals(JSON.stringify(namespace.read()), '[11,10,20,60,60]', mode);
+    assertEquals(namespace.forwarded, 30, mode);
+    assertEquals(namespace.forwardedNamespace, modules[3].namespace, mode);
+    assertEquals(namespace.forwardedNamespace.value, 40, mode);
+    assertEquals(namespace.starValue, 50, mode);
+    await Promise.all([importer.eval(), shared.eval()]);
+    assertEquals(JSON.stringify(state), '{"started":1,"finished":1,"parent":1}', mode);
+  }
+});
+
 await test('compiled runtime exports support CJS binding names', async () => {
   const providerName = 'mod-compiled-cjs-bindings';
   const provider = new engine.Module('', providerName);
