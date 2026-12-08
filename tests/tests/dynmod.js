@@ -178,9 +178,9 @@ await test('compiled modules reject indirect export collisions safely', async ()
   assertEquals(facade.namespace.value, 1);
 });
 
-await test('export-star namespaces cannot freeze an unlinked export set', async () => {
+await test('export-star namespaces preserve static names without forwarding runtime names', async () => {
   const providerName = 'mod-runtime-star-provider';
-  const provider = new engine.Module('', providerName);
+  const provider = new engine.Module('export const fixed = 1;', providerName);
   provider.export('first', 1);
   const facade = new engine.Module(
     `export * from '${providerName}';`,
@@ -189,8 +189,11 @@ await test('export-star namespaces cannot freeze an unlinked export set', async 
   assertThrowsError(() => facade.namespace);
   provider.export('second', 2);
   await facade.eval();
-  assertEquals(facade.namespace.first, 1);
-  assertEquals(facade.namespace.second, 2);
+  assertEquals(facade.namespace.fixed, 1);
+  assert(!Object.hasOwn(facade.namespace, 'first'));
+  assert(!Object.hasOwn(facade.namespace, 'second'));
+  assertEquals(provider.namespace.first, 1);
+  assertEquals(provider.namespace.second, 2);
 });
 
 await test('compiled modules can add runtime exports after resolve but before link', async () => {
@@ -257,6 +260,112 @@ await test('free not-imported module', async () => {
   // the var_ref should be automately GCed
   engine.gc.run()
 })
+
+await test('generated functions keep their creation module across delayed calls', async () => {
+  const origin = 'dynmod-function-origin/a.mjs';
+  let imports = 0;
+  const hooks = engine.onModule({
+    dynamicImport(specifier, parent) {
+      assertEquals(specifier, './dep.mjs');
+      assertEquals(parent, origin);
+      imports++;
+      return Promise.resolve({ parent });
+    },
+  });
+  try {
+    const creator = new engine.Module(`
+      const AsyncFunction = (async function () {}).constructor;
+      const GeneratorFunction = (function* () {}).constructor;
+      const AsyncGeneratorFunction = (async function* () {}).constructor;
+      const expression = 'import("./dep.mjs")';
+      const body = 'return ' + expression;
+      export const cases = [
+        ['Function', Function(body)],
+        ['AsyncFunction', AsyncFunction(body)],
+        ['GeneratorFunction', GeneratorFunction(body), true],
+        ['AsyncGeneratorFunction', AsyncGeneratorFunction(body), true],
+        ['generated closure', Function('return () => ' + expression)()],
+        ['nested Function', Function('return Function(' + JSON.stringify(body) + ')()')],
+        ['direct eval', eval('() => ' + expression)],
+        ['indirect eval', (0, eval)('() => ' + expression)],
+        ['generated direct eval', Function('return eval(' + JSON.stringify(expression) + ')')],
+        ['generated indirect eval', Function('return (0, eval)(' + JSON.stringify(expression) + ')')],
+      ];
+    `, origin);
+    const caller = new engine.Module(`
+      export async function invoke(fn, generator) {
+        await Promise.resolve();
+        const result = fn();
+        return generator ? (await result.next()).value : result;
+      }
+    `, 'dynmod-function-origin/b.mjs');
+    await creator.eval();
+    await caller.eval();
+    for (const [name, fn, generator] of creator.namespace.cases) {
+      assertEquals((await caller.namespace.invoke(fn, generator)).parent, origin, name);
+    }
+    assertEquals(imports, creator.namespace.cases.length);
+  } finally {
+    hooks.dispose();
+    engine.onModule({ init(_name, meta) { Object.assign(meta, import.meta); } });
+  }
+});
+
+await test('module dumps retain import origins independently of debug information', async () => {
+  let origin;
+  let imports = 0;
+  const hooks = engine.onModule({
+    dynamicImport(specifier, parent) {
+      assertEquals(specifier, './dep.mjs');
+      assertEquals(parent, origin);
+      imports++;
+      return Promise.resolve({ parent });
+    },
+  });
+  try {
+    const caller = new engine.Module(`
+      export async function invoke(fn) {
+        await Promise.resolve();
+        return fn();
+      }
+    `, 'dynmod-function-dump/caller.mjs');
+    await caller.eval();
+    for (const [name, flags] of [
+      ['default', engine.DUMP_DEFAULT],
+      ['stripped', engine.DUMP_DEFAULT | engine.DUMP_NODEBUG | engine.DUMP_NOSOURCE],
+    ]) {
+      origin = 'dynmod-function-dump/' + name + '.mjs';
+      const compiled = new engine.Module(`
+        export const probes = [
+          () => import('./dep.mjs'),
+          Function('return import("./dep.mjs")'),
+          Function('return () => import("./dep.mjs")')(),
+        ];
+        export const fail = Function('throw new Error("generated function stack")');
+      `, origin);
+      const restored = engine.deserialize(new Uint8Array(compiled.dump(flags)));
+      assert(restored.ptr !== compiled.ptr, 'dump must create a separate module');
+      await restored.eval();
+      for (const fn of restored.namespace.probes) {
+        assertEquals((await caller.namespace.invoke(fn)).parent, origin, name);
+      }
+      let error;
+      try {
+        await caller.namespace.invoke(restored.namespace.fail);
+      } catch (caught) {
+        error = caught;
+      }
+      assert(error instanceof Error);
+      assertEquals(error.message, 'generated function stack');
+      const frame = error.stack.split('\n').find(line => /^\s*at\s/.test(line));
+      assert(frame?.includes('<input>'), error.stack);
+    }
+    assertEquals(imports, 6);
+  } finally {
+    hooks.dispose();
+    engine.onModule({ init(_name, meta) { Object.assign(meta, import.meta); } });
+  }
+});
 
 await test('re-evaluating both members of an ES module cycle is idempotent', async () => {
   const aName = 'dynmod-cycle-a';
