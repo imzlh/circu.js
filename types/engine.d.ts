@@ -228,7 +228,8 @@ declare namespace CModuleEngine {
     export function eval<T = unknown>(code: string, moduleName: string, flags?: number): T | globalThis.Promise<T>;
 
     export interface Evaluation {
-        run<T = unknown>(code: string, moduleName?: string): globalThis.Promise<{ value: T }>;
+        /** A source callback runs synchronously inside the evaluation's cancellation scope. */
+        run<T = unknown>(source: string | (() => string), moduleName?: string): globalThis.Promise<{ value: T }>;
         /** Cancel engine-managed continuations after active frames unwind. */
         cancel(): void;
         readonly pending: boolean;

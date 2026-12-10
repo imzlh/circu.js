@@ -23,6 +23,15 @@ static void drain_jobs(TJSRuntime *runtime) {
     }
 }
 
+static JSValue prepare_cancelled_source(JSContext *ctx, JSValueConst this_val,
+                                        int argc, JSValueConst *argv) {
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    CHECK_EQ(tjs__evaluation_request(TJS_GetRuntime(ctx)), 1);
+    return JS_NewString(ctx, "preparationSideEffect++");
+}
+
 int main(void) {
     TJSRuntime *runtime = TJS_NewRuntime();
     CHECK(runtime);
@@ -33,6 +42,8 @@ int main(void) {
     CHECK(!JS_HasException(ctx));
     JSValue global = JS_GetGlobalObject(ctx);
     CHECK_GE(JS_SetPropertyStr(ctx, global, "engine", engine), 0);
+    CHECK_GE(JS_SetPropertyStr(ctx, global, "prepareCancelledSource",
+        JS_NewCFunction(ctx, prepare_cancelled_source, "prepareCancelledSource", 0)), 0);
     JS_FreeValue(ctx, global);
 
     evaluate(ctx,
@@ -44,6 +55,45 @@ int main(void) {
         "  try { action(); } catch (error) { caught = error; }"
         "  check(caught instanceof TypeError, 'evaluation guard');"
         "};"
+        "globalThis.preparationRuns = 0;"
+        "globalThis.prepared = engine.createEvaluation();"
+        "prepared.run(() => {"
+        "  check(prepared.pending && !prepared.cancelled, 'preparation pending');"
+        "  expectTypeError(() => engine.createEvaluation().run('0'));"
+        "  preparationRuns++;"
+        "  return 'await Promise.resolve(); 6 * 7';"
+        "}, '<prepared>').then(result => { globalThis.preparedAnswer = result.value; });"
+        "check(preparationRuns === 1, 'preparation is synchronous');"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(preparedAnswer === 42 && !prepared.pending && !prepared.cancelled, 'prepared result');"
+        "globalThis.preparationError = new Error('preparation');"
+        "globalThis.throwingPreparation = engine.createEvaluation();"
+        "throwingPreparation.run(() => { throw preparationError; }).catch(error => {"
+        "  globalThis.preparationFailure = error;"
+        "});"
+        "globalThis.invalidPreparationFailures = [];"
+        "for (const source of [42, new String('0'), Promise.resolve('0')]) {"
+        "  const invalid = engine.createEvaluation();"
+        "  invalid.run(() => source).catch(error => invalidPreparationFailures.push(error));"
+        "  check(!invalid.pending && !invalid.cancelled, 'invalid preparation finished');"
+        "}"
+        "globalThis.preparationSideEffect = 0;"
+        "globalThis.cancelledPreparation = engine.createEvaluation();"
+        "cancelledPreparation.run(prepareCancelledSource).catch(error => {"
+        "  globalThis.preparationCancelError = error;"
+        "});"
+        "check(!cancelledPreparation.pending && cancelledPreparation.cancelled, 'preparation cancellation');"
+    );
+    drain_jobs(runtime);
+    evaluate(ctx,
+        "check(preparationFailure === preparationError && !throwingPreparation.pending, 'preparation error identity');"
+        "check(invalidPreparationFailures.length === 3 &&"
+        "  invalidPreparationFailures.every(error => error instanceof TypeError), 'preparation returns a primitive string');"
+        "check(preparationCancelError.name === 'AbortError' &&"
+        "  preparationCancelError.code === 'ERR_SCRIPT_EXECUTION_INTERRUPTED', 'preparation cancellation error');"
+        "check(preparationSideEffect === 0, 'cancelled preparation skips source execution');"
         "globalThis.stale = 0;"
         "globalThis.gate = new Promise(resolve => { globalThis.openGate = resolve; });"
         "globalThis.first = engine.createEvaluation();"

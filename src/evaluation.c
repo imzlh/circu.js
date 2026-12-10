@@ -272,21 +272,16 @@ static JSValue tjs_evaluation_run(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "evaluation can only run once");
     if (!JS_IsUndefined(trt->evaluation.owner))
         return JS_ThrowTypeError(ctx, "another evaluation is pending");
-    if (argc < 1 || !JS_IsString(argv[0]) ||
+    if (argc < 1 || (!JS_IsString(argv[0]) && !JS_IsFunction(ctx, argv[0])) ||
         (argc > 1 && !JS_IsUndefined(argv[1]) && !JS_IsString(argv[1])))
-        return JS_ThrowTypeError(ctx, "run requires source and an optional filename string");
+        return JS_ThrowTypeError(ctx, "run requires source or a source callback and an optional filename string");
     if (trt->evaluation.next_epoch > UINT_MAX - TJS_EVAL_EPOCH_STEP)
         return JS_ThrowRangeError(ctx, "evaluation generation exhausted");
 
-    size_t length;
-    const char *source = JS_ToCStringLen(ctx, &length, argv[0]);
-    if (!source)
-        return JS_EXCEPTION;
+    const char *source = NULL;
     const char *filename = argc > 1 && JS_IsString(argv[1]) ? JS_ToCString(ctx, argv[1]) : NULL;
-    if (argc > 1 && JS_IsString(argv[1]) && !filename) {
-        JS_FreeCString(ctx, source);
+    if (argc > 1 && JS_IsString(argv[1]) && !filename)
         return JS_EXCEPTION;
-    }
     evaluation->state = TJS_EVALUATION_STARTING;
     evaluation->epoch = trt->evaluation.next_epoch += TJS_EVAL_EPOCH_STEP;
     trt->evaluation.owner = JS_DupValue(ctx, this_val);
@@ -308,9 +303,24 @@ static JSValue tjs_evaluation_run(JSContext *ctx, JSValueConst this_val,
     evaluation->state = TJS_EVALUATION_RUNNING;
     if (!tjs_evaluation_requested(trt, evaluation)) {
         JS_SetExecutionScope(trt->rt, evaluation->scope);
-        result = JS_Eval(ctx, source, length, filename ? filename : "<eval>",
-                         JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC |
-                         JS_EVAL_FLAG_BACKTRACE_BARRIER);
+        JSValue prepared = JS_IsString(argv[0]) ? JS_DupValue(ctx, argv[0])
+            : JS_Call(ctx, argv[0], JS_UNDEFINED, 0, NULL);
+        if (JS_IsException(prepared)) {
+            result = JS_EXCEPTION;
+        } else if (!JS_IsString(prepared)) {
+            result = JS_ThrowTypeError(ctx, "source callback must return a string");
+        } else if (!tjs_evaluation_requested(trt, evaluation)) {
+            size_t length;
+            source = JS_ToCStringLen(ctx, &length, prepared);
+            if (!source) {
+                result = JS_EXCEPTION;
+            } else if (!tjs_evaluation_requested(trt, evaluation)) {
+                result = JS_Eval(ctx, source, length, filename ? filename : "<eval>",
+                                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC |
+                                 JS_EVAL_FLAG_BACKTRACE_BARRIER);
+            }
+        }
+        JS_FreeValue(ctx, prepared);
         JS_SetExecutionScope(trt->rt, NULL);
     }
     tjs_evaluation_boundary(ctx, evaluation, &result);
