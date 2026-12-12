@@ -1689,6 +1689,36 @@ static JSValue tjs_dir_close(JSContext *ctx, JSValue this_val, int argc, JSValue
     return promise;
 }
 
+static JSValue tjs_dir_close_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSDir *directory = tjs_dir_get(ctx, this_val);
+    if (!directory) {
+        return JS_EXCEPTION;
+    }
+    if (!directory->dir) {
+        return JS_UNDEFINED;
+    }
+    if (directory->pending || directory->closing) {
+        return tjs_throw_errno(ctx, UV_EBUSY);
+    }
+
+    uv_fs_t request;
+    int result = uv_fs_closedir(NULL, &request, directory->dir, NULL);
+    if (result < 0) request.ptr = NULL;
+    uv_fs_req_cleanup(&request);
+    if (result < 0) {
+        const char *path = JS_ToCString(ctx, directory->path);
+        if (!path) return JS_EXCEPTION;
+        JSValue error = tjs_throw_errno_path(ctx, result, path);
+        JS_FreeCString(ctx, path);
+        return error;
+    }
+
+    directory->dir = NULL;
+    JS_FreeValue(ctx, directory->path);
+    directory->path = JS_UNDEFINED;
+    return JS_UNDEFINED;
+}
+
 static JSValue tjs_dir_path_get(JSContext *ctx, JSValue this_val) {
     TJSDir *d = tjs_dir_get(ctx, this_val);
     if (!d) {
@@ -3088,6 +3118,7 @@ static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
 
 static const JSCFunctionListEntry tjs_dir_proto_funcs[] = {
     TJS_CFUNC_DEF("close", 0, tjs_dir_close),
+    TJS_CFUNC_DEF("closeSync", 0, tjs_dir_close_sync),
     JS_CGETSET_DEF("path", tjs_dir_path_get, NULL),
     TJS_CFUNC_DEF("next", 0, tjs_dir_next),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "DirHandle", JS_PROP_C_W_E),

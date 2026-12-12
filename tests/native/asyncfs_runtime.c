@@ -197,6 +197,29 @@ static void after_block(uv_work_t *req, int status) {
     (*blocker->completed)++;
 }
 
+static void test_directory_close_sync(void) {
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue ns = module(runtime);
+    JSValue path = JS_NewString(ctx, ".");
+    JSValue dir = await_result(runtime, call(ctx, ns, "readDir", 1, &path));
+    JS_FreeValue(ctx, path);
+    JSValue result = call(ctx, dir, "closeSync", 0, NULL);
+    CHECK(JS_IsUndefined(result));
+    result = JS_GetPropertyStr(ctx, dir, "path");
+    CHECK(JS_IsUndefined(result));
+    result = call(ctx, dir, "closeSync", 0, NULL);
+    CHECK(JS_IsUndefined(result));
+    result = call(ctx, dir, "next", 0, NULL);
+    CHECK(JS_IsUndefined(result));
+    result = await_result(runtime, call(ctx, dir, "close", 0, NULL));
+    CHECK(JS_IsUndefined(result));
+    JS_FreeValue(ctx, dir);
+    JS_FreeValue(ctx, ns);
+    TJS_FreeRuntime(runtime);
+}
+
 static void test_directory_teardown(bool close_directory) {
     TJSRuntime *runtime = TJS_NewRuntime();
     CHECK(runtime);
@@ -223,6 +246,15 @@ static void test_directory_teardown(bool close_directory) {
 
     JSValue pending = call(ctx, dir, close_directory ? "close" : "next", 0, NULL);
     CHECK(!JS_IsException(pending));
+    JSValue result = call(ctx, dir, "closeSync", 0, NULL);
+    CHECK(JS_IsException(result));
+    JSValue error = JS_GetException(ctx);
+    JSValue code = JS_GetPropertyStr(ctx, error, "code");
+    int error_code;
+    CHECK_EQ(JS_ToInt32(ctx, &error_code, code), 0);
+    CHECK_EQ(error_code, UV_EBUSY);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, error);
     JS_FreeValue(ctx, pending);
     JS_FreeValue(ctx, dir);
     JS_FreeValue(ctx, ns);
@@ -1389,6 +1421,7 @@ int main(void) {
     test_file_pipe_io();
     test_file_special_and_directory_io();
 #endif
+    test_directory_close_sync();
     test_directory_teardown(false);
     test_directory_teardown(true);
 #ifndef _WIN32

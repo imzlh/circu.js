@@ -138,6 +138,7 @@ declare namespace CModuleAsyncFS {
     export class DirHandle {
         /** Close directory */
         close(): Promise<void>;
+        closeSync(): void;
 
         /** Directory path */
         readonly path: string;
