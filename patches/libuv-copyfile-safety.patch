@@ -31,3 +31,38 @@ index 06a6986e..56bda381 100644
      bytes_to_send -= bytes_written;
      in_offset += bytes_written;
    }
+diff --git a/test/test-fs-copyfile.c b/test/test-fs-copyfile.c
+index 0cdf42aa..de00d7ee 100644
+--- a/test/test-fs-copyfile.c
++++ b/test/test-fs-copyfile.c
+@@ -145,6 +145,30 @@ TEST_FS_IMPL(fs_copyfile) {
+   ASSERT_OK(r);
+   handle_result(&req);
+ 
++#if defined(__unix__) || defined(__POSIX__) || \
++    defined(__APPLE__) || defined(__sun) || \
++    defined(_AIX) || defined(__MVS__) || \
++    defined(__HAIKU__) || defined(__QNX__)
++  /* Reject directories without changing an existing destination. */
++  touch_file(dst, 12);
++  r = uv_fs_copyfile(NULL, &req, ".", dst, 0, NULL);
++  ASSERT_EQ(r, UV_EISDIR);
++  uv_fs_req_cleanup(&req);
++  r = uv_fs_stat(NULL, &req, dst, NULL);
++  ASSERT_OK(r);
++  ASSERT_EQ(req.statbuf.st_size, 12);
++  uv_fs_req_cleanup(&req);
++
++  /* Keep the existing behavior for zero-length special files. */
++  unlink(dst);
++  r = uv_fs_copyfile(NULL, &req, "/dev/null", dst, 0, NULL);
++  ASSERT_OK(r);
++  r = uv_fs_stat(NULL, &req, dst, NULL);
++  ASSERT_OK(r);
++  ASSERT_EQ(req.statbuf.st_size, 0);
++  uv_fs_req_cleanup(&req);
++#endif
++
+   /* Copies a file of size zero. */
+   unlink(dst);
+   touch_file(src, 0);

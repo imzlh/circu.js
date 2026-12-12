@@ -264,42 +264,37 @@ if(NOT _cjs_libuv_major MATCHES "UV_VERSION_MAJOR +1$")
         "libuv 2.x has incompatible file descriptor and other APIs.")
 endif()
 find_package(Git REQUIRED)
-set(_cjs_libuv_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libuv-copyfile-safety.patch")
-set(_cjs_libuv_source "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv/src/unix/fs.c")
-if(NOT EXISTS "${_cjs_libuv_source}")
-    message(FATAL_ERROR "The required libuv copyfile safety patch target does not exist")
-endif()
-file(READ "${_cjs_libuv_source}" _cjs_libuv_source_contents)
-set(_cjs_libuv_directory_guard "if (S_ISDIR(src_statsbuf.st_mode))")
-set(_cjs_libuv_zero_write_guard "if (bytes_written == 0)")
-string(FIND "${_cjs_libuv_source_contents}" "${_cjs_libuv_directory_guard}" _cjs_libuv_directory_guard_index)
-string(FIND "${_cjs_libuv_source_contents}" "${_cjs_libuv_zero_write_guard}" _cjs_libuv_zero_write_guard_index)
-string(FIND "${_cjs_libuv_source_contents}" "${_cjs_libuv_directory_guard}" _cjs_libuv_directory_guard_last_index REVERSE)
-string(FIND "${_cjs_libuv_source_contents}" "${_cjs_libuv_zero_write_guard}" _cjs_libuv_zero_write_guard_last_index REVERSE)
-if(_cjs_libuv_directory_guard_index GREATER_EQUAL 0 AND _cjs_libuv_directory_guard_index EQUAL _cjs_libuv_directory_guard_last_index AND _cjs_libuv_zero_write_guard_index GREATER_EQUAL 0 AND _cjs_libuv_zero_write_guard_index EQUAL _cjs_libuv_zero_write_guard_last_index)
-    message(STATUS "Required libuv copyfile safety patch is already applied")
-elseif(_cjs_libuv_directory_guard_index GREATER_EQUAL 0 OR _cjs_libuv_zero_write_guard_index GREATER_EQUAL 0)
-    message(FATAL_ERROR "The required libuv copyfile safety patch is partial or duplicated")
-else()
+foreach(_cjs_libuv_patch_name copyfile-safety signal-ingress)
+    set(_cjs_libuv_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libuv-${_cjs_libuv_patch_name}.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cjs_libuv_patch}")
     execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply --check "${_cjs_libuv_patch}"
+        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_cjs_libuv_patch}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
-        RESULT_VARIABLE _cjs_libuv_patch_check
+        RESULT_VARIABLE _cjs_libuv_patch_applied
         OUTPUT_QUIET ERROR_QUIET
     )
-    if(_cjs_libuv_patch_check EQUAL 0)
+    if(_cjs_libuv_patch_applied EQUAL 0)
+        message(STATUS "Required libuv ${_cjs_libuv_patch_name} patch is already applied")
+    else()
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" apply --check "${_cjs_libuv_patch}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
+            RESULT_VARIABLE _cjs_libuv_patch_check
+            OUTPUT_QUIET ERROR_QUIET
+        )
+        if(NOT _cjs_libuv_patch_check EQUAL 0)
+            message(FATAL_ERROR "The required libuv ${_cjs_libuv_patch_name} patch is partial or does not apply cleanly")
+        endif()
         execute_process(
             COMMAND "${GIT_EXECUTABLE}" apply "${_cjs_libuv_patch}"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
             RESULT_VARIABLE _cjs_libuv_patch_result
         )
         if(NOT _cjs_libuv_patch_result EQUAL 0)
-            message(FATAL_ERROR "Failed to apply the required libuv copyfile safety patch")
+            message(FATAL_ERROR "Failed to apply the required libuv ${_cjs_libuv_patch_name} patch")
         endif()
-    else()
-        message(FATAL_ERROR "The required libuv copyfile safety patch does not apply cleanly")
     endif()
-endif()
+endforeach()
 add_subdirectory(deps/libuv EXCLUDE_FROM_ALL)
 
 set(_cjs_enable_static_esm_test OFF)
