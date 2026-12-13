@@ -23,6 +23,9 @@ declare namespace CModuleFSWatch {
          */
         close(): void;
 
+        ref(): this;
+        unref(): this;
+
         /**
          * Watched file or directory path
          */
@@ -36,7 +39,13 @@ declare namespace CModuleFSWatch {
      * @param path File or directory path to watch
      * @param callback Event handler callback
      * @param recursive Whether to request platform recursive watching
+     * @param errorCallback Handler for terminal watcher failures
      * @returns FsWatcher object
      */
-    export function watch(path: string, callback: (filename: string | null, event: FsEvent) => void, recursive?: boolean): FsWatcher;
+    export function watch(
+        path: string,
+        callback: (filename: string | null, event: FsEvent) => void,
+        recursive?: boolean,
+        errorCallback?: (error: CModuleError.Error) => void,
+    ): FsWatcher;
 }

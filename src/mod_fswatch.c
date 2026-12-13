@@ -31,6 +31,7 @@ typedef struct {
     JSContext *ctx;
     uv_fs_event_t handle;
     JSValue callback;
+    JSValue error_callback;
     JSValue this_val;
     int closed;
     int finalized;
@@ -44,30 +45,20 @@ static TJSFsWatch *tjs_fswatch_get(JSValue obj) {
 
 static void fswatch_release_callback(JSContext *ctx, TJSFsWatch *fw) {
     JSValue callback = fw->callback;
+    JSValue error_callback = fw->error_callback;
     fw->callback = JS_UNDEFINED;
+    fw->error_callback = JS_UNDEFINED;
     JS_FreeValue(ctx, callback);
+    JS_FreeValue(ctx, error_callback);
 }
 
 static void fswatch_release_callback_rt(JSRuntime *rt, TJSFsWatch *fw) {
     JSValue callback = fw->callback;
+    JSValue error_callback = fw->error_callback;
     fw->callback = JS_UNDEFINED;
+    fw->error_callback = JS_UNDEFINED;
     JS_FreeValueRT(rt, callback);
-}
-
-/* Drop the native self-pin. Clearing first is essential: releasing the value
- * can synchronously run the class finalizer and free `fw`. */
-static void fswatch_release_self(JSContext *ctx, TJSFsWatch *fw) {
-    JSValue self = fw->this_val;
-    if (JS_IsUndefined(self)) return;
-    fw->this_val = JS_UNDEFINED;
-    JS_FreeValue(ctx, self);
-}
-
-static void fswatch_release_self_rt(JSRuntime *rt, TJSFsWatch *fw) {
-    JSValue self = fw->this_val;
-    if (JS_IsUndefined(self)) return;
-    fw->this_val = JS_UNDEFINED;
-    JS_FreeValueRT(rt, self);
+    JS_FreeValueRT(rt, error_callback);
 }
 
 static void uv__fsevent_close_cb(uv_handle_t *handle) {
@@ -89,16 +80,21 @@ static void maybe_close(TJSFsWatch *fw) {
 static void tjs_fswatch_finalizer(JSRuntime *rt, JSValue val) {
     TJSFsWatch *fw = tjs_fswatch_get(val);
     if (fw) {
+        JSValue callback = fw->callback;
+        JSValue error_callback = fw->error_callback;
         /* The wrapper itself is being finalized; its self-pin is consumed by
          * the finalizer and must not be freed recursively. */
         fw->this_val = JS_UNDEFINED;
-        fswatch_release_callback_rt(rt, fw);
+        fw->callback = JS_UNDEFINED;
+        fw->error_callback = JS_UNDEFINED;
         fw->finalized = 1;
         if (fw->closed) {
             tjs__free(fw);
         } else {
             maybe_close(fw);
         }
+        JS_FreeValueRT(rt, callback);
+        JS_FreeValueRT(rt, error_callback);
     }
 }
 
@@ -106,6 +102,7 @@ static void tjs_fswatch_mark(JSRuntime *rt, JSValue val, JS_MarkFunc *mark_func)
     TJSFsWatch *fw = tjs_fswatch_get(val);
     if (fw) {
         JS_MarkValue(rt, fw->callback, mark_func);
+        JS_MarkValue(rt, fw->error_callback, mark_func);
         JS_MarkValue(rt, fw->this_val, mark_func);
     }
 }
@@ -121,15 +118,27 @@ static JSValue tjs_fswatch_close(JSContext *ctx, JSValue this_val, int argc, JSV
     if (!fw) {
         return JS_EXCEPTION;
     }
+    JSValue self = fw->this_val;
+    fw->this_val = JS_UNDEFINED;
     maybe_close(fw);
 
     /* No future event callback can use the function once close was requested. */
     fswatch_release_callback(ctx, fw);
 
     /* Release the GC-prevention self-reference so the object can be collected. */
-    fswatch_release_self(ctx, fw);
+    JS_FreeValue(ctx, self);
 
     return JS_UNDEFINED;
+}
+
+static JSValue tjs_fswatch_ref(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
+    TJSFsWatch *fw = JS_GetOpaque2(ctx, this_val, tjs_fswatch_class_id);
+    if (!fw) return JS_EXCEPTION;
+    if (!fw->closed && !fw->finalized && !uv_is_closing((uv_handle_t *) &fw->handle)) {
+        if (magic) uv_ref((uv_handle_t *) &fw->handle);
+        else uv_unref((uv_handle_t *) &fw->handle);
+    }
+    return JS_DupValue(ctx, this_val);
 }
 
 static JSValue tjs_fswatch_path_get(JSContext *ctx, JSValue this_val) {
@@ -179,17 +188,33 @@ static void uv__fs_event_cb(uv_fs_event_t *handle, const char *filename, int eve
     TJSRuntime *qrt = rt ? JS_GetRuntimeOpaque(rt) : NULL;
     if (!qrt || qrt->freeing) {
         /* During runtime teardown no JS callback is allowed. */
-        if (rt) fswatch_release_callback_rt(rt, fw);
         maybe_close(fw);
-        if (rt) fswatch_release_self_rt(rt, fw);
+        if (rt) {
+            JSValue self = fw->this_val;
+            fw->this_val = JS_UNDEFINED;
+            fswatch_release_callback_rt(rt, fw);
+            JS_FreeValueRT(rt, self);
+        }
         return;
     }
 
-    // libuv reports watcher failures without an error callback in this API.
+    if (fw->closed || fw->finalized || uv_is_closing((uv_handle_t *) &fw->handle)) return;
+
     if (status != 0) {
+        JSValue error_callback = fw->error_callback;
+        JSValue self = fw->this_val;
+        fw->error_callback = JS_UNDEFINED;
+        fw->this_val = JS_UNDEFINED;
         maybe_close(fw);
         fswatch_release_callback(ctx, fw);
-        fswatch_release_self(ctx, fw);
+        if (!JS_IsUndefined(error_callback)) {
+            JSValue error = tjs_new_error(ctx, status);
+            if (JS_IsException(error)) error = JS_GetException(ctx);
+            tjs_call_handler(ctx, error_callback, 1, &error);
+            JS_FreeValue(ctx, error);
+        }
+        JS_FreeValue(ctx, error_callback);
+        JS_FreeValue(ctx, self);
         return;
     }
 
@@ -232,6 +257,11 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
         return JS_ThrowTypeError(ctx, "no callback function provided");
     }
 
+    if (argc > 3 && !JS_IsUndefined(argv[3]) && !JS_IsFunction(ctx, argv[3])) {
+        JS_FreeCString(ctx, path);
+        return JS_ThrowTypeError(ctx, "error callback must be a function");
+    }
+
     int recursive = 0;
     if (argc > 2) {
         recursive = JS_ToBool(ctx, argv[2]);
@@ -258,6 +288,7 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
     }
 
     fw->callback = JS_UNDEFINED;
+    fw->error_callback = JS_UNDEFINED;
     fw->this_val = JS_UNDEFINED;
 
     int r = uv_fs_event_init(tjs_get_loop(ctx), &fw->handle);
@@ -285,6 +316,7 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
 
     fw->handle.data = fw;
     fw->callback = JS_DupValue(ctx, argv[1]);
+    if (argc > 3) fw->error_callback = JS_DupValue(ctx, argv[3]);
 
     JS_SetOpaque(obj, fw);
 
@@ -296,12 +328,14 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
 
 static const JSCFunctionListEntry tjs_fswatch_proto_funcs[] = {
     TJS_CFUNC_DEF("close", 0, tjs_fswatch_close),
+    TJS_CFUNC_MAGIC_DEF("ref", 0, tjs_fswatch_ref, 1),
+    TJS_CFUNC_MAGIC_DEF("unref", 0, tjs_fswatch_ref, 0),
     JS_CGETSET_DEF("path", tjs_fswatch_path_get, NULL),
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "FsWatcher", JS_PROP_CONFIGURABLE),
 };
 
 static const JSCFunctionListEntry tjs_fswatch_funcs[] = {
-    TJS_CFUNC_DEF("watch", 3, tjs_fs_watch),
+    TJS_CFUNC_DEF("watch", 4, tjs_fs_watch),
 };
 
 void tjs__mod_fswatch_init(JSContext *ctx, JSValue ns) {
