@@ -58,7 +58,7 @@ typedef struct {
 	llhttp_t parser;
 	llhttp_settings_t settings;
 
-	int type; /* REQUEST / RESPONSE */
+	llhttp_type_t type;
 
 	/* JS callback */
 	JSValue events[EV_MAX];
@@ -240,7 +240,19 @@ static int cb_chunk_complete(llhttp_t* parser) {
 
 /* --------------------------- lifecycle ------------------------------ */
 
-static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, int type) {
+static int tjs_llhttp_parse_type(JSContext* ctx, int argc, JSValueConst* argv, llhttp_type_t* type) {
+	if (argc == 0 || JS_IsUndefined(argv[0])) return 0;
+	int32_t value;
+	if (JS_ToInt32(ctx, &value, argv[0]) < 0) return -1;
+	if (value != HTTP_BOTH && value != HTTP_REQUEST && value != HTTP_RESPONSE) {
+		JS_ThrowRangeError(ctx, "invalid parser type");
+		return -1;
+	}
+	*type = (llhttp_type_t) value;
+	return 0;
+}
+
+static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, llhttp_type_t type) {
 	memset(&p->settings, 0, sizeof(p->settings));
 
 	p->settings.on_message_begin = cb_message_begin;
@@ -254,7 +266,7 @@ static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, int type) {
 	p->settings.on_chunk_header = cb_chunk_header;
 	p->settings.on_chunk_complete = cb_chunk_complete;
 
-	llhttp_init(&p->parser, (llhttp_type_t) type, &p->settings);
+	llhttp_init(&p->parser, type, &p->settings);
 	p->parser.data = p;
 
 	p->type = type;
@@ -293,14 +305,8 @@ static JSClassDef tjs_llhttp_parser_class = {
 
 static JSValue tjs_llhttp_parser_ctor(JSContext* ctx, JSValueConst new_target,
 	int argc, JSValueConst* argv) {
-	int32_t type32 = 2;		// HTTP_BOTH = 2
-	if (argc > 0) {
-		if (JS_ToInt32(ctx, &type32, argv[0]) == -1) return JS_EXCEPTION;
-		// 0 = HTTP_REQUEST, 1 = HTTP_RESPONSE, 2 = HTTP_BOTH
-		if (type32 < 0 || type32 > 2) {
-			return JS_ThrowRangeError(ctx, "invalid parser type");
-		}
-	}
+	llhttp_type_t type = HTTP_BOTH;
+	if (tjs_llhttp_parse_type(ctx, argc, argv, &type) < 0) return JS_EXCEPTION;
 
 	JSValue obj = JS_NewObjectClass(ctx, tjs_llhttp_parser_class_id);
 	if (JS_IsException(obj)) return obj;
@@ -321,7 +327,7 @@ static JSValue tjs_llhttp_parser_ctor(JSContext* ctx, JSValueConst new_target,
 	p->running = false;
 	p->pause_requested = false;
 
-	tjs_llhttp_parser_init_llhttp(p, type32);
+	tjs_llhttp_parser_init_llhttp(p, type);
 
 	JS_SetOpaque(obj, p);
 	(void) new_target;
@@ -459,16 +465,11 @@ static JSValue tjs_llhttp_reset(JSContext* ctx, JSValueConst this_val,
 	if (!p) return JS_EXCEPTION;
 	if (p->running) return tjs_throw_errno_msg(ctx, UV_EBUSY, "parser is executing");
 
-	int32_t type32 = p->type;
-	if (argc > 0 && !JS_IsUndefined(argv[0])) {
-		if (JS_ToInt32(ctx, &type32, argv[0]) < 0) return JS_EXCEPTION;
-		if (type32 < 0 || type32 > 2) {
-			return JS_ThrowRangeError(ctx, "invalid parser type");
-		}
-	}
+	llhttp_type_t type = p->type;
+	if (tjs_llhttp_parse_type(ctx, argc, argv, &type) < 0) return JS_EXCEPTION;
 
 	llhttp_reset(&p->parser);
-	tjs_llhttp_parser_init_llhttp(p, type32);
+	tjs_llhttp_parser_init_llhttp(p, type);
 
 	return JS_UNDEFINED;
 }
@@ -558,6 +559,7 @@ static JSValue tjs_llhttp_static_status_text(JSContext* ctx, JSValueConst this_v
 }
 
 static const JSCFunctionListEntry tjs_module_consts[] = {
+	TJS_CONST2("BOTH", HTTP_BOTH),
 	TJS_CONST2("REQUEST", HTTP_REQUEST),
 	TJS_CONST2("RESPONSE", HTTP_RESPONSE),
 

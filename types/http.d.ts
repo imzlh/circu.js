@@ -66,10 +66,10 @@
  * ```
  */
 declare namespace CModuleHTTP {
-    export const REQUEST: 0;
-    export const RESPONSE: 1;
-    /** Parser mode accepted by the constructor. `2` is llhttp HTTP_BOTH. */
-    export type ParserType = typeof REQUEST | typeof RESPONSE | 2;
+    export const BOTH: 0;
+    export const REQUEST: 1;
+    export const RESPONSE: 2;
+    export type ParserType = typeof BOTH | typeof REQUEST | typeof RESPONSE;
 
     /**
      * Result from {@link Parser.execute}
@@ -98,7 +98,7 @@ declare namespace CModuleHTTP {
      * Current parser state snapshot
      */
     export interface ParserState {
-        /** Parser type: 0=REQUEST, 1=RESPONSE, 2=BOTH */
+        /** Configured parser mode. */
         type: ParserType;
         /** HTTP major version (e.g., 1 for HTTP/1.1) */
         httpMajor: number;
@@ -181,7 +181,7 @@ declare namespace CModuleHTTP {
      */
     export class Parser {
         /**
-         * @param type - Parser type: REQUEST (0), RESPONSE (1), or BOTH (2). Defaults to BOTH.
+         * @param type - REQUEST, RESPONSE, or BOTH. Defaults to BOTH.
          */
         constructor(type?: ParserType);
 

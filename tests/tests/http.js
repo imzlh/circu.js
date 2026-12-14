@@ -1,6 +1,6 @@
 const { TCP } = import.meta.use('streams');
 const { resolve } = import.meta.use('dns');
-const { Parser, REQUEST, RESPONSE, strerr, strstatus } = import.meta.use('http');
+const { Parser, BOTH, REQUEST, RESPONSE, strerr, strstatus } = import.meta.use('http');
 const { Encoder: TextEncoder, Decoder: TextDecoder } = import.meta.use('text');
 const { AF_INET } = import.meta.use('os');
 
@@ -175,14 +175,22 @@ test(async () => {
 // Test 6: Parser reset
 test(async () => {
     console.log('Running testParserReset...');
-    const parser = new Parser(REQUEST);
+    const parser = new Parser();
     initHandler(parser);
 
-    parser.execute(encode('GET /first HTTP/1.1\r\n\r\n'));
+    const request = encode('GET /first HTTP/1.1\r\n\r\n');
+    const response = encode('HTTP/1.1 204 No Content\r\n\r\n');
+    assertEquals(parser.execute(request).errno, 0, 'Default mode should accept a request');
+    parser.reset();
+    assertEquals(parser.state.type, BOTH, 'Reset should preserve the default mode');
+    assertEquals(parser.execute(response).errno, 0, 'Default mode should accept a response');
+
+    parser.reset(REQUEST);
+    assertEquals(parser.execute(request).errno, 0, 'Request parse failed');
     assertEquals(parser.state.type, REQUEST, 'Type should be REQUEST');
 
     parser.reset(RESPONSE);
-    parser.execute(encode('HTTP/1.1 200 OK\r\n\r\n'));
+    assertEquals(parser.execute(response).errno, 0, 'Response parse failed');
     assertEquals(parser.state.type, RESPONSE, 'Type should be RESPONSE after reset');
 
     console.log('✓ testParserReset passed');
