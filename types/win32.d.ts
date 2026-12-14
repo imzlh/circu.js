@@ -1,5 +1,5 @@
 /**
- * Windows-only bindings: Registry + System Certificates
+ * Windows-only bindings: Registry, System Certificates and Time Zones
  *
  * This module is Windows-only. On non-Windows platforms `import.meta.use('win32')`
  * may return null because the native module is optional.
@@ -154,4 +154,10 @@ declare namespace CModuleWin32 {
      * ```
      */
     export function exportCerts(storeName?: 'ROOT' | 'CA' | 'MY' | string): string[];
+
+    /** Installed ICU zone IDs and their canonical names, when Windows exposes icu.dll. */
+    export function timeZoneNames(): Record<string, string> | undefined;
+    export function defaultTimeZone(): string | undefined;
+    /** Offset in seconds east of UTC at an instant in epoch milliseconds. */
+    export function openTimeZone(name: string): ((time: number) => number) | undefined;
 }

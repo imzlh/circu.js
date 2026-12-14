@@ -437,6 +437,123 @@ static JSValue tjs_get_certs(JSContext *ctx, JSValue this_val, int argc, JSValue
     return arr;
 }
 
+typedef struct {
+    void *(__cdecl *ucal_openTimeZones)(int32_t *);
+    const char *(__cdecl *uenum_next)(void *, int32_t *, int32_t *);
+    void (__cdecl *uenum_close)(void *);
+    int32_t (__cdecl *ucal_getDefaultTimeZone)(uint16_t *, int32_t, int32_t *);
+    int32_t (__cdecl *ucal_getCanonicalTimeZoneID)(const uint16_t *, int32_t, uint16_t *, int32_t, int8_t *, int32_t *);
+    void *(__cdecl *ucal_open)(const uint16_t *, int32_t, const char *, int32_t, int32_t *);
+    void (__cdecl *ucal_close)(void *);
+    void (__cdecl *ucal_setMillis)(void *, double, int32_t *);
+    int32_t (__cdecl *ucal_get)(const void *, int32_t, int32_t *);
+} WinTimeZoneApi;
+
+static WinTimeZoneApi zone_api;
+static uv_once_t zone_once = UV_ONCE_INIT;
+
+static void load_zone_api(void) {
+    HMODULE library = LoadLibraryExW(L"icu.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return;
+    WinTimeZoneApi api;
+#define LOAD_ZONE_API(name) do {                                        \
+    FARPROC address = GetProcAddress(library, #name);                     \
+    if (!address) { FreeLibrary(library); return; }                       \
+    memcpy(&api.name, &address, sizeof(address));                         \
+} while (0)
+    LOAD_ZONE_API(ucal_openTimeZones);
+    LOAD_ZONE_API(uenum_next);
+    LOAD_ZONE_API(uenum_close);
+    LOAD_ZONE_API(ucal_getDefaultTimeZone);
+    LOAD_ZONE_API(ucal_getCanonicalTimeZoneID);
+    LOAD_ZONE_API(ucal_open);
+    LOAD_ZONE_API(ucal_close);
+    LOAD_ZONE_API(ucal_setMillis);
+    LOAD_ZONE_API(ucal_get);
+#undef LOAD_ZONE_API
+    zone_api = api;
+}
+
+static JSValue tjs_zone_names(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_WIN32 | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "win32.timeZoneNames"), (void)0);
+    uv_once(&zone_once, load_zone_api);
+    if (!zone_api.ucal_openTimeZones) return JS_UNDEFINED;
+    int32_t status = 0;
+    void *zones = zone_api.ucal_openTimeZones(&status);
+    if (!zones || status > 0) {
+        if (zones) zone_api.uenum_close(zones);
+        return JS_UNDEFINED;
+    }
+    JSValue result = JS_NewObjectProto(ctx, JS_NULL);
+    while (!JS_IsException(result)) {
+        const char *name = zone_api.uenum_next(zones, NULL, &status);
+        if (status > 0 || !name) break;
+        if (!strcmp(name, "Etc/Unknown") || !strcmp(name, "Factory")) continue;
+        uint16_t id[128], canonical[128];
+        int length = MultiByteToWideChar(CP_UTF8, 0, name, -1, id, countof(id));
+        if (!length) continue;
+        int32_t error = 0;
+        int8_t system = 0;
+        int32_t size = zone_api.ucal_getCanonicalTimeZoneID(id, length - 1, canonical, countof(canonical), &system, &error);
+        if (error > 0 || !system) continue;
+        JSValue value = JS_NewStringUTF16(ctx, canonical, size);
+        if (JS_IsException(value) || JS_DefinePropertyValueStr(ctx, result, name, value, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, result);
+            result = JS_EXCEPTION;
+        }
+    }
+    zone_api.uenum_close(zones);
+    if (status > 0) {
+        JS_FreeValue(ctx, result);
+        return JS_UNDEFINED;
+    }
+    return result;
+}
+
+static JSValue tjs_default_zone(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_WIN32 | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "win32.defaultTimeZone"), (void)0);
+    uv_once(&zone_once, load_zone_api);
+    if (!zone_api.ucal_getDefaultTimeZone) return JS_UNDEFINED;
+    uint16_t name[128];
+    int32_t status = 0;
+    int32_t length = zone_api.ucal_getDefaultTimeZone(name, countof(name), &status);
+    return status > 0 ? JS_UNDEFINED : JS_NewStringUTF16(ctx, name, length);
+}
+
+static JSValue zone_offset(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, void *calendar) {
+    enum { ZONE_OFFSET = 15, DST_OFFSET = 16 };
+    double time;
+    if (argc < 1) return JS_ThrowTypeError(ctx, "expected an epoch timestamp");
+    if (JS_ToFloat64(ctx, &time, argv[0])) return JS_EXCEPTION;
+    int32_t status = 0;
+    zone_api.ucal_setMillis(calendar, time, &status);
+    int32_t offset = zone_api.ucal_get(calendar, ZONE_OFFSET, &status);
+    offset += zone_api.ucal_get(calendar, DST_OFFSET, &status);
+    if (status > 0) return JS_ThrowRangeError(ctx, "Invalid time value");
+    return JS_NewInt32(ctx, offset / 1000);
+}
+
+static JSValue tjs_open_zone(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "expected a time zone name");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_WIN32 | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "win32.openTimeZone"), (void)0);
+    uv_once(&zone_once, load_zone_api);
+    if (!zone_api.ucal_open) return JS_UNDEFINED;
+    size_t length;
+    const uint16_t *name = JS_ToCStringLenUTF16(ctx, &length, argv[0]);
+    if (!name) return JS_EXCEPTION;
+    int32_t status = 0;
+    int8_t system = 0;
+    uint16_t canonical[128];
+    int32_t size = zone_api.ucal_getCanonicalTimeZoneID(name, (int32_t)length, canonical, countof(canonical), &system, &status);
+    JS_FreeCStringUTF16(ctx, name);
+    if (status > 0 || !system) return JS_UNDEFINED;
+    void *calendar = zone_api.ucal_open(canonical, size, NULL, 0, &status);
+    if (!calendar) return JS_UNDEFINED;
+    JSValue offset = JS_NewCClosure(ctx, zone_offset, NULL, zone_api.ucal_close, 1, 0, calendar);
+    if (JS_IsException(offset)) zone_api.ucal_close(calendar);
+    return offset;
+}
+
 /* ── Module init ─────────────────────────────────────────────── */
 
 #define HKEY_CONST(alias, key) JS_PROP_INT32_DEF(#alias, (int32_t)(uintptr_t)(key), JS_PROP_ENUMERABLE)
@@ -447,6 +564,9 @@ static const JSCFunctionListEntry win32_funcs[] = {
     TJS_CFUNC_DEF("delRegistry", 3, tjs_reg_delete),
     TJS_CFUNC_DEF("watchRegistry",  3, tjs_reg_watch),
     TJS_CFUNC_DEF("exportCerts",  1, tjs_get_certs),
+    TJS_CFUNC_DEF("timeZoneNames", 0, tjs_zone_names),
+    TJS_CFUNC_DEF("defaultTimeZone", 0, tjs_default_zone),
+    TJS_CFUNC_DEF("openTimeZone", 1, tjs_open_zone),
     HKEY_CONST(HKCR, HKEY_CLASSES_ROOT),
     HKEY_CONST(HKCU, HKEY_CURRENT_USER),
     HKEY_CONST(HKLM, HKEY_LOCAL_MACHINE),
