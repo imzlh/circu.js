@@ -791,6 +791,10 @@ declare namespace CModuleCrypto {
      */
     export function generateRsaKey(bits?: number): RsaKeyPair;
 
+    export function generateEd25519Key(): { publicKey: ArrayBuffer; privateKey: ArrayBuffer };
+    export function ed25519Sign(privateKey: BufferSource, data: BufferSource): ArrayBuffer;
+    export function ed25519Verify(publicKey: BufferSource, data: BufferSource, signature: BufferSource): boolean;
+
     /** Sign data with an asymmetric private key using SHA-224. */
     export function signSha224(
         privateKey: BufferSource,

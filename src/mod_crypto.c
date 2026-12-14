@@ -2297,6 +2297,77 @@ static JSValue tjs_crypto_generate_rsa_key(JSContext* ctx, JSValueConst this_val
     return result;
 }
 
+static JSValue tjs_crypto_generate_ed25519_key(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_OS | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "crypto.generateEd25519Key"), (void)0);
+
+    EVP_PKEY* pkey = NULL;
+    EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, NULL);
+    uint8_t public_key[32], seed[32];
+    size_t public_len = sizeof(public_key), seed_len = sizeof(seed);
+    bool generated = pctx && EVP_PKEY_keygen_init(pctx) == 1 && EVP_PKEY_keygen(pctx, &pkey) == 1 &&
+        EVP_PKEY_get_raw_public_key(pkey, public_key, &public_len) == 1 && public_len == sizeof(public_key) &&
+        EVP_PKEY_get_raw_private_key(pkey, seed, &seed_len) == 1 && seed_len == sizeof(seed);
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(pkey);
+    if (!generated) {
+        OPENSSL_cleanse(seed, sizeof(seed));
+        return tjs_throw_plain_error(ctx, "Ed25519 key generation failed");
+    }
+
+    JSValue private_value = JS_NewArrayBufferCopy(ctx, seed, seed_len);
+    OPENSSL_cleanse(seed, sizeof(seed));
+    if (JS_IsException(private_value)) return JS_EXCEPTION;
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result)) {
+        JS_FreeValue(ctx, private_value);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, result, "privateKey", private_value, JS_PROP_C_W_E) < 0) goto fail;
+    JSValue public_value = JS_NewArrayBufferCopy(ctx, public_key, public_len);
+    if (JS_IsException(public_value) || JS_DefinePropertyValueStr(ctx, result, "publicKey", public_value, JS_PROP_C_W_E) < 0) goto fail;
+    return result;
+fail:
+    JS_FreeValue(ctx, result);
+    return JS_EXCEPTION;
+}
+
+static JSValue tjs_crypto_ed25519(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+    const bool signing = magic == KEY_KIND_PRIVATE;
+    if (argc < (signing ? 2 : 3)) return JS_ThrowTypeError(ctx, "Missing Ed25519 operation arguments");
+    size_t key_len, data_len;
+    const uint8_t* key = JS_GetAnyBuffer(ctx, &key_len, argv[0]);
+    if (!key) return JS_EXCEPTION;
+    if (key_len != 32) return JS_ThrowRangeError(ctx, "Ed25519 key must contain 32 bytes");
+    const uint8_t* data = JS_GetAnyBuffer(ctx, &data_len, argv[1]);
+    if (!data) return JS_EXCEPTION;
+    uint8_t output[64];
+    size_t signature_len = sizeof(output);
+    const uint8_t* signature = NULL;
+    if (!signing) {
+        signature = JS_GetAnyBuffer(ctx, &signature_len, argv[2]);
+        if (!signature) return JS_EXCEPTION;
+        if (signature_len != sizeof(output)) return JS_FALSE;
+    }
+
+    EVP_PKEY* pkey = signing
+        ? EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, key, key_len)
+        : EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, key, key_len);
+    EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
+    int status = -1;
+    if (pkey && mdctx) {
+        if (signing && EVP_DigestSignInit(mdctx, NULL, NULL, NULL, pkey) == 1) {
+            status = EVP_DigestSign(mdctx, output, &signature_len, data, data_len);
+        } else if (!signing && EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pkey) == 1) {
+            status = EVP_DigestVerify(mdctx, signature, signature_len, data, data_len);
+        }
+    }
+    EVP_MD_CTX_free(mdctx);
+    EVP_PKEY_free(pkey);
+    if (!signing && status >= 0) return JS_NewBool(ctx, status == 1);
+    if (status != 1 || signature_len != sizeof(output)) return tjs_throw_plain_error(ctx, "Ed25519 operation failed");
+    return JS_NewArrayBufferCopy(ctx, output, signature_len);
+}
+
 /* Sign data with RSA private key */
 static JSValue tjs_crypto_sign(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
     size_t key_len, data_len;
@@ -3422,6 +3493,9 @@ static const JSCFunctionListEntry tjs_crypto_funcs[] = {
     
     /* RSA */
     JS_CFUNC_DEF("generateRsaKey", 1, tjs_crypto_generate_rsa_key),
+    JS_CFUNC_DEF("generateEd25519Key", 0, tjs_crypto_generate_ed25519_key),
+    JS_CFUNC_MAGIC_DEF("ed25519Sign", 2, tjs_crypto_ed25519, KEY_KIND_PRIVATE),
+    JS_CFUNC_MAGIC_DEF("ed25519Verify", 3, tjs_crypto_ed25519, KEY_KIND_PUBLIC),
     JS_CFUNC_MAGIC_DEF("signSha224", 2, tjs_crypto_sign, HASH_SHA224),
     JS_CFUNC_MAGIC_DEF("signSha256", 2, tjs_crypto_sign, HASH_SHA256),
     JS_CFUNC_MAGIC_DEF("signSha384", 2, tjs_crypto_sign, HASH_SHA384),
