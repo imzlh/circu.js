@@ -250,7 +250,9 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
 
     if (!curl || pool_runtime_freeing(curl->pool)) return 0;
 
-    if (curl->stream_mode && !JS_IsUndefined(curl->on_data)) {
+    if (curl->stream_mode) {
+        if (JS_IsUndefined(curl->on_data)) return realsize;
+
         JSValue args[1];
         args[0] = JS_NewArrayBufferCopy(curl->ctx, (const uint8_t *) ptr, realsize);
 
