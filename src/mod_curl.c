@@ -82,6 +82,7 @@ typedef struct {
     TJSCURLState state;
 
     JSValue on_data;
+    JSValue on_upload;
     bool stream_mode;
 
     /* Response data (raw bytes) */
@@ -122,6 +123,7 @@ typedef struct {
     bool verbose;
     bool recv_paused;
     bool recv_pause_requested;
+    bool send_paused;
 } TJSCURL;
 
 typedef struct {
@@ -272,7 +274,7 @@ static size_t write_callback(char *ptr, size_t size, size_t nmemb, void *userdat
         if (curl->recv_pause_requested) {
             CURLcode rc;
             curl->recv_pause_requested = false;
-            rc = curl_easy_pause(curl->handle, CURLPAUSE_RECV);
+            rc = curl_easy_pause(curl->handle, CURLPAUSE_RECV | (curl->send_paused ? CURLPAUSE_SEND : 0));
             if (rc != CURLE_OK) {
                 return 0; /* abort transfer; perform() will reject */
             }
@@ -458,6 +460,36 @@ static size_t read_callback(char *buffer, size_t size, size_t nitems, void *user
         curl->upload_offset += n;
     }
     return n;
+}
+
+static size_t stream_read_callback(char *buffer, size_t size, size_t nitems, void *userdata) {
+    TJSCURL *curl = userdata;
+    if (!curl || pool_runtime_freeing(curl->pool) || curl->state != TJS_CURL_ACTIVE) return CURL_READFUNC_ABORT;
+    TJSConnPool *pool = curl->pool;
+    JSContext *ctx = curl->ctx;
+    size_t capacity = size * nitems;
+    JSValue limit = JS_NewInt64(ctx, capacity);
+    curl->in_callback = true;
+    pool_enter_callback(pool);
+    JSValue chunk = JS_Call(ctx, curl->on_upload, JS_UNDEFINED, 1, &limit);
+    pool_leave_callback(pool);
+    curl->in_callback = false;
+    JS_FreeValue(ctx, limit);
+    if (JS_IsUndefined(chunk)) {
+        curl->send_paused = true;
+        return CURL_READFUNC_PAUSE;
+    }
+    if (JS_IsNull(chunk)) return 0;
+    size_t length = 0;
+    const uint8_t *data = JS_IsException(chunk) ? NULL : JS_GetAnyBuffer(ctx, &length, chunk);
+    if (!data || !length || length > capacity) {
+        if (JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
+        length = CURL_READFUNC_ABORT;
+    } else {
+        memcpy(buffer, data, length);
+    }
+    JS_FreeValue(ctx, chunk);
+    return length;
 }
 
 #pragma endregion
@@ -891,6 +923,8 @@ static void check_multi_info(TJSConnPool *pool) {
 #pragma region Finalizers
 
 static void curl_clear_request_resources(JSRuntime *rt, TJSCURL *curl) {
+    JS_FreeValueRT(rt, curl->on_upload);
+    curl->on_upload = JS_UNDEFINED;
     if (curl->request_headers) {
         curl_slist_free_all(curl->request_headers);
         curl->request_headers = NULL;
@@ -933,6 +967,8 @@ static void curl_forget_slist(TJSCURL *curl, CURLoption option) {
 }
 
 static void curl_clear_body_resources(JSRuntime *rt, TJSCURL *curl) {
+    JS_FreeValueRT(rt, curl->on_upload);
+    curl->on_upload = JS_UNDEFINED;
     if (curl->mime) {
         curl_easy_setopt(curl->handle, CURLOPT_MIMEPOST, NULL);
         curl_mime_free(curl->mime);
@@ -1038,6 +1074,7 @@ static void tjs_curl_gc_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_
     JS_MarkValue(rt, curl->on_headers_complete, mark_func);
     JS_MarkValue(rt, curl->on_debug, mark_func);
     JS_MarkValue(rt, curl->on_data, mark_func);
+    JS_MarkValue(rt, curl->on_upload, mark_func);
     JS_MarkValue(rt, curl->pool_obj, mark_func);
     JS_MarkValue(rt, curl->share_obj, mark_func);
 }
@@ -1364,6 +1401,7 @@ static JSValue tjs_curl_constructor(JSContext *ctx, JSValueConst new_target,
     curl->on_headers_complete = JS_UNDEFINED;
     curl->on_debug = JS_UNDEFINED;
     curl->on_data = JS_UNDEFINED;
+    curl->on_upload = JS_UNDEFINED;
     curl->self_obj = JS_UNDEFINED;
     curl->share_obj = JS_UNDEFINED;
     TJS_ClearPromise(ctx, &curl->promise);
@@ -2299,6 +2337,25 @@ static JSValue tjs_curl_set_share(JSContext *ctx, JSValueConst this_val, int arg
 
 #pragma region Upload / mime
 
+static JSValue tjs_curl_set_upload_stream(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    CURL_THIS(ctx, this_val);
+    if (curl->state != TJS_CURL_IDLE)
+        return JS_ThrowTypeError(ctx, "Cannot change the request body while a request is in progress");
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0]))
+        return JS_ThrowTypeError(ctx, "setUploadStream requires a read callback");
+    curl_clear_body_resources(JS_GetRuntime(ctx), curl);
+    CURLcode rc = curl_easy_setopt(curl->handle, CURLOPT_POST, 1L);
+    if (rc == CURLE_OK) rc = curl_easy_setopt(curl->handle, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t) -1);
+    if (rc == CURLE_OK) rc = curl_easy_setopt(curl->handle, CURLOPT_READFUNCTION, stream_read_callback);
+    if (rc == CURLE_OK) rc = curl_easy_setopt(curl->handle, CURLOPT_READDATA, curl);
+    if (rc != CURLE_OK) {
+        curl_clear_body_resources(JS_GetRuntime(ctx), curl);
+        return JS_ThrowPlainError(ctx, "setUploadStream failed: %s", curl_easy_strerror(rc));
+    }
+    curl->on_upload = JS_DupValue(ctx, argv[0]);
+    return JS_DupValue(ctx, this_val);
+}
+
 static JSValue tjs_curl_set_upload_data(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     CURL_THIS(ctx, this_val);
     if (curl->state != TJS_CURL_IDLE)
@@ -2507,6 +2564,8 @@ static void curl_reset_buffers(TJSCURL *curl) {
     curl->headers_complete_fired = false;
     curl->header_status_code = 0;
     curl->upload_offset = 0;
+    curl->send_paused = false;
+    curl->recv_paused = false;
     curl->recv_pause_requested = false;
     if (curl->upload_fp) fseek(curl->upload_fp, 0, SEEK_SET);
 }
@@ -2608,6 +2667,7 @@ static JSValue tjs_curl_abort(JSContext *ctx, JSValueConst this_val, int argc, J
     curl->state = TJS_CURL_IDLE;
     curl->headers_complete_fired = false;
     curl->header_status_code = 0;
+    curl->send_paused = false;
     curl->recv_paused = false;
     curl->recv_pause_requested = false;
 
@@ -2636,7 +2696,7 @@ static JSValue tjs_curl_pause_recv(JSContext *ctx, JSValueConst this_val, int ar
         return JS_DupValue(ctx, this_val);
     }
 
-    CURLcode rc = curl_easy_pause(curl->handle, CURLPAUSE_RECV);
+    CURLcode rc = curl_easy_pause(curl->handle, CURLPAUSE_RECV | (curl->send_paused ? CURLPAUSE_SEND : 0));
     if (rc != CURLE_OK) {
         return JS_ThrowPlainError(ctx, "pauseRecv() failed: %s", curl_easy_strerror(rc));
     }
@@ -2655,7 +2715,7 @@ static JSValue tjs_curl_resume_recv(JSContext *ctx, JSValueConst this_val, int a
 
     curl->recv_paused = false;
     curl->recv_pause_requested = false;
-    CURLcode rc = curl_easy_pause(curl->handle, CURLPAUSE_CONT);
+    CURLcode rc = curl_easy_pause(curl->handle, curl->send_paused ? CURLPAUSE_SEND : CURLPAUSE_CONT);
     if (rc != CURLE_OK) {
         curl->recv_paused = true;
         return JS_ThrowPlainError(ctx, "resumeRecv() failed: %s", curl_easy_strerror(rc));
@@ -2664,6 +2724,21 @@ static JSValue tjs_curl_resume_recv(JSContext *ctx, JSValueConst this_val, int a
         kick_prep_once(curl->pool);
     }
     return JS_DupValue(ctx, this_val);
+}
+
+static JSValue tjs_curl_resume_send(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    CURL_THIS(ctx, this_val);
+    if (curl->state != TJS_CURL_ACTIVE || !curl->send_paused) return JS_UNDEFINED;
+    if (curl->in_callback || curl->pool->callback_depth > 0)
+        return JS_ThrowTypeError(ctx, "Cannot resumeSend() from within a callback");
+    curl->send_paused = false;
+    CURLcode rc = curl_easy_pause(curl->handle, curl->recv_paused ? CURLPAUSE_RECV : CURLPAUSE_CONT);
+    if (rc != CURLE_OK) {
+        curl->send_paused = true;
+        return JS_ThrowPlainError(ctx, "resumeSend() failed: %s", curl_easy_strerror(rc));
+    }
+    if (curl->pool && curl->pool->multi_handle) kick_prep_once(curl->pool);
+    return JS_UNDEFINED;
 }
 
 static JSValue tjs_curl_perform_sync(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -2688,6 +2763,8 @@ static JSValue tjs_curl_perform_sync(JSContext *ctx, JSValueConst this_val, int 
                 return JS_ThrowTypeError(ctx, "Request already in progress");
         });
 
+    if (!JS_IsUndefined(curl->on_upload))
+        return JS_ThrowTypeError(ctx, "Streaming uploads require perform()");
     curl_reset_buffers(curl);
 
     /* curl_easy_perform on the handle directly; never touches the multi pool. */
@@ -2741,6 +2818,7 @@ static JSValue tjs_curl_reset(JSContext *ctx, JSValueConst this_val, int argc, J
     curl->header_status_code = 0;
     curl->stream_mode = false;
     curl->verbose = false;
+    curl->send_paused = false;
     curl->recv_paused = false;
     curl->recv_pause_requested = false;
 
@@ -2850,6 +2928,7 @@ static const JSCFunctionListEntry tjs_curl_proto_funcs[] = {
     TJS_CFUNC_DEF("abort", 0, tjs_curl_abort),
     TJS_CFUNC_DEF("pauseRecv", 0, tjs_curl_pause_recv),
     TJS_CFUNC_DEF("resumeRecv", 0, tjs_curl_resume_recv),
+    TJS_CFUNC_DEF("resumeSend", 0, tjs_curl_resume_send),
     TJS_CFUNC_DEF("reset", 0, tjs_curl_reset),
 
     /* SSL/TLS */
@@ -2857,7 +2936,7 @@ static const JSCFunctionListEntry tjs_curl_proto_funcs[] = {
     TJS_CFUNC_DEF("setCABundle", 1, tjs_curl_set_ca_bundle),
 
     /* network */
-    TJS_CFUNC_DEF("setProxy", 1, tjs_curl_set_proxy),
+    TJS_CFUNC_DEF("setProxy", 2, tjs_curl_set_proxy),
     TJS_CFUNC_DEF("setInterface", 1, tjs_curl_set_interface),
 #if LIBCURL_VERSION_NUM >= 0x071800
     TJS_CFUNC_DEF("setDNSServers", 1, tjs_curl_set_dns_servers),
@@ -2880,6 +2959,7 @@ static const JSCFunctionListEntry tjs_curl_proto_funcs[] = {
 
     /* upload / multipart */
     TJS_CFUNC_DEF("setUploadData", 1, tjs_curl_set_upload_data),
+    TJS_CFUNC_DEF("setUploadStream", 1, tjs_curl_set_upload_stream),
     TJS_CFUNC_DEF("setUploadFile", 1, tjs_curl_set_upload_file),
     TJS_CFUNC_DEF("setMimePost", 1, tjs_curl_set_mime_post),
 
@@ -2918,6 +2998,7 @@ static void export_curlopt_table(JSContext *ctx, JSValue ns) {
         CURLOPT_ENTRY(CURLOPT_LOW_SPEED_TIME),
         CURLOPT_ENTRY(CURLOPT_MAXFILESIZE_LARGE),
         CURLOPT_ENTRY(CURLOPT_FOLLOWLOCATION),
+        CURLOPT_ENTRY(CURLOPT_POSTREDIR),
         CURLOPT_ENTRY(CURLOPT_MAXREDIRS),
         CURLOPT_ENTRY(CURLOPT_POST),
         CURLOPT_ENTRY(CURLOPT_HTTPGET),
@@ -2937,6 +3018,7 @@ static void export_curlopt_table(JSContext *ctx, JSValue ns) {
         CURLOPT_ENTRY(CURLOPT_USERNAME),
         CURLOPT_ENTRY(CURLOPT_PASSWORD),
         CURLOPT_ENTRY(CURLOPT_PROXY),
+        CURLOPT_ENTRY(CURLOPT_FORBID_REUSE),
         CURLOPT_ENTRY(CURLOPT_PROXYPORT),
         CURLOPT_ENTRY(CURLOPT_PROXYTYPE),
         CURLOPT_ENTRY(CURLOPT_NOPROXY),
@@ -2969,6 +3051,7 @@ static void export_curlopt_table(JSContext *ctx, JSValue ns) {
 #endif
 #if LIBCURL_VERSION_NUM >= 0x074D00
         CURLOPT_ENTRY(CURLOPT_CAINFO_BLOB),
+        CURLOPT_ENTRY(CURLOPT_PROXY_CAINFO_BLOB),
 #endif
 #if LIBCURL_VERSION_NUM >= 0x074700
         CURLOPT_ENTRY(CURLOPT_SSLCERT_BLOB),
@@ -3034,6 +3117,8 @@ static void export_constants(JSContext *ctx, JSValue ns) {
     EXPORT_CONST(ns, CURLPROXY_SOCKS4A);
     EXPORT_CONST(ns, CURLPROXY_SOCKS5);
     EXPORT_CONST(ns, CURLPROXY_SOCKS5_HOSTNAME);
+    EXPORT_CONST(ns, CURL_REDIR_POST_301);
+    EXPORT_CONST(ns, CURL_REDIR_POST_302);
     EXPORT_CONST(ns, CURLOPT_CAINFO);
     EXPORT_CONST(ns, CURLOPT_SSLCERT);
     EXPORT_CONST(ns, CURLOPT_SSLKEY);

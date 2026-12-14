@@ -25,6 +25,8 @@
 #include "private.h"
 #include "capability.h"
 
+#include <string.h>
+
 _Atomic uint32_t tjs__capability_hook_count;
 
 _Static_assert(TJS_CAPABILITY_V1_SIZE == sizeof(TJSCapability),
@@ -82,9 +84,12 @@ bool TJS_SetCapabilityHook(TJSRuntime *runtime,
     runtime->capability_hook = hook;
     runtime->capability_userdata = hook ? userdata : NULL;
     runtime->capability_hook_flags = hook ? hook_flags : 0;
-    if (had_hook == (hook != NULL)) return true;
+    if (had_hook != (hook != NULL)) tjs__capability_count_gate(hook != NULL);
+    return true;
+}
 
-    if (hook) {
+void tjs__capability_count_gate(bool enable) {
+    if (enable) {
         atomic_fetch_add_explicit(&tjs__capability_hook_count, 1,
                                   memory_order_relaxed);
     } else {
@@ -92,20 +97,49 @@ bool TJS_SetCapabilityHook(TJSRuntime *runtime,
             &tjs__capability_hook_count, 1, memory_order_relaxed);
         CHECK_GT(previous, 0);
     }
-    return true;
 }
 
 uint32_t tjs__capability_runtime_state(JSContext *ctx) {
     TJSRuntime *runtime = TJS_GetRuntime(ctx);
-    if (!runtime || runtime->freeing || !runtime->capability_hook ||
+    if (!runtime) return 0;
+    if (runtime->freeing || !runtime->capability_hook ||
         runtime->capability_hook_depth != 0) {
-        return 0;
+        return runtime->worker_restricted ? TJS__CAPABILITY_CALL : 0;
     }
     return TJS__CAPABILITY_CALL |
            ((runtime->capability_hook_flags &
              TJS_CAPABILITY_HOOK_PASS_IS_STABLE)
                 ? 0
                 : TJS__CAPABILITY_REVALIDATE);
+}
+
+static const char *worker_required_access(const TJSCapability *capability) {
+    const char *api = capability->api;
+    TJSCapabilityMask operations = TJS_CAP_OPERATIONS(capability->mask);
+    switch (TJS_CAP_CATEGORY(capability->mask)) {
+        case TJS_CAP_CONSOLE:
+            return NULL;
+        case TJS_CAP_WORKER:
+            if (!strcmp(api, "worker.postMessage") || !strcmp(api, "os.exit") ||
+                !strcmp(api, "os.setExitCode")) return NULL;
+            return "run";
+        case TJS_CAP_OS:
+            if (operations == TJS_CAP_IO_READ &&
+                (!strcmp(api, "os.random") || !strncmp(api, "crypto.", 7))) return NULL;
+            return "sys";
+        case TJS_CAP_IO:
+            return operations & TJS_CAP_IO_WRITE ? "write" : "read";
+        case TJS_CAP_ENV:
+            return "env";
+        case TJS_CAP_PROCESS:
+            return "run";
+        case TJS_CAP_NETWORK:
+            return "net";
+        case TJS_CAP_DYNLIB:
+            return "ffi";
+        default:
+            return "sys";
+    }
 }
 
 /* Internal dispatch half: the macro gates before check_, the public checker
@@ -115,6 +149,11 @@ static JSValue tjs__capability_dispatch_active(
     const TJSCapability *capability) {
     TJSRuntime *runtime = TJS_GetRuntime(ctx);
     TJSCapabilityHook hook = runtime->capability_hook;
+    if (runtime->worker_restricted) {
+        const char *access = worker_required_access(capability);
+        if (access) return JS_ThrowTypeError(ctx, "Requires %s access", access);
+        if (!hook || runtime->capability_hook_depth != 0) return TJS_CAPABILITY_PASS;
+    }
     void *userdata = runtime->capability_userdata;
     runtime->capability_hook_depth++;
     JSValue result = hook(ctx, capability, userdata);

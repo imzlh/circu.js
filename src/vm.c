@@ -775,6 +775,7 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     /* Destroy the JS engine. */
     tjs__mod_ffi_drain_runtime(qrt);
     JS_FreeRuntime(qrt->rt);
+    if (qrt->worker_restricted) tjs__capability_count_gate(false);
     /* Finalizers run by JS_FreeRuntime may enqueue native-only disposers. */
     tjs__mod_ffi_drain_runtime(qrt);
 

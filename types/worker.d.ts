@@ -97,4 +97,7 @@ declare namespace CModuleWorker {
 
     /** Stop the current worker runtime. Only available inside Worker. */
     export function close(): void;
+
+    /** Permanently restrict native access in the current worker runtime. */
+    export function restrict(): void;
 }

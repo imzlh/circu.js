@@ -454,6 +454,7 @@ declare namespace CModuleCURL {
          * Resume receive stream
          */
         resumeRecv(): void;
+        resumeSend(): void;
 
         /**
          * Pause receive stream
@@ -475,6 +476,9 @@ declare namespace CModuleCURL {
          * Upload raw data using libcurl's read callback.
          */
         setUploadData(data: string | ArrayBuffer | ArrayBufferView): this;
+
+        /** Return up to capacity bytes, undefined to pause until resumeSend(), or null for EOF. */
+        setUploadStream(read: (capacity: number) => Uint8Array | null | undefined): this;
 
         /**
          * Upload a file path using libcurl's file reader.
@@ -544,6 +548,9 @@ declare namespace CModuleCURL {
     export const CURLOPT_TIMEOUT: number;
     export const CURLOPT_CONNECTTIMEOUT: number;
     export const CURLOPT_FOLLOWLOCATION: number;
+    export const CURLOPT_POSTREDIR: number;
+    export const CURL_REDIR_POST_301: number;
+    export const CURL_REDIR_POST_302: number;
     export const CURLOPT_MAXREDIRS: number;
     export const CURLOPT_POST: number;
     export const CURLOPT_HTTPGET: number;
@@ -560,6 +567,7 @@ declare namespace CModuleCURL {
     export const CURLOPT_USERNAME: number;
     export const CURLOPT_PASSWORD: number;
     export const CURLOPT_PROXY: number;
+    export const CURLOPT_FORBID_REUSE: number;
     export const CURLOPT_PROXYPORT: number;
     export const CURLOPT_PROXYTYPE: number;
     export const CURLOPT_NOPROXY: number;
@@ -598,6 +606,7 @@ declare namespace CModuleCURL {
     export const CURLOPT_DNS_SERVERS: number;
     /** Available with libcurl >= 7.77.0. */
     export const CURLOPT_CAINFO_BLOB: number;
+    export const CURLOPT_PROXY_CAINFO_BLOB: number;
     /** Available with libcurl >= 7.71.0. */
     export const CURLOPT_SSLCERT_BLOB: number;
     /** Available with libcurl >= 7.71.0. */

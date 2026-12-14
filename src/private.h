@@ -106,6 +106,7 @@ struct TJSRuntime {
     uv_async_t stop;
 
     bool is_worker;
+    bool worker_restricted;
     _Atomic bool termination_requested;
     struct {
         atomic_uint state;

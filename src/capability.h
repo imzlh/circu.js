@@ -30,16 +30,16 @@
 
 #include <stdatomic.h>
 
-/* Process-wide count so the no-hook case is one relaxed load plus a branch. */
+/* Each host hook and restricted worker contributes one active gate. */
 extern TJS__HIDDEN _Atomic uint32_t tjs__capability_hook_count;
+TJS__HIDDEN void tjs__capability_count_gate(bool enable);
 
 enum {
     TJS__CAPABILITY_CALL = UINT32_C(1) << 0,
     TJS__CAPABILITY_REVALIDATE = UINT32_C(1) << 1,
 };
 
-/* Slow half of the gate below. It keeps TJSRuntime's private layout out of
- * this header and is reached only while some runtime has a hook installed. */
+/* Keep TJSRuntime's private layout out of this header. */
 TJS__HIDDEN uint32_t tjs__capability_runtime_state(JSContext *ctx);
 
 static TJS__ALWAYS_INLINE bool tjs__capability_hooks_active(void) {

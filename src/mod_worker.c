@@ -1649,6 +1649,17 @@ static JSValue tjs_worker_close_current(JSContext *ctx, JSValue this_val, int ar
     return JS_UNDEFINED;
 }
 
+static JSValue tjs_worker_restrict(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSRuntime *runtime = TJS_GetRuntime(ctx);
+    if (!runtime->is_worker)
+        return JS_ThrowTypeError(ctx, "worker.restrict() is only available inside a worker");
+    if (!runtime->worker_restricted) {
+        runtime->worker_restricted = true;
+        tjs__capability_count_gate(true);
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue tjs_worker_get_msgpipe(JSContext *ctx, JSValue this_val) {
     TJSWorker *w = tjs_worker_get(ctx, this_val);
     if (!w) {
@@ -1717,5 +1728,6 @@ void tjs__mod_worker_init(JSContext *ctx, JSValue ns) {
 		JS_SetPropertyStr(ctx, ns, "workerData", trt->builtins.worker_udata);
 		trt->builtins.worker_udata = JS_UNDEFINED;
         JS_SetPropertyStr(ctx, ns, "close", JS_NewCFunction(ctx, tjs_worker_close_current, "close", 0));
+        JS_SetPropertyStr(ctx, ns, "restrict", JS_NewCFunction(ctx, tjs_worker_restrict, "restrict", 0));
 	}
 }
