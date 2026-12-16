@@ -56,13 +56,28 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          brew install cmake ninja pkgconf libffi sqlite openssl@3 zlib expat curl brotli
-          prefixes="$(brew --prefix openssl@3)"
+          formulas=(cmake ninja pkgconf libffi sqlite openssl@3 zlib expat curl brotli)
+          missing_formulas=()
+          for formula in "${formulas[@]}"; do
+            if ! brew list --versions "$formula" >/dev/null 2>&1; then
+              missing_formulas+=("$formula")
+            fi
+          done
+          if ((${#missing_formulas[@]})); then
+            brew install "${missing_formulas[@]}"
+          fi
+          openssl_prefix="$(brew --prefix openssl@3)"
+          prefixes="$openssl_prefix"
           for formula in libffi sqlite zlib expat curl brotli; do
             prefixes="$prefixes;$(brew --prefix "$formula")"
           done
+          cjs_cflags="-I$openssl_prefix/include"
+          if [[ -n "${CFLAGS:-}" ]]; then
+            cjs_cflags="$cjs_cflags $CFLAGS"
+          fi
           printf 'CJS_CMAKE_PREFIX_PATH=%s\n' "$prefixes" >> "$GITHUB_ENV"
-          printf 'CJS_OPENSSL_ROOT_DIR=%s\n' "$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          printf 'CJS_OPENSSL_ROOT_DIR=%s\n' "$openssl_prefix" >> "$GITHUB_ENV"
+          printf 'CFLAGS=%s\n' "$cjs_cflags" >> "$GITHUB_ENV"
 
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
