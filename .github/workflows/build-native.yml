@@ -53,6 +53,8 @@ jobs:
 
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           brew install cmake ninja pkgconf libffi sqlite openssl@3 zlib expat curl brotli
           prefixes="$(brew --prefix)"
@@ -60,6 +62,7 @@ jobs:
             prefixes="$prefixes;$(brew --prefix "$formula")"
           done
           printf 'CJS_CMAKE_PREFIX_PATH=%s\n' "$prefixes" >> "$GITHUB_ENV"
+          printf 'CJS_OPENSSL_ROOT_DIR=%s\n' "$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
 
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'

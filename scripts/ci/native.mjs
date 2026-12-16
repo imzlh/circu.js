@@ -83,8 +83,10 @@ function configure(blob = '') {
     }
     if (macos) {
         if (!process.env.CJS_CMAKE_PREFIX_PATH) throw new Error('CJS_CMAKE_PREFIX_PATH must include the Homebrew dependency prefixes');
+        if (!process.env.CJS_OPENSSL_ROOT_DIR) throw new Error('CJS_OPENSSL_ROOT_DIR must point to the Homebrew openssl@3 prefix');
         args.push(`-DCMAKE_OSX_ARCHITECTURES=${arch}`,
             `-DCMAKE_PREFIX_PATH=${process.env.CJS_CMAKE_PREFIX_PATH}`,
+            `-DOPENSSL_ROOT_DIR=${process.env.CJS_OPENSSL_ROOT_DIR}`,
             '-DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names');
     }
     run('cmake', args);
