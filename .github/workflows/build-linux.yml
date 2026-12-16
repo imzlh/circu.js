@@ -41,6 +41,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           IMAGE: ${{ matrix.image }}
         run: |
+          set -o pipefail
           docker run --rm --platform "$PLATFORM" \
             -v "$GITHUB_WORKSPACE:/work" -w /work \
             -e CMAKE_BUILD_PARALLEL_LEVEL=4 \

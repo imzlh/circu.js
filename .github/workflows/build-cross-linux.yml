@@ -32,7 +32,9 @@ jobs:
       - name: Cross-compile static runtime and run target smoke checks
         env:
           CMAKE_BUILD_PARALLEL_LEVEL: '4'
-        run: bash scripts/ci/build-cross-linux.sh '${{ matrix.target }}' 2>&1 | tee cross-build.log
+        run: |
+          set -o pipefail
+          bash scripts/ci/build-cross-linux.sh '${{ matrix.target }}' 2>&1 | tee cross-build.log
       - uses: actions/upload-artifact@v4
         with:
           name: cjs-linux-musl-${{ matrix.target }}

@@ -8,7 +8,7 @@ case "$libc" in
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y --no-install-recommends \
-            ca-certificates build-essential cmake ninja-build pkg-config \
+            ca-certificates build-essential cmake git ninja-build pkg-config \
             binutils coreutils file libcurl4-openssl-dev libltdl-dev \
             libffi-dev libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev libbrotli-dev
         archive="cjs-linux-$target"
@@ -16,7 +16,7 @@ case "$libc" in
     musl)
         # samurai provides /usr/bin/ninja on Alpine. Static curl needs the
         # archives of its complete dependency closure, not only libcurl.a.
-        apk add --no-cache ca-certificates build-base cmake samurai pkgconf \
+        apk add --no-cache ca-certificates build-base cmake git samurai pkgconf \
             binutils coreutils file \
             sqlite-dev sqlite-static openssl-dev openssl-libs-static \
             zlib-dev zlib-static expat-dev expat-static libffi-dev libtool \
