@@ -57,8 +57,8 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           brew install cmake ninja pkgconf libffi sqlite openssl@3 zlib expat curl brotli
-          prefixes="$(brew --prefix)"
-          for formula in libffi sqlite openssl@3 zlib expat curl brotli; do
+          prefixes="$(brew --prefix openssl@3)"
+          for formula in libffi sqlite zlib expat curl brotli; do
             prefixes="$prefixes;$(brew --prefix "$formula")"
           done
           printf 'CJS_CMAKE_PREFIX_PATH=%s\n' "$prefixes" >> "$GITHUB_ENV"
