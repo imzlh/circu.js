@@ -44,9 +44,17 @@ jobs:
           docker run --rm --platform "$PLATFORM" \
             -v "$GITHUB_WORKSPACE:/work" -w /work \
             -e CMAKE_BUILD_PARALLEL_LEVEL=4 \
-            "$IMAGE" sh scripts/ci/build-linux.sh "$LIBC" "$TARGET"
+            "$IMAGE" sh scripts/ci/build-linux.sh "$LIBC" "$TARGET" 2>&1 | tee linux-build.log
       - uses: actions/upload-artifact@v4
         with:
           name: cjs-linux-${{ matrix.libc }}-${{ matrix.target }}
           path: artifacts/*.tar.gz
           if-no-files-found: error
+      - name: Upload failure diagnostics
+        if: failure() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-linux-${{ matrix.libc }}-${{ matrix.target }}
+          path: linux-build.log
+          if-no-files-found: ignore
+          retention-days: 7

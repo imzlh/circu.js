@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*']
 
 permissions:
   contents: read
@@ -12,11 +12,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Match the tag to the runtime version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const cmake = readFileSync('CMakeLists.txt', 'utf8');
+          const value = name => {
+            const match = cmake.match(new RegExp(`set\\(CJS__VERSION_${name} (\\d+)\\)`));
+            if (!match) throw new Error(`Missing CJS__VERSION_${name}`);
+            return Number(match[1]);
+          };
+          const suffix = cmake.match(/set\(CJS__VERSION_SUFFIX "([^"]*)"\)/)?.[1] ?? '';
+          const version = `${value('MAJOR')}.${value('MINOR')}.${value('PATCH')}${suffix}`;
+          if (!/^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(process.env.TAG) || process.env.TAG !== `v${version}`) {
+            throw new Error(`Release tag ${process.env.TAG} must match runtime version ${version}`);
+          }
+          NODE
+
   linux:
+    needs: validate
     uses: ./.github/workflows/build-linux.yml
   cross:
+    needs: validate
     uses: ./.github/workflows/build-cross-linux.yml
   native:
+    needs: validate
     uses: ./.github/workflows/build-native.yml
     with:
       include-asan: false
@@ -28,6 +55,7 @@ jobs:
          {"platform":"windows","arch":"arm64","runner":"windows-11-arm"}]
 
   types:
+    needs: validate
     name: Type declarations
     runs-on: ubuntu-24.04
     steps:

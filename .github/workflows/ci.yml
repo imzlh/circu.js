@@ -38,12 +38,20 @@ jobs:
           docker run --rm --platform linux/386 \
             -v "$GITHUB_WORKSPACE:/work" -w /work \
             -e CMAKE_BUILD_PARALLEL_LEVEL=4 \
-            debian:bookworm-slim sh scripts/ci/build-linux.sh glibc i386
+            debian:bookworm-slim sh scripts/ci/build-linux.sh glibc i386 2>&1 | tee i386-build.log
       - uses: actions/upload-artifact@v4
         with:
           name: cjs-linux-i386-test
           path: artifacts/cjs-linux-i386.tar.gz
           if-no-files-found: error
+      - name: Upload failure diagnostics
+        if: failure() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-linux-i386
+          path: i386-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   linux:
     if: inputs.all-release-targets == true
