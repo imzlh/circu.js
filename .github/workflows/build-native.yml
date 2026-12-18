@@ -84,6 +84,44 @@ jobs:
         with:
           arch: ${{ matrix.arch == 'x86_64' && 'x64' || matrix.arch }}
 
+      - name: Configure Windows dependency cache
+        if: runner.os == 'Windows'
+        id: windows-deps
+        shell: pwsh
+        run: |
+          $cacheDirectory = Join-Path $env:RUNNER_TEMP 'circu-vcpkg-binaries'
+          New-Item -ItemType Directory -Force $cacheDirectory | Out-Null
+          "VCPKG_BINARY_SOURCES=clear;files,$cacheDirectory,readwrite" >> $env:GITHUB_ENV
+          $sdk = $env:WindowsSDKVersion -replace '[\\/]+$', ''
+          "toolchain=$env:VCToolsVersion-$sdk" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Windows vcpkg packages
+        if: runner.os == 'Windows'
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/circu-vcpkg-binaries
+          key: circu-vcpkg-v1-${{ matrix.runner }}-${{ matrix.arch }}-${{ steps.windows-deps.outputs.toolchain }}-${{ hashFiles('vcpkg.json', 'CMakeLists.txt', 'scripts/ci/native.mjs') }}
+          restore-keys: |
+            circu-vcpkg-v1-${{ matrix.runner }}-${{ matrix.arch }}-${{ steps.windows-deps.outputs.toolchain }}-
+            circu-vcpkg-v1-${{ matrix.runner }}-${{ matrix.arch }}-
+
+      - name: Report Windows dependency cache status
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VCPKG_BINARY_CACHE_MATCHED_KEY: ${{ steps.vcpkg-cache.outputs.cache-matched-key }}
+          VCPKG_BINARY_CACHE_PRIMARY_KEY: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+        run: |
+          if (-not $env:VCPKG_BINARY_CACHE_MATCHED_KEY) {
+            $binaryCacheStatus = 'miss'
+          } elseif ($env:VCPKG_BINARY_CACHE_MATCHED_KEY -eq $env:VCPKG_BINARY_CACHE_PRIMARY_KEY) {
+            $binaryCacheStatus = 'exact hit'
+          } else {
+            $binaryCacheStatus = 'prefix hit; vcpkg validates package ABI'
+          }
+          "Windows vcpkg binary package cache: $binaryCacheStatus" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
       - uses: lukka/run-vcpkg@v11
         if: runner.os == 'Windows'
         with:
@@ -93,8 +131,16 @@ jobs:
           vcpkgJsonGlob: 'vcpkg.json'
 
       - name: Build and stage cjs and cjsc
+        id: native-build
         shell: bash
         run: node scripts/ci/native.mjs build 2>&1 | tee native-build.log
+
+      - name: Save Windows vcpkg packages
+        if: always() && !cancelled() && runner.os == 'Windows' && steps.vcpkg-cache.outputs.cache-hit != 'true' && steps.vcpkg-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/circu-vcpkg-binaries
+          key: ${{ steps.native-build.outcome == 'success' && steps.vcpkg-cache.outputs.cache-primary-key || format('{0}-partial-{1}-{2}', steps.vcpkg-cache.outputs.cache-primary-key, github.run_id, github.run_attempt) }}
 
       - name: Smoke test native runtime and bytecode compiler
         shell: bash
