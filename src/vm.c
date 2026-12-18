@@ -1110,10 +1110,20 @@ static bool tjs__lifecycle_drain(TJSRuntime* qrt) {
             qrt->exit_code = 1;
     } else {
         JS_FreeValue(ctx, be);
-        /* Return to the caller so a real loop pass separates beforeExit
-         * rounds; the next drain re-enters here from the top. */
-        if (tjs__has_new_work(qrt))
-            return true;
+        /* Drain jobs queued by beforeExit before deciding whether another
+         * beforeExit round is needed.  Node runs nextTick and promise jobs
+         * queued by the listener, but those jobs alone do not constitute a
+         * new event-loop drain.  Treating ticks_pending as new work here
+         * re-dispatches beforeExit forever: tape's stall checker queues a
+         * nextTick on every round and never reaches its final stream close.
+         * A real libuv handle (or an explicit stop) still requests another
+         * loop pass and therefore another beforeExit dispatch. */
+        if (tjs__has_new_work(qrt)) {
+            tjs__execute_jobs(qrt);
+            if (uv_loop_alive(&qrt->loop) != 0 ||
+                atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire))
+                return true;
+        }
     }
 
     JSValue bu = tjs__dispatch_event(ctx, EV_BEFORE_UNLOAD, JS_UNDEFINED);

@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifndef _WIN32
@@ -33,8 +34,10 @@ typedef struct HookState {
     HookMode mode;
     int calls;
     TJSCapabilityMask mask;
+    uint32_t flags;
     const char *api;
     const char *detail;
+    char detail_copy[1024];
     uint32_t stream;
     uint32_t argc;
     TJSRuntime *runtime;
@@ -115,8 +118,10 @@ static JSValue capability_hook(JSContext *ctx,
     HookState *state = userdata;
     state->calls++;
     state->mask = capability->mask;
+    state->flags = capability->flags;
     state->api = capability->api;
     state->detail = NULL;
+    state->detail_copy[0] = '\0';
     state->stream = 0;
     state->argc = 0;
 
@@ -132,6 +137,9 @@ static JSValue capability_hook(JSContext *ctx,
             state->argc = capability->details.console.argc;
     } else {
         state->detail = capability->details.resource;
+        if (state->detail)
+            snprintf(state->detail_copy, sizeof(state->detail_copy), "%s",
+                     state->detail);
     }
 
     switch (state->mode) {
@@ -266,6 +274,15 @@ static JSValue eval_function(JSContext *ctx,
                    JS_EVAL_TYPE_GLOBAL);
 }
 
+static JSValue call(JSContext *ctx, JSValue obj, const char *method,
+                    int argc, JSValue *argv) {
+    JSValue fn = JS_GetPropertyStr(ctx, obj, method);
+    CHECK(JS_IsFunction(ctx, fn));
+    JSValue result = JS_Call(ctx, fn, obj, argc, argv);
+    JS_FreeValue(ctx, fn);
+    return result;
+}
+
 static JSValue use_module(JSContext *ctx, const char *name) {
     TJSRuntime *runtime = TJS_GetRuntime(ctx);
     JSValue name_value = JS_NewString(ctx, name);
@@ -306,6 +323,176 @@ static void expect_hook_revalidation(JSContext *ctx,
     TJS_SetCapabilityHook(runtime, NULL, NULL, 0);
     JS_FreeValue(ctx, state->callback);
     state->callback = JS_UNDEFINED;
+}
+
+static void await_capability_promise(TJSRuntime *runtime, JSValue promise) {
+    JSContext *ctx = runtime->main_ctx;
+    assert(!JS_IsException(promise));
+    while (JS_PromiseState(ctx, promise) == JS_PROMISE_PENDING)
+        uv_run(&runtime->loop, UV_RUN_ONCE);
+    assert(JS_PromiseState(ctx, promise) == JS_PROMISE_FULFILLED);
+    JSValue result = JS_PromiseResult(ctx, promise);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, promise);
+}
+
+static void test_asyncfs_open_sync_capability(TJSRuntime *runtime,
+                                              JSContext *ctx,
+                                              HookState *state) {
+    uv_fs_t req;
+    int seed_fd = uv_fs_mkstemp(NULL, &req, "capability-openSync-XXXXXX", NULL);
+    assert(seed_fd >= 0);
+    char *path = js_strdup(ctx, req.path);
+    assert(path);
+    uv_fs_req_cleanup(&req);
+    assert(uv_fs_close(NULL, &req, seed_fd, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+
+    set_global(ctx, "openSyncPath", JS_NewString(ctx, path));
+    state->mode = HOOK_PASS;
+    state->calls = 0;
+    assert(TJS_SetCapabilityHook(runtime, capability_hook, state, 0));
+    JSValue result = eval_function(
+        ctx,
+        "globalThis.openSyncHandle = asyncfs.openSync(openSyncPath, 'r+')",
+        sizeof("globalThis.openSyncHandle = asyncfs.openSync(openSyncPath, 'r+')") - 1);
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    assert(state->calls == 1);
+    assert(strcmp(state->api, "asyncfs.openSync") == 0);
+    assert(strcmp(state->detail_copy, path) == 0);
+    assert(state->mask == (TJS_CAP_IO | TJS_CAP_IO_READ | TJS_CAP_IO_WRITE));
+    assert(state->flags == TJS_CAP_FLAG_REPLACEABLE);
+
+    result = eval_function(ctx, "openSyncHandle.close()",
+                           sizeof("openSyncHandle.close()") - 1);
+    await_capability_promise(runtime, result);
+    result = eval_function(ctx,
+                           "globalThis.openSyncHandle = undefined",
+                           sizeof("globalThis.openSyncHandle = undefined") - 1);
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+
+    size_t path_len = strlen(path);
+    char *replacement_path = js_malloc(ctx, path_len + sizeof(".created"));
+    assert(replacement_path);
+    snprintf(replacement_path, path_len + sizeof(".created"), "%s.created", path);
+
+    state->mode = HOOK_REPLACE;
+    state->calls = 0;
+    result = eval_function(
+        ctx,
+        "asyncfs.openSync(openSyncPath + '.created', 'wx', 0600)",
+        sizeof("asyncfs.openSync(openSyncPath + '.created', 'wx', 0600)") - 1);
+    assert(JS_IsString(result));
+    const char *replacement = JS_ToCString(ctx, result);
+    assert(replacement && strcmp(replacement, "replaced") == 0);
+    JS_FreeCString(ctx, replacement);
+    JS_FreeValue(ctx, result);
+    assert(state->calls == 1);
+    assert(strcmp(state->api, "asyncfs.openSync") == 0);
+    assert(strcmp(state->detail_copy, replacement_path) == 0);
+    assert(state->mask == (TJS_CAP_IO | TJS_CAP_IO_WRITE));
+    assert(state->flags == TJS_CAP_FLAG_REPLACEABLE);
+
+    assert(uv_fs_stat(NULL, &req, replacement_path, NULL) < 0);
+    uv_fs_req_cleanup(&req);
+
+#ifndef _WIN32
+    int fd = uv_fs_open(NULL, &req, path, O_WRONLY | O_TRUNC, 0600, NULL);
+    assert(fd >= 0);
+    char byte = 'A';
+    uv_buf_t buffer = uv_buf_init(&byte, 1);
+    assert(uv_fs_write(NULL, &req, fd, &buffer, 1, -1, NULL) == 1);
+    uv_fs_req_cleanup(&req);
+    assert(uv_fs_close(NULL, &req, fd, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+
+    fd = uv_fs_open(NULL, &req, replacement_path,
+                    O_CREAT | O_EXCL | O_WRONLY, 0600, NULL);
+    assert(fd >= 0);
+    byte = 'B';
+    buffer = uv_buf_init(&byte, 1);
+    assert(uv_fs_write(NULL, &req, fd, &buffer, 1, -1, NULL) == 1);
+    uv_fs_req_cleanup(&req);
+    assert(uv_fs_close(NULL, &req, fd, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+
+    int target_fd = uv_fs_open(NULL, &req, path, O_RDONLY, 0, NULL);
+    assert(target_fd >= 0);
+    uv_fs_req_cleanup(&req);
+    int source_fd = uv_fs_open(NULL, &req, replacement_path, O_RDONLY, 0, NULL);
+    assert(source_fd >= 0);
+    uv_fs_req_cleanup(&req);
+
+    state->mode = HOOK_REUSE_FD;
+    state->reuse_api = "asyncfs.openSync";
+    state->reuse_target_fd = target_fd;
+    state->reuse_source_fd = source_fd;
+    state->reused_fd = false;
+    state->calls = 0;
+    result = eval_function(
+        ctx,
+        "globalThis.openSyncReusedHandle = asyncfs.openSync(openSyncPath, 'r')",
+        sizeof("globalThis.openSyncReusedHandle = asyncfs.openSync(openSyncPath, 'r')") - 1);
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    assert(state->calls == 1 && state->reused_fd);
+    assert(strcmp(state->api, "asyncfs.openSync") == 0);
+    assert(strcmp(state->detail_copy, path) == 0);
+    assert(state->mask == (TJS_CAP_IO | TJS_CAP_IO_READ));
+    assert(state->flags == TJS_CAP_FLAG_REPLACEABLE);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue handle = JS_GetPropertyStr(ctx, global, "openSyncReusedHandle");
+    JS_FreeValue(ctx, global);
+    JSValue fd_value = call(ctx, handle, "fileno", 0, NULL);
+    assert(!JS_IsException(fd_value));
+    int opened_fd;
+    assert(JS_ToInt32(ctx, &opened_fd, fd_value) == 0);
+    JS_FreeValue(ctx, fd_value);
+    assert(opened_fd != target_fd && opened_fd != source_fd);
+
+    byte = 0;
+    buffer = uv_buf_init(&byte, 1);
+    assert(uv_fs_read(NULL, &req, opened_fd, &buffer, 1, 0, NULL) == 1);
+    uv_fs_req_cleanup(&req);
+    assert(byte == 'A');
+    byte = 0;
+    buffer = uv_buf_init(&byte, 1);
+    assert(uv_fs_read(NULL, &req, target_fd, &buffer, 1, 0, NULL) == 1);
+    uv_fs_req_cleanup(&req);
+    assert(byte == 'B');
+
+    JSValue close_promise = call(ctx, handle, "close", 0, NULL);
+    await_capability_promise(runtime, close_promise);
+    JS_FreeValue(ctx, handle);
+    result = eval_function(
+        ctx, "globalThis.openSyncReusedHandle = undefined",
+        sizeof("globalThis.openSyncReusedHandle = undefined") - 1);
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+    assert(uv_fs_close(NULL, &req, target_fd, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+    assert(uv_fs_close(NULL, &req, source_fd, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+    assert(uv_fs_unlink(NULL, &req, replacement_path, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+#endif
+
+    assert(TJS_SetCapabilityHook(runtime, NULL, NULL, 0));
+    state->mode = HOOK_PASS;
+    result = eval_function(
+        ctx,
+        "globalThis.openSyncPath = undefined",
+        sizeof("globalThis.openSyncPath = undefined") - 1);
+    assert(!JS_IsException(result));
+    JS_FreeValue(ctx, result);
+
+    assert(uv_fs_unlink(NULL, &req, path, NULL) == 0);
+    uv_fs_req_cleanup(&req);
+    js_free(ctx, replacement_path);
+    js_free(ctx, path);
 }
 
 static void test_fs_seek(TJSRuntime *runtime, JSContext *ctx) {
@@ -771,6 +958,8 @@ int main(void) {
         "(() => { const pool = new curl.ConnPool(); const request = new curl.CURL(pool);"
         " globalThis.run = () => request.performSync(); return () => pool.close(); })()",
         "TypeError: ConnPool is closed");
+
+    test_asyncfs_open_sync_capability(runtime, ctx, &state);
 
 #ifndef _WIN32
     /* A borrowed asyncfs.createFrom must retain the pre-hook file description

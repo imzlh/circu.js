@@ -33,9 +33,13 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <errno.h>
+#include <limits.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #else
 #include <io.h>
+#include <limits.h>
 #include <winsock2.h>
 #endif
 
@@ -133,8 +137,10 @@ struct TJSMessagePipe {
     unsigned writes_pending;
     JSValue events[MSGPIPE_EVENT_MAX];
     JSValue *pending;
+    size_t *pending_sizes;
     size_t pending_count;
     size_t pending_cap;
+    size_t pending_sizes_cap;
     size_t pending_bytes;
     bool pending_drain_queued;
     TJSMessagePipeFrame *frame;
@@ -413,6 +419,9 @@ static void msgpipe_clear_js_rt(JSRuntime *rt, TJSMessagePipe *p) {
     js_free_rt(rt, p->pending);
     p->pending = NULL;
     p->pending_cap = 0;
+    js_free_rt(rt, p->pending_sizes);
+    p->pending_sizes = NULL;
+    p->pending_sizes_cap = 0;
     p->pending_bytes = 0;
 }
 
@@ -525,6 +534,36 @@ static void dispatch_msgpipe_close(TJSMessagePipe *p) {
     emit_msgpipe_event(p, MSGPIPE_EVENT_CLOSE, JS_UNDEFINED, 0);
 }
 
+static JSValue msgpipe_pending_take(TJSMessagePipe *p) {
+    CHECK_GT(p->pending_count, 0);
+    JSValue message = p->pending[0];
+    size_t message_bytes = p->pending_sizes[0];
+    p->pending_count--;
+    if (p->pending_count > 0) {
+        memmove(p->pending, p->pending + 1,
+                p->pending_count * sizeof(*p->pending));
+        memmove(p->pending_sizes, p->pending_sizes + 1,
+                p->pending_count * sizeof(*p->pending_sizes));
+    }
+    p->pending[p->pending_count] = JS_UNDEFINED;
+    p->pending_sizes[p->pending_count] = 0;
+
+    if (p->pending_bytes == SIZE_MAX) {
+        p->pending_bytes = 0;
+        for (size_t i = 0; i < p->pending_count; i++) {
+            if (p->pending_sizes[i] > SIZE_MAX - p->pending_bytes) {
+                p->pending_bytes = SIZE_MAX;
+                break;
+            }
+            p->pending_bytes += p->pending_sizes[i];
+        }
+    } else {
+        CHECK_GE(p->pending_bytes, message_bytes);
+        p->pending_bytes -= message_bytes;
+    }
+    return message;
+}
+
 static JSValue drain_msgpipe_messages(JSContext *ctx, int argc, JSValue *argv) {
     CHECK_EQ(argc, 1);
 
@@ -534,31 +573,17 @@ static JSValue drain_msgpipe_messages(JSContext *ctx, int argc, JSValue *argv) {
      * still released by QuickJS when the runtime is destroyed. */
     if (!p || p->finalized || p->closing_for_runtime) return JS_UNDEFINED;
 
-    JSValue event_func = p->events[MSGPIPE_EVENT_MESSAGE];
-    if (!JS_IsFunction(ctx, event_func) || p->pending_count == 0) {
-        p->pending_drain_queued = false;
-        if (p->close_after_drain) {
-            dispatch_msgpipe_close(p);
-        }
-        return JS_UNDEFINED;
-    }
-
-    JSValue *messages = p->pending;
-    size_t count = p->pending_count;
-    p->pending = NULL;
-    p->pending_count = 0;
-    p->pending_cap = 0;
-    p->pending_bytes = 0;
-    event_func = JS_DupValue(ctx, event_func);
-
-    for (size_t i = 0; i < count; i++) {
-        JSValue arg = JS_DupValue(ctx, messages[i]);
+    while (p->pending_count > 0 &&
+           JS_IsFunction(ctx, p->events[MSGPIPE_EVENT_MESSAGE])) {
+        JSValue event_func = JS_DupValue(ctx,
+                                        p->events[MSGPIPE_EVENT_MESSAGE]);
+        JSValue message = msgpipe_pending_take(p);
+        JSValue arg = JS_DupValue(ctx, message);
         tjs_call_handler(ctx, event_func, 1, &arg);
         JS_FreeValue(ctx, arg);
-        JS_FreeValue(ctx, messages[i]);
+        JS_FreeValue(ctx, message);
+        JS_FreeValue(ctx, event_func);
     }
-    js_free(ctx, messages);
-    JS_FreeValue(ctx, event_func);
 
     p->pending_drain_queued = false;
     if (p->pending_count > 0 &&
@@ -604,34 +629,50 @@ static void emit_msgpipe_event(TJSMessagePipe *p, int event, JSValue arg, size_t
     JSContext *ctx = p->ctx;
     JSValue event_func = p->events[event];
     if (event == MSGPIPE_EVENT_MESSAGE) {
-            if (p->pending_count >= p->pending_cap) {
-                size_t new_cap;
-                if (p->pending_cap == 0) {
-                    new_cap = 8;
-                } else if (p->pending_cap > SIZE_MAX / 2) {
-                    new_cap = SIZE_MAX;
-                } else {
-                    new_cap = p->pending_cap * 2;
-                }
-                if (new_cap > SIZE_MAX / sizeof(*p->pending)) {
-                    new_cap = SIZE_MAX / sizeof(*p->pending);
-                }
-                if (new_cap <= p->pending_cap) {
+            if (p->pending_count >= p->pending_cap ||
+                p->pending_count >= p->pending_sizes_cap) {
+                size_t cap = p->pending_cap > p->pending_sizes_cap
+                                 ? p->pending_cap
+                                 : p->pending_sizes_cap;
+                size_t new_cap = cap == 0 ? 8
+                               : cap > SIZE_MAX / 2 ? SIZE_MAX
+                               : cap * 2;
+                size_t max_cap = SIZE_MAX / sizeof(*p->pending);
+                if (max_cap > SIZE_MAX / sizeof(*p->pending_sizes))
+                    max_cap = SIZE_MAX / sizeof(*p->pending_sizes);
+                if (new_cap > max_cap) new_cap = max_cap;
+                if (new_cap <= p->pending_count || new_cap <= cap) {
                     /* This is only reachable after exhausting addressable
                      * memory; report OOM instead of silently losing a value. */
                     msgpipe_oom(p);
                     return;
                 }
-                JSValue *grown = js_realloc(ctx, p->pending, new_cap * sizeof(JSValue));
-                if (!grown) {
-                    /* Keep the queue intact and surface the OOM normally. */
-                    msgpipe_oom(p);
-                    return;
+
+                if (p->pending_cap < new_cap) {
+                    JSValue *grown = js_realloc(
+                        ctx, p->pending, new_cap * sizeof(*p->pending));
+                    if (!grown) {
+                        /* Keep the queue intact and surface the OOM normally. */
+                        msgpipe_oom(p);
+                        return;
+                    }
+                    p->pending = grown;
+                    p->pending_cap = new_cap;
                 }
-                p->pending = grown;
-                p->pending_cap = new_cap;
+                if (p->pending_sizes_cap < new_cap) {
+                    size_t *grown = js_realloc(
+                        ctx, p->pending_sizes,
+                        new_cap * sizeof(*p->pending_sizes));
+                    if (!grown) {
+                        msgpipe_oom(p);
+                        return;
+                    }
+                    p->pending_sizes = grown;
+                    p->pending_sizes_cap = new_cap;
+                }
             }
             p->pending[p->pending_count++] = JS_DupValue(ctx, arg);
+            p->pending_sizes[p->pending_count - 1] = message_bytes;
             if (message_bytes > SIZE_MAX - p->pending_bytes) {
                 p->pending_bytes = SIZE_MAX;
             } else {
@@ -662,8 +703,7 @@ static void uv__alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
     }
 }
 
-static void uv__read_cb(uv_stream_t *handle, ssize_t nread, const uv_buf_t *buf) {
-    TJSMessagePipe *p = handle->data;
+static void msgpipe_process_read(TJSMessagePipe *p, ssize_t nread) {
     CHECK_NOT_NULL(p);
     if (p->finalized) return;
     if (p->closing_for_runtime) return;
@@ -789,6 +829,109 @@ deserialize_frame:
     js_free(ctx, p->reading.data);
     memset(&p->reading, 0, sizeof(p->reading));
     msgpipe_frame_clear(p);
+}
+
+static void uv__read_cb(uv_stream_t *handle, ssize_t nread,
+                        const uv_buf_t *buf) {
+    (void)buf;
+    msgpipe_process_read(handle->data, nread);
+}
+
+static JSValue msgpipe_receive_result(TJSMessagePipe *p) {
+    JSContext *ctx = p->ctx;
+    bool found = p->pending_count > 0;
+    JSValue result = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(result)) return result;
+
+    if (JS_SetPropertyStr(ctx, result, "found", JS_NewBool(ctx, found)) < 0) {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
+    JSValue value = found ? JS_DupValue(ctx, p->pending[0]) : JS_UNDEFINED;
+    if (JS_SetPropertyStr(ctx, result, "value", value) < 0) {
+        JS_FreeValue(ctx, result);
+        return JS_EXCEPTION;
+    }
+
+    if (found) {
+        JSValue consumed = msgpipe_pending_take(p);
+        JS_FreeValue(ctx, consumed);
+    }
+    return result;
+}
+
+static JSValue tjs_msgpipe_try_receive(JSContext *ctx, JSValue this_val,
+                                       int argc, JSValue *argv) {
+    TJSMessagePipe *p = tjs_msgpipe_get(ctx, this_val);
+    if (!p) return JS_EXCEPTION;
+
+    /* A prior libuv callback may already have decoded messages. Always return
+     * the oldest queued value before touching the socket. */
+    if (p->pending_count > 0) return msgpipe_receive_result(p);
+    if (p->finalized || p->closing_for_runtime || p->peer_eof ||
+        uv_is_closing(&p->h.handle)) {
+        return msgpipe_receive_result(p);
+    }
+
+    uv_os_fd_t fd;
+    int error = uv_fileno(&p->h.handle, &fd);
+    if (error < 0) {
+        msgpipe_process_read(p, error);
+        return msgpipe_receive_result(p);
+    }
+
+    /* The runtime is single-threaded here, so no libuv read callback can run
+     * until this native call returns. Stop poll notifications while consuming
+     * the same nonblocking socket; restart them if no terminal condition was
+     * observed. On Windows libuv's outstanding overlapped WSARecv has a zero-
+     * length buffer, so it signals readiness without consuming stream bytes. */
+    (void)uv_read_stop(&p->h.stream);
+    for (;;) {
+        void *target;
+        uint64_t remaining;
+        if (p->reading.data) {
+            target = p->reading.data + p->reading.nread;
+            remaining = p->reading.header.blob_len - p->reading.nread;
+        } else {
+            target = (uint8_t *)&p->reading.header + p->reading.header_nread;
+            remaining = sizeof(p->reading.header) - p->reading.header_nread;
+        }
+        size_t length = remaining > SIZE_MAX ? SIZE_MAX : (size_t)remaining;
+#ifdef _WIN32
+        if (length > INT_MAX) length = INT_MAX;
+        int nread = recv((SOCKET)fd, (char *)target, (int)length, 0);
+        if (nread == SOCKET_ERROR) {
+            int socket_error = WSAGetLastError();
+            if (socket_error == WSAEINTR) continue;
+            if (socket_error != WSAEWOULDBLOCK)
+                msgpipe_process_read(p, uv_translate_sys_error(socket_error));
+            break;
+        }
+#else
+        if (length > (size_t)SSIZE_MAX) length = (size_t)SSIZE_MAX;
+        ssize_t nread = recv((int)fd, target, length, 0);
+        if (nread < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                msgpipe_process_read(p, uv_translate_sys_error(errno));
+            break;
+        }
+#endif
+        if (nread == 0) {
+            msgpipe_process_read(p, UV_EOF);
+            break;
+        }
+
+        msgpipe_process_read(p, nread);
+        if (p->pending_count > 0 || uv_is_closing(&p->h.handle)) break;
+    }
+
+    if (!p->peer_eof && !uv_is_closing(&p->h.handle)) {
+        int start_result = uv_read_start(&p->h.stream, uv__alloc_cb,
+                                         uv__read_cb);
+        if (start_result < 0) msgpipe_process_read(p, start_result);
+    }
+    return msgpipe_receive_result(p);
 }
 
 /* Internal factory, also used by the standalone native lifetime regression. */
@@ -971,17 +1114,64 @@ static JSValue tjs_msgpipe_postmessage(JSContext *ctx, JSValue this_val, int arg
     uv_buf_t bufs[2] = { uv_buf_init((char *) &wr->frame.header, sizeof(wr->frame.header)),
                          uv_buf_init((char *) tjs__message_clone_data(wr->clone),
                                      tjs__message_clone_size(wr->clone)) };
+    size_t header_size = sizeof(wr->frame.header);
+    size_t blob_size = tjs__message_clone_size(wr->clone);
+    CHECK_LE(blob_size, SIZE_MAX - header_size);
+    size_t total_size = header_size + blob_size;
+    int written = uv_try_write(&p->h.stream, bufs, countof(bufs));
+    if (written < 0 && written != UV_EAGAIN) {
+        msgpipe_transfer_registry_cancel(wr->transfer_token);
+        tjs__message_clone_free(wr->clone);
+        tjs__free(wr);
+        return tjs_throw_errno(ctx, written);
+    }
+
+    size_t bytes_written = written > 0 ? (size_t)written : 0;
+    CHECK_LE(bytes_written, total_size);
+    if (bytes_written == total_size) {
+        /* Small frames normally fit in one nonblocking send. This makes a
+         * successful postMessage visible to a peer that immediately polls
+         * after an Atomics notification, without changing the queued fallback. */
+        tjs__message_clone_free(wr->clone);
+        tjs__free(wr);
+        return JS_UNDEFINED;
+    }
+
+    unsigned int remaining_bufs = countof(bufs);
+    if (bytes_written < header_size) {
+        bufs[0].base += bytes_written;
+        bufs[0].len -= bytes_written;
+    } else {
+        size_t body_written = bytes_written - header_size;
+        if (body_written == blob_size) {
+            remaining_bufs = 0;
+        } else {
+            bufs[0] = uv_buf_init(
+                (char *)tjs__message_clone_data(wr->clone) + body_written,
+                blob_size - body_written);
+            remaining_bufs = 1;
+        }
+    }
+
+    if (remaining_bufs == 0) {
+        tjs__message_clone_free(wr->clone);
+        tjs__free(wr);
+        return JS_UNDEFINED;
+    }
+
     /* Keep the native pipe alive until the write callback releases its
      * request. This does not change the handle's user-visible ref state:
      * unref() must still allow an otherwise idle worker to exit. */
     p->writes_pending++;
-    int r = uv_write(&wr->req, &p->h.stream, bufs, 2, uv__write_cb);
+    int r = uv_write(&wr->req, &p->h.stream, bufs, remaining_bufs,
+                     uv__write_cb);
     if (r != 0) {
         if (p->writes_pending > 0)
             p->writes_pending--;
         msgpipe_transfer_registry_cancel(wr->transfer_token);
         tjs__message_clone_free(wr->clone);
         tjs__free(wr);
+        if (bytes_written > 0) msgpipe_close_handle(p);
 
         return tjs_throw_errno(ctx, r);
     }
@@ -1072,6 +1262,7 @@ static JSValue tjs_msgpipe_pending_stats(JSContext *ctx, JSValue this_val, int a
 
 static const JSCFunctionListEntry tjs_msgpipe_proto_funcs[] = {
     TJS_CFUNC_DEF("postMessage", 2, tjs_msgpipe_postmessage),
+    TJS_CFUNC_DEF("tryReceive", 0, tjs_msgpipe_try_receive),
     TJS_CFUNC_DEF("pendingStats", 0, tjs_msgpipe_pending_stats),
     TJS_CFUNC_DEF("ref", 0, tjs_msgpipe_ref),
     TJS_CFUNC_DEF("unref", 0, tjs_msgpipe_unref),

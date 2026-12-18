@@ -22,6 +22,9 @@ declare namespace CModuleWorker {
          */
         postMessage(data: unknown, transferList?: ArrayBuffer[]): void;
 
+        /** Receive one already available message without running the event loop. */
+        tryReceive(): { found: boolean; value: unknown };
+
         /** Buffered messages received before an onmessage handler was installed. */
         pendingStats(): {
             messages: number;

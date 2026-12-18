@@ -218,7 +218,15 @@ declare namespace CModuleAsyncFS {
      * @param flags Open mode (e.g., OpenMode.READ)
      * @param mode Permissions (default 0o666)
      */
-    export function open(path: string, flags: OpenMode | string | number, mode?: number): Promise<FileHandle>;
+    export function open(
+        path: string,
+        flags: OpenMode | string | number,
+        mode?: number,
+        options?: { nonblockingFifo?: boolean },
+    ): Promise<FileHandle>;
+
+    /** Open file synchronously and return an owning FileHandle. */
+    export function openSync(path: string, flags: OpenMode | string | number, mode?: number): FileHandle;
 
     /** Get file metadata (async) */
     export function stat(path: string): Promise<StatResult>;

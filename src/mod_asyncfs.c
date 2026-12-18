@@ -51,6 +51,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <wchar.h>
 #endif
@@ -286,6 +287,7 @@ typedef struct {
     JSValue obj;
     TJSPromise result;
     bool file_pending;
+    bool open_nonblocking_fifo;
     struct {
         JSValue tarray;
         uint8_t *data;
@@ -732,6 +734,7 @@ static JSValue tjs_fsreq_init(JSContext *ctx, TJSFsReq *fr, JSValue obj) {
     fr->req.data = fr;
     fr->obj = JS_DupValue(ctx, obj);
     fr->file_pending = false;
+    fr->open_nonblocking_fifo = false;
     fr->rw.tarray = JS_UNDEFINED;
     fr->rw.data = NULL;
     fr->rw.len = 0;
@@ -819,6 +822,31 @@ static void uv__fs_req_cb(uv_fs_t *req) {
 
     switch (req->fs_type) {
         case UV_FS_OPEN:
+#ifndef _WIN32
+            if (fr->open_nonblocking_fifo) {
+                struct stat statbuf;
+                int error = 0;
+                if (fstat(fr->req.result, &statbuf) < 0) {
+                    error = uv_translate_sys_error(errno);
+                } else if (!S_ISFIFO(statbuf.st_mode)) {
+                    int flags = fcntl(fr->req.result, F_GETFL);
+                    if (flags < 0 ||
+                        ((flags & O_NONBLOCK) &&
+                         fcntl(fr->req.result, F_SETFL,
+                               flags & ~O_NONBLOCK) < 0)) {
+                        error = uv_translate_sys_error(errno);
+                    }
+                }
+                if (error < 0) {
+                    uv_fs_t close_req;
+                    uv_fs_close(NULL, &close_req, fr->req.result, NULL);
+                    uv_fs_req_cleanup(&close_req);
+                    arg = tjs_new_error_path(ctx, error, fr->req.path);
+                    is_reject = true;
+                    break;
+                }
+            }
+#endif
             arg = tjs_new_file(ctx, fr->req.result, fr->req.path);
             if (JS_IsException(arg)) {
                 /* fd was opened but the JS wrapper allocation failed: close it
@@ -1946,34 +1974,57 @@ static TJSCapabilityMask tjs_asyncfs_open_capability_mask(int flags) {
     return mask;
 }
 
+static int tjs_asyncfs_parse_open_flags(JSContext *ctx, JSValueConst value,
+                                        int *flags) {
+    if (JS_IsNumber(value)) return JS_ToInt32(ctx, flags, value);
+
+    size_t len;
+    const char *strflags = JS_ToCStringLen(ctx, &len, value);
+    if (!strflags) return -1;
+    *flags = TJS_ParseOpenFlags(strflags, len);
+    JS_FreeCString(ctx, strflags);
+    return 0;
+}
+
+static int tjs_asyncfs_parse_open_options(JSContext *ctx, JSValueConst value,
+                                          bool *nonblocking_fifo) {
+    if (JS_IsUndefined(value)) return 0;
+    if (!JS_IsObject(value)) {
+        JS_ThrowTypeError(ctx, "open options must be an object");
+        return -1;
+    }
+
+    JSValue option = JS_GetPropertyStr(ctx, value, "nonblockingFifo");
+    if (JS_IsException(option)) return -1;
+    if (!JS_IsUndefined(option)) {
+        if (!JS_IsBool(option)) {
+            JS_FreeValue(ctx, option);
+            JS_ThrowTypeError(ctx, "open option nonblockingFifo must be a boolean");
+            return -1;
+        }
+        *nonblocking_fifo = JS_ToBool(ctx, option);
+    }
+    JS_FreeValue(ctx, option);
+    return 0;
+}
+
 static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc < 2) {
         return JS_ThrowTypeError(ctx, "expected path and flags");
     }
     const char *path;
-    const char *strflags;
-    size_t len;
     int flags;
     int32_t mode;
+    bool nonblocking_fifo = false;
 
     path = JS_ToCString(ctx, argv[0]);
     if (!path) {
         return JS_EXCEPTION;
     }
 
-    if (JS_IsNumber(argv[1])) {
-        if (JS_ToInt32(ctx, &flags, argv[1])) {
-            JS_FreeCString(ctx, path);
-            return JS_EXCEPTION;
-        }
-    } else {
-        strflags = JS_ToCStringLen(ctx, &len, argv[1]);
-        if (!strflags) {
-            JS_FreeCString(ctx, path);
-            return JS_EXCEPTION;
-        }
-        flags = TJS_ParseOpenFlags(strflags, len);
-        JS_FreeCString(ctx, strflags);
+    if (tjs_asyncfs_parse_open_flags(ctx, argv[1], &flags) < 0) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
     }
 
     mode = 0666;
@@ -1981,6 +2032,16 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
         JS_FreeCString(ctx, path);
         return JS_EXCEPTION;
     }
+
+    if (argc > 3 &&
+        tjs_asyncfs_parse_open_options(ctx, argv[3], &nonblocking_fifo) < 0) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+
+#ifndef _WIN32
+    if (nonblocking_fifo) flags |= O_NONBLOCK;
+#endif
 
     TJS_CAPABILITY(tjs__capability_io(ctx, tjs_asyncfs_open_capability_mask(flags), TJS_CAP_FLAG_REPLACEABLE | TJS_CAP_FLAG_ASYNC, "asyncfs.open", path), JS_FreeCString(ctx, path));
 
@@ -1996,6 +2057,7 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
         JS_FreeCString(ctx, path);
         return promise;
     }
+    fr->open_nonblocking_fifo = nonblocking_fifo;
     int r = uv_fs_open(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
     if (r != 0) {
         tjs_fsreq_cleanup_immediate(ctx, fr);
@@ -2008,6 +2070,59 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
 
     tjs_asyncfs_register(&fr->base, fr->base.trt, (uv_req_t *)&fr->req);
     return promise;
+}
+
+static JSValue tjs_fs_open_sync(JSContext *ctx, JSValue this_val,
+                                int argc, JSValue *argv) {
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "expected path and flags");
+    }
+
+    const char *path = JS_ToCString(ctx, argv[0]);
+    if (!path) return JS_EXCEPTION;
+
+    int flags;
+    if (tjs_asyncfs_parse_open_flags(ctx, argv[1], &flags) < 0) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+
+    int32_t mode = 0666;
+    if (argc > 2 && !JS_IsUndefined(argv[2]) &&
+        JS_ToInt32(ctx, &mode, argv[2])) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
+
+#ifdef _WIN32
+    flags |= O_BINARY | O_NOINHERIT;
+#else
+    flags |= O_CLOEXEC;
+#endif
+
+    TJS_CAPABILITY(tjs__capability_io(ctx,
+                                      tjs_asyncfs_open_capability_mask(flags),
+                                      TJS_CAP_FLAG_REPLACEABLE,
+                                      "asyncfs.openSync", path),
+                   JS_FreeCString(ctx, path));
+
+    uv_fs_t req;
+    int fd = uv_fs_open(NULL, &req, path, flags, mode, NULL);
+    uv_fs_req_cleanup(&req);
+    if (fd < 0) {
+        JSValue err = tjs_throw_errno_path(ctx, fd, path);
+        JS_FreeCString(ctx, path);
+        return err;
+    }
+
+    JSValue file = tjs_new_file(ctx, fd, path);
+    JS_FreeCString(ctx, path);
+    if (JS_IsException(file)) {
+        uv_fs_t close_req;
+        uv_fs_close(NULL, &close_req, fd, NULL);
+        uv_fs_req_cleanup(&close_req);
+    }
+    return file;
 }
 
 static int tjs_fs_create_file_from_fd_options(JSContext *ctx, JSValueConst value,
@@ -3154,7 +3269,8 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
     TJS_UVCONST(FS_COPYFILE_EXCL),
     TJS_UVCONST(FS_COPYFILE_FICLONE),
     TJS_UVCONST(FS_COPYFILE_FICLONE_FORCE),
-    TJS_CFUNC_DEF("open", 3, tjs_fs_open),
+    TJS_CFUNC_DEF("open", 4, tjs_fs_open),
+    TJS_CFUNC_DEF("openSync", 3, tjs_fs_open_sync),
     TJS_CFUNC_DEF("createFrom", 1, tjs_fs_create_file_from_fd),
     TJS_CFUNC_MAGIC_DEF("stat", 1, tjs_fs_stat, 0),
     TJS_CFUNC_MAGIC_DEF("lstat", 1, tjs_fs_stat, 1),

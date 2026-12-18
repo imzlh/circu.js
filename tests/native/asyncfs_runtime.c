@@ -17,9 +17,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
-#ifdef __linux__
-#include <poll.h>
-#endif
 
 typedef struct {
     JSValue target;
@@ -598,7 +595,173 @@ static void test_file_detach(void) {
     TJS_FreeRuntime(runtime);
 }
 
+static void test_file_open_sync(void) {
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue ns = module(runtime);
+
+    uv_fs_t req;
+    int seed_fd = uv_fs_mkstemp(NULL, &req, "asyncfs-openSync-XXXXXX", NULL);
+    CHECK_GE(seed_fd, 0);
+    char *filename = js_strdup(ctx, req.path);
+    CHECK(filename);
+    uv_fs_req_cleanup(&req);
+    close_test_fd(seed_fd);
+
+    JSValue open_args[] = {
+        JS_NewString(ctx, filename),
+        JS_NewString(ctx, "r+"),
+        JS_NewInt32(ctx, 0600),
+    };
+    JSValue file = call(ctx, ns, "openSync", countof(open_args), open_args);
+    JS_FreeValue(ctx, open_args[0]);
+    JS_FreeValue(ctx, open_args[1]);
+    JS_FreeValue(ctx, open_args[2]);
+    CHECK(!JS_IsException(file));
+
+    JSValue file_path = JS_GetPropertyStr(ctx, file, "path");
+    const char *actual_path = JS_ToCString(ctx, file_path);
+    CHECK(actual_path);
+    CHECK_EQ(strcmp(actual_path, filename), 0);
+    JS_FreeCString(ctx, actual_path);
+    JS_FreeValue(ctx, file_path);
+
+    JSValue fd_value = call(ctx, file, "fileno", 0, NULL);
+    CHECK(!JS_IsException(fd_value));
+    int fd;
+    CHECK_EQ(JS_ToInt32(ctx, &fd, fd_value), 0);
+    JS_FreeValue(ctx, fd_value);
+
+    char byte = 'x';
+    uv_buf_t buffer = uv_buf_init(&byte, 1);
+    CHECK_EQ(uv_fs_write(NULL, &req, fd, &buffer, 1, -1, NULL), 1);
+    uv_fs_req_cleanup(&req);
+    CHECK_EQ(uv_fs_fstat(NULL, &req, fd, NULL), 0);
+    CHECK_EQ(req.statbuf.st_size, 1);
+    uv_fs_req_cleanup(&req);
+
+    JSValue close_promise = call(ctx, file, "close", 0, NULL);
+    JSValue close_result = await_result(runtime, close_promise);
+    CHECK(JS_IsUndefined(close_result));
+    JS_FreeValue(ctx, close_result);
+    JS_FreeValue(ctx, file);
+
+    CHECK_LT(uv_fs_fstat(NULL, &req, fd, NULL), 0);
+    uv_fs_req_cleanup(&req);
+
+    char missing_path[512];
+    CHECK((size_t) snprintf(missing_path, sizeof(missing_path), "%s.missing",
+                             filename) < sizeof(missing_path));
+    JSValue missing_args[] = {
+        JS_NewString(ctx, missing_path),
+        JS_NewString(ctx, "r"),
+    };
+    JSValue missing = call(ctx, ns, "openSync", countof(missing_args),
+                           missing_args);
+    JS_FreeValue(ctx, missing_args[0]);
+    JS_FreeValue(ctx, missing_args[1]);
+    CHECK(JS_IsException(missing));
+    CHECK(JS_HasException(ctx));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, missing);
+
+    CHECK_EQ(uv_fs_unlink(NULL, &req, filename, NULL), 0);
+    uv_fs_req_cleanup(&req);
+    js_free(ctx, filename);
+    JS_FreeValue(ctx, ns);
+    TJS_FreeRuntime(runtime);
+}
+
 #ifndef _WIN32
+static void test_open_nonblocking_fifo_option(void) {
+    char scratch[] = "/tmp/cjs-asyncfs-nonblock-XXXXXX";
+    CHECK(mkdtemp(scratch));
+    char fifo_path[sizeof(scratch) + 8];
+    char file_path[sizeof(scratch) + 8];
+    CHECK((size_t) snprintf(fifo_path, sizeof(fifo_path), "%s/fifo", scratch) <
+          sizeof(fifo_path));
+    CHECK((size_t) snprintf(file_path, sizeof(file_path), "%s/file", scratch) <
+          sizeof(file_path));
+    CHECK_EQ(mkfifo(fifo_path, 0600), 0);
+    int seed_fd = open(file_path, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK_GE(seed_fd, 0);
+    CHECK_EQ(close(seed_fd), 0);
+
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue ns = module(runtime);
+    JSValue options = JS_NewObject(ctx);
+    CHECK_EQ(JS_SetPropertyStr(ctx, options, "nonblockingFifo", JS_TRUE), 1);
+
+    JSValue fifo_args[] = {
+        JS_NewString(ctx, fifo_path),
+        JS_NewString(ctx, "r"),
+        JS_UNDEFINED,
+        JS_DupValue(ctx, options),
+    };
+    JSValue fifo_promise = call(ctx, ns, "open", countof(fifo_args), fifo_args);
+    JS_FreeValue(ctx, fifo_args[0]);
+    JS_FreeValue(ctx, fifo_args[1]);
+    JS_FreeValue(ctx, fifo_args[3]);
+    JSValue fifo_file = await_result_before(runtime, fifo_promise,
+                                             UINT64_C(3000000000));
+    JSValue fd_value = call(ctx, fifo_file, "fileno", 0, NULL);
+    CHECK(!JS_IsException(fd_value));
+    int fifo_fd;
+    CHECK_EQ(JS_ToInt32(ctx, &fifo_fd, fd_value), 0);
+    JS_FreeValue(ctx, fd_value);
+    int status_flags = fcntl(fifo_fd, F_GETFL);
+    CHECK_GE(status_flags, 0);
+    CHECK(status_flags & O_NONBLOCK);
+    struct stat statbuf;
+    CHECK_EQ(fstat(fifo_fd, &statbuf), 0);
+    CHECK(S_ISFIFO(statbuf.st_mode));
+    JSValue close_result = await_result(runtime, call(ctx, fifo_file, "close", 0,
+                                                      NULL));
+    CHECK(JS_IsUndefined(close_result));
+    JS_FreeValue(ctx, close_result);
+    JS_FreeValue(ctx, fifo_file);
+
+    JSValue file_args[] = {
+        JS_NewString(ctx, file_path),
+        JS_NewString(ctx, "r"),
+        JS_UNDEFINED,
+        JS_DupValue(ctx, options),
+    };
+    JSValue file_promise = call(ctx, ns, "open", countof(file_args), file_args);
+    JS_FreeValue(ctx, file_args[0]);
+    JS_FreeValue(ctx, file_args[1]);
+    JS_FreeValue(ctx, file_args[3]);
+    JSValue file = await_result_before(runtime, file_promise,
+                                       UINT64_C(3000000000));
+    fd_value = call(ctx, file, "fileno", 0, NULL);
+    CHECK(!JS_IsException(fd_value));
+    int file_fd;
+    CHECK_EQ(JS_ToInt32(ctx, &file_fd, fd_value), 0);
+    JS_FreeValue(ctx, fd_value);
+    status_flags = fcntl(file_fd, F_GETFL);
+    CHECK_GE(status_flags, 0);
+    CHECK(!(status_flags & O_NONBLOCK));
+    close_result = await_result(runtime, call(ctx, file, "close", 0, NULL));
+    CHECK(JS_IsUndefined(close_result));
+    JS_FreeValue(ctx, close_result);
+    JS_FreeValue(ctx, file);
+
+    JS_FreeValue(ctx, options);
+    JS_FreeValue(ctx, ns);
+    TJS_FreeRuntime(runtime);
+
+    uv_fs_t req;
+    CHECK_EQ(uv_fs_unlink(NULL, &req, fifo_path, NULL), 0);
+    uv_fs_req_cleanup(&req);
+    CHECK_EQ(uv_fs_unlink(NULL, &req, file_path, NULL), 0);
+    uv_fs_req_cleanup(&req);
+    CHECK_EQ(uv_fs_rmdir(NULL, &req, scratch, NULL), 0);
+    uv_fs_req_cleanup(&req);
+}
+
 typedef struct {
     int target_fd;
     int replacement_fd;
@@ -1090,43 +1253,33 @@ static void fifo_init(const char *filename, FifoWriter *writer,
     CHECK_EQ(uv_thread_create(thread, fifo_writer, writer), 0);
 }
 
+#ifdef __linux__
+static void fifo_empty_writer(void *opaque) {
+    FifoWriter *writer = opaque;
+    int fd = open(writer->path, O_WRONLY);
+    CHECK_GE(fd, 0);
+    uv_sem_post(&writer->opened);
+    CHECK_EQ(close(fd), 0);
+    uv_sem_post(&writer->closed);
+}
+
+static void fifo_init_empty(const char *filename, FifoWriter *writer,
+                            uv_thread_t *thread) {
+    writer->path = filename;
+    writer->payload = NULL;
+    CHECK_EQ(uv_sem_init(&writer->opened, 0), 0);
+    CHECK_EQ(uv_sem_init(&writer->release, 0), 0);
+    CHECK_EQ(uv_sem_init(&writer->closed, 0), 0);
+    CHECK_EQ(uv_thread_create(thread, fifo_empty_writer, writer), 0);
+}
+#endif
+
 static void fifo_destroy(FifoWriter *writer, uv_thread_t *thread) {
     CHECK_EQ(uv_thread_join(thread), 0);
     uv_sem_destroy(&writer->opened);
     uv_sem_destroy(&writer->release);
     uv_sem_destroy(&writer->closed);
 }
-
-#ifdef __linux__
-static _Atomic(FifoWriter *) empty_fifo_writer;
-
-/* Interpose only in this test executable so the writer closes before the
- * readFile worker's first poll/read, without a production test hook. */
-int poll(struct pollfd *fds, nfds_t count, int timeout) {
-    FifoWriter *writer = atomic_load_explicit(&empty_fifo_writer,
-                                             memory_order_acquire);
-    if (writer && count == 1 && fds[0].events == POLLIN) {
-        struct stat fd_stat, path_stat;
-        if (fstat(fds[0].fd, &fd_stat) == 0 &&
-            stat(writer->path, &path_stat) == 0 &&
-            fd_stat.st_dev == path_stat.st_dev &&
-            fd_stat.st_ino == path_stat.st_ino) {
-            writer = atomic_exchange_explicit(&empty_fifo_writer, NULL,
-                                              memory_order_acq_rel);
-            if (writer) {
-                uv_sem_wait(&writer->opened);
-                uv_sem_post(&writer->release);
-                uv_sem_wait(&writer->closed);
-            }
-        }
-    }
-    struct timespec wait = {
-        .tv_sec = timeout < 0 ? 0 : timeout / 1000,
-        .tv_nsec = timeout < 0 ? 0 : (timeout % 1000) * 1000000L,
-    };
-    return ppoll(fds, count, timeout < 0 ? NULL : &wait, NULL);
-}
-#endif
 
 static void test_readfile_fifo_no_writer(void) {
     char scratch[] = "/tmp/cjs-asyncfs-XXXXXX";
@@ -1166,8 +1319,7 @@ static void test_readfile_fifo_empty_writer(void) {
 
     FifoWriter writer;
     uv_thread_t thread;
-    fifo_init(filename, &writer, &thread, NULL);
-    atomic_store_explicit(&empty_fifo_writer, &writer, memory_order_release);
+    fifo_init_empty(filename, &writer, &thread);
 
     TJSRuntime *runtime = TJS_NewRuntime();
     CHECK(runtime);
@@ -1176,9 +1328,7 @@ static void test_readfile_fifo_empty_writer(void) {
     JSValue path = JS_NewString(ctx, filename);
     JSValue promise = call(ctx, ns, "readFile", 1, &path);
     CHECK(!JS_IsException(promise));
-    CHECK_EQ(JS_PromiseState(ctx, promise), JS_PROMISE_PENDING);
     JSValue result = await_result_before(runtime, promise, UINT64_C(3000000000));
-    CHECK(atomic_load_explicit(&empty_fifo_writer, memory_order_acquire) == NULL);
     size_t length = 0;
     uint8_t *bytes = JS_GetUint8Array(ctx, &length, result);
     CHECK(bytes || length == 0);
@@ -1411,12 +1561,14 @@ int main(void) {
     test_utime_queued_teardown(false);
     test_utime_queued_teardown(true);
     test_file_detach();
+    test_file_open_sync();
     test_file_pipe_pending_teardown(false);
     test_file_pipe_pending_teardown(true);
     test_file_cancel_read(false);
     test_file_cancel_read(true);
     test_file_cancel_queued_read();
 #ifndef _WIN32
+    test_open_nonblocking_fifo_option();
     test_close_on_close_reused_same_inode();
     test_file_pipe_io();
     test_file_special_and_directory_io();

@@ -1,4 +1,7 @@
 #include "private.h"
+#include "mem.h"
+
+#include <stdatomic.h>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -12,6 +15,13 @@ struct TJSMessagePipeChannel;
 extern JSValue tjs_new_msgpipe(JSContext *ctx, uv_os_sock_t fd,
                               struct TJSMessagePipeChannel *channel,
                               unsigned side);
+
+/* Mirror the private refcount header so this test can create an in-process
+ * peer pair without starting a worker runtime. */
+struct TJSMessagePipeChannel {
+    _Atomic unsigned refs;
+    unsigned closed_sides;
+};
 
 static void count_pipe_handles(uv_handle_t *handle, void *opaque) {
     unsigned *count = opaque;
@@ -41,6 +51,105 @@ static JSValue new_closed_msgpipe(TJSRuntime *qrt) {
         CHECK_LT(uv_hrtime(), deadline);
     }
     return pipe;
+}
+
+static JSValue call_method(JSContext *ctx, JSValue target, const char *name,
+                           int argc, JSValue *argv) {
+    JSValue fn = JS_GetPropertyStr(ctx, target, name);
+    CHECK(JS_IsFunction(ctx, fn));
+    JSValue result = JS_Call(ctx, fn, target, argc, argv);
+    JS_FreeValue(ctx, fn);
+    return result;
+}
+
+static JSValue try_receive_until(TJSRuntime *runtime, JSValue pipe) {
+    JSContext *ctx = runtime->main_ctx;
+    uint64_t deadline = uv_hrtime() + UINT64_C(3000000000);
+    for (;;) {
+        JSValue result = call_method(ctx, pipe, "tryReceive", 0, NULL);
+        CHECK(!JS_IsException(result));
+        JSValue found = JS_GetPropertyStr(ctx, result, "found");
+        CHECK(JS_IsBool(found));
+        bool available = JS_VALUE_GET_BOOL(found);
+        JS_FreeValue(ctx, found);
+        if (available) return result;
+        JS_FreeValue(ctx, result);
+        CHECK_LT(uv_hrtime(), deadline);
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        uv_sleep(1);
+    }
+}
+
+static TJSRuntime *new_runtime_with_worker_module(void);
+
+static void check_msgpipe_try_receive(void) {
+    TJSRuntime *runtime = new_runtime_with_worker_module();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    uv_os_sock_t fds[2];
+    CHECK_EQ(uv_socketpair(SOCK_STREAM, 0, fds,
+                          UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
+
+    struct TJSMessagePipeChannel *channel = tjs__mallocz(sizeof(*channel));
+    CHECK(channel);
+    atomic_init(&channel->refs, 1);
+    JSValue sender = tjs_new_msgpipe(ctx, fds[0], channel, 0);
+    CHECK(!JS_IsException(sender));
+    JSValue receiver = tjs_new_msgpipe(ctx, fds[1], channel, 1);
+    CHECK(!JS_IsException(receiver));
+    CHECK_EQ(atomic_fetch_sub_explicit(&channel->refs, 1,
+                                       memory_order_acq_rel), 3);
+
+    JSValue empty = call_method(ctx, receiver, "tryReceive", 0, NULL);
+    CHECK(!JS_IsException(empty));
+    JSValue found = JS_GetPropertyStr(ctx, empty, "found");
+    CHECK(JS_IsBool(found));
+    CHECK(!JS_VALUE_GET_BOOL(found));
+    JS_FreeValue(ctx, found);
+    JSValue value = JS_GetPropertyStr(ctx, empty, "value");
+    CHECK(JS_IsUndefined(value));
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, empty);
+
+    JSValue undefined = JS_UNDEFINED;
+    JSValue sent = call_method(ctx, sender, "postMessage", 1, &undefined);
+    CHECK(!JS_IsException(sent));
+    JS_FreeValue(ctx, sent);
+
+    JSValue object = JS_NewObject(ctx);
+    CHECK(!JS_IsException(object));
+    CHECK_GE(JS_SetPropertyStr(ctx, object, "value", JS_NewInt32(ctx, 42)), 0);
+    sent = call_method(ctx, sender, "postMessage", 1, &object);
+    CHECK(!JS_IsException(sent));
+    JS_FreeValue(ctx, sent);
+    JS_FreeValue(ctx, object);
+
+    JSValue first = try_receive_until(runtime, receiver);
+    found = JS_GetPropertyStr(ctx, first, "found");
+    CHECK(JS_IsBool(found) && JS_VALUE_GET_BOOL(found));
+    JS_FreeValue(ctx, found);
+    value = JS_GetPropertyStr(ctx, first, "value");
+    CHECK(JS_IsUndefined(value));
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, first);
+
+    JSValue second = try_receive_until(runtime, receiver);
+    found = JS_GetPropertyStr(ctx, second, "found");
+    CHECK(JS_IsBool(found) && JS_VALUE_GET_BOOL(found));
+    JS_FreeValue(ctx, found);
+    value = JS_GetPropertyStr(ctx, second, "value");
+    CHECK(JS_IsObject(value));
+    JSValue number = JS_GetPropertyStr(ctx, value, "value");
+    int32_t actual;
+    CHECK_EQ(JS_ToInt32(ctx, &actual, number), 0);
+    CHECK_EQ(actual, 42);
+    JS_FreeValue(ctx, number);
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, second);
+
+    JS_FreeValue(ctx, receiver);
+    JS_FreeValue(ctx, sender);
+    TJS_FreeRuntime(runtime);
 }
 
 static TJSRuntime *new_runtime_with_worker_module(void) {
@@ -272,6 +381,7 @@ static void check_worker_class_ids_are_process_wide(void) {
 }
 
 int main(void) {
+    check_msgpipe_try_receive();
     check_worker_module_init();
     check_worker_exit_listener(WORKER_STOP);
     check_worker_exit_listener(WORKER_SELF_CLOSE);
