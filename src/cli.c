@@ -29,6 +29,7 @@
 #include <crtdbg.h>
 #include <stdlib.h> /* _set_abort_behavior */
 #include <string.h>
+#include <wchar.h>
 #include <windows.h> /* IsDebuggerPresent, SetErrorMode */
 
 /* MSVC-only debug hook: _CRT_WARN / __debugbreak() */
@@ -58,7 +59,7 @@ static void tjs__report_stack_overflow(void) {
 }
 #endif
 
-int main(int argc, char **argv) {
+static int tjs__main(int argc, char **argv) {
 #if defined(_WIN32)
     _CrtSetReportHook(exit_hook);
 
@@ -98,3 +99,35 @@ int main(int argc, char **argv) {
 
     return exit_code;
 }
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t **wide_argv) {
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) {
+        fputs("cno: unable to allocate command line arguments\n", stderr);
+        return 1;
+    }
+
+    for (int i = 0; i < argc; i++) {
+        int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+            wide_argv[i], -1, NULL, 0, NULL, NULL);
+        if (bytes == 0 || !(argv[i] = malloc((size_t)bytes)) ||
+            !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                wide_argv[i], -1, argv[i], bytes, NULL, NULL)) {
+            fputs("cno: unable to convert command line to UTF-8\n", stderr);
+            for (int j = 0; j < argc; j++) free(argv[j]);
+            free(argv);
+            return 1;
+        }
+    }
+
+    int exit_code = tjs__main(argc, argv);
+    for (int i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    return exit_code;
+}
+#else
+int main(int argc, char **argv) {
+    return tjs__main(argc, argv);
+}
+#endif

@@ -69,6 +69,8 @@ declare namespace CModuleSignals {
         readonly SIGPWR: Signal;
         readonly SIGSYS: Signal;
         readonly SIGBREAK?: Signal;
+        readonly SIGEMT?: Signal;
+        readonly SIGIO?: Signal;
         readonly SIGSTKFLT?: Signal;
         readonly SIGPOLL?: Signal;
         readonly SIGLOST?: Signal;

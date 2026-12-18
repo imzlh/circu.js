@@ -775,6 +775,14 @@ static const char *const tjs_signal_map[] = {
 #ifdef SIGBUS
     [SIGBUS] = "SIGBUS",
 #endif
+#ifdef SIGEMT
+    [SIGEMT] = "SIGEMT",
+#endif
+#ifdef SIGIO
+#if !defined(SIGPOLL) || SIGIO != SIGPOLL
+    [SIGIO] = "SIGIO",
+#endif
+#endif
 #ifdef SIGFPE
     [SIGFPE] = "SIGFPE",
 #endif
