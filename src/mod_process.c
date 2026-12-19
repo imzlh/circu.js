@@ -1651,6 +1651,12 @@ static JSClassDef tjs_process_class = {
 };
 
 #ifndef _WIN32
+static char **spawn_sync_build_env(JSContext *ctx, char **source,
+                                   char **overrides, bool clear_env);
+static const char *spawn_sync_env_value(char **env, const char *name);
+static char **spawn_sync_exec_paths(JSContext *ctx, const char *file,
+                                    char **env);
+
 static JSValue pty_unix_spawn_abort(JSContext *ctx, JSValue error,
                                     int master_fd, pid_t pid) {
     if (master_fd >= 0) close(master_fd);
@@ -1689,9 +1695,45 @@ static JSValue pty_unix_spawn(TJSProcess *p, JSContext *ctx,
     int fl = fcntl(master_fd, F_GETFL, 0);
     if (fl != -1) fcntl(master_fd, F_SETFL, fl | O_NONBLOCK);
 
+    /* Do libc allocation and PATH/environment lookup before fork. */
+    pthread_mutex_lock(&tjs_process_env_mutex);
+    char **child_env = spawn_sync_build_env(ctx, environ, env_arr, clear_env);
+    pthread_mutex_unlock(&tjs_process_env_mutex);
+    if (!child_env) {
+        close(master_fd);
+        close(slave_fd);
+        return JS_EXCEPTION;
+    }
+    const char *file = (name && *name) ? name : spawn_sync_env_value(child_env, "SHELL");
+    if (!file || !*file) file = "/bin/sh";
+    char *default_argv[] = { (char *)file, NULL };
+    char **exec_argv = argv_arr && argc_val > 0 ? argv_arr : default_argv;
+    int exec_argc = argv_arr && argc_val > 0 ? argc_val : 1;
+    if (exec_argc > INT_MAX - 2 || (size_t)exec_argc + 2 > SIZE_MAX / sizeof(char *)) {
+        if (child_env != env_arr) free_env(ctx, child_env);
+        close(master_fd);
+        close(slave_fd);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    char **exec_paths = spawn_sync_exec_paths(ctx, file, child_env);
+    char **shell_argv = js_mallocz(ctx, sizeof(char *) * ((size_t)exec_argc + 2));
+    if (!exec_paths || !shell_argv) {
+        free_env(ctx, exec_paths);
+        js_free(ctx, shell_argv);
+        if (child_env != env_arr) free_env(ctx, child_env);
+        close(master_fd);
+        close(slave_fd);
+        return JS_EXCEPTION;
+    }
+    shell_argv[0] = (char *)"sh";
+    for (int i = 1; i < exec_argc; i++) shell_argv[i + 1] = exec_argv[i];
+
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
+        free_env(ctx, exec_paths);
+        js_free(ctx, shell_argv);
+        if (child_env != env_arr) free_env(ctx, child_env);
         close(master_fd); close(slave_fd);
         return tjs_throw_errno_msg(ctx, e, "fork: %s", strerror(e));
     }
@@ -1708,23 +1750,22 @@ static JSValue pty_unix_spawn(TJSProcess *p, JSContext *ctx,
         if (dup2(slave_fd, STDERR_FILENO) < 0) _exit(1);
         if (slave_fd > STDERR_FILENO) close(slave_fd);
         if (cwd && chdir(cwd) < 0) _exit(1);
-        if (clear_env) environ = NULL;
-        if (env_arr) {
-            for (int i = 0; env_arr[i]; i++) {
-                char *eq = strchr(env_arr[i], '=');
-                if (eq) { *eq = '\0'; setenv(env_arr[i], eq + 1, 1); *eq = '='; }
+        for (char **candidate = exec_paths; *candidate; candidate++) {
+            execve(*candidate, exec_argv, child_env);
+            int e = errno;
+            if (e == ENOEXEC) {
+                shell_argv[1] = *candidate;
+                execve("/bin/sh", shell_argv, child_env);
+                e = errno;
             }
-        }
-        const char *file = (name && *name) ? name : getenv("SHELL");
-        if (!file || !*file) file = "/bin/sh";
-        if (argv_arr && argc_val > 0) {
-            execvp(file, argv_arr);
-        } else {
-            char *def[] = { (char *)file, NULL };
-            execvp(file, def);
+            if (e != EACCES && e != ENOENT && e != ENOTDIR) break;
         }
         _exit(1);
     }
+
+    free_env(ctx, exec_paths);
+    js_free(ctx, shell_argv);
+    if (child_env != env_arr) free_env(ctx, child_env);
 
     /* uv_pipe_open hands the master fd to libuv, which owns and closes it;
      * master_fd stays an integer solely for ioctl (resize/getwinsize). */
