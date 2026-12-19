@@ -296,6 +296,9 @@ foreach(_cjs_libuv_patch_name copyfile-safety signal-ingress windows-exact-env-c
     endif()
 endforeach()
 add_subdirectory(deps/libuv EXCLUDE_FROM_ALL)
+if(WIN32)
+    target_compile_definitions(uv_a PRIVATE BUILDING_UV_SHARED)
+endif()
 
 set(_cjs_enable_static_esm_test OFF)
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND BUILD_TESTING)
@@ -559,6 +562,42 @@ set_target_properties(cjs-cli
     PROPERTIES OUTPUT_NAME cjs
                ENABLE_EXPORTS ON
 )
+
+if(WIN32)
+    if(NOT CJS_NODEAPI_HOST_MODULE_NAME)
+        set(CJS_NODEAPI_HOST_MODULE_NAME "cjs.exe")
+    endif()
+    find_program(NODE_EXECUTABLE NAMES node.exe node REQUIRED)
+    set(_NODEAPI_HOST_DEF "${CMAKE_CURRENT_BINARY_DIR}/nodeapi-host.def")
+    add_custom_command(
+        OUTPUT "${_NODEAPI_HOST_DEF}"
+        COMMAND "${NODE_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-nodeapi-host-def.mjs"
+                "$<TARGET_FILE:uv_a>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_nodeapi.c"
+                "${_NODEAPI_HOST_DEF}"
+                "${CJS_NODEAPI_HOST_MODULE_NAME}"
+        DEPENDS uv_a
+                scripts/generate-nodeapi-host-def.mjs
+                src/mod_nodeapi.c
+        COMMENT "Generate Node-API and libuv host forwarders"
+        VERBATIM)
+    set_source_files_properties("${_NODEAPI_HOST_DEF}" PROPERTIES GENERATED TRUE)
+    add_library(cno-nodeapi-host SHARED src/nodeapi_host_shim.c "${_NODEAPI_HOST_DEF}")
+    target_link_options(cno-nodeapi-host PRIVATE "/DEF:${_NODEAPI_HOST_DEF}")
+    set_target_properties(cno-nodeapi-host PROPERTIES
+        OUTPUT_NAME node
+        PREFIX ""
+        SUFFIX ".exe"
+    )
+    if(CJS_NODEAPI_HOST_MODULE_NAME STREQUAL "cjs.exe")
+        add_custom_command(TARGET cno-nodeapi-host POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/lib/cno"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:cno-nodeapi-host>" "${CMAKE_CURRENT_BINARY_DIR}/lib/cno/node.exe"
+            VERBATIM)
+    endif()
+endif()
 
 # ffi and capability test.
 add_library(ffi_fixture SHARED tests/native/ffi_fixture.c)

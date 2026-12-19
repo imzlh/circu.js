@@ -18,6 +18,14 @@
 
 /* Request the full v9 surface from the public headers. Must precede includes. */
 #define NAPI_VERSION 9
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 
 #include "private.h"
 #include "capability.h"
@@ -30,6 +38,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "../deps/quickjs/list.h"
 
@@ -48,6 +59,130 @@ typedef struct napi_dynlib_state {
 static struct list_head napi_dynlib_states;
 static uv_mutex_t napi_deferred_dynlibs_mutex;
 static uv_once_t napi_deferred_dynlibs_once = UV_ONCE_INIT;
+
+#ifdef _WIN32
+static uv_once_t napi_host_shim_once = UV_ONCE_INIT;
+static HMODULE napi_host_shim;
+static DWORD napi_host_shim_error;
+
+static bool napi_path_from_executable(const wchar_t *suffix, wchar_t *output, size_t capacity) {
+    DWORD length = GetModuleFileNameW(NULL, output, (DWORD) capacity);
+    if (length == 0 || length >= capacity) {
+        napi_host_shim_error = length == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+        return false;
+    }
+    wchar_t *separator = wcsrchr(output, L'\\');
+    if (!separator) separator = wcsrchr(output, L'/');
+    if (!separator) {
+        napi_host_shim_error = ERROR_BAD_PATHNAME;
+        return false;
+    }
+    separator[1] = L'\0';
+    size_t prefix = wcslen(output);
+    size_t suffix_length = wcslen(suffix);
+    if (prefix + suffix_length + 1 > capacity) {
+        napi_host_shim_error = ERROR_INSUFFICIENT_BUFFER;
+        return false;
+    }
+    memcpy(output + prefix, suffix, (suffix_length + 1) * sizeof(wchar_t));
+    return true;
+}
+
+static bool napi_path_from_parent(const wchar_t *suffix, wchar_t *output, size_t capacity) {
+    DWORD length = GetModuleFileNameW(NULL, output, (DWORD) capacity);
+    if (length == 0 || length >= capacity) {
+        napi_host_shim_error = length == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+        return false;
+    }
+    wchar_t *separator = wcsrchr(output, L'\\');
+    if (!separator) separator = wcsrchr(output, L'/');
+    if (!separator) {
+        napi_host_shim_error = ERROR_BAD_PATHNAME;
+        return false;
+    }
+    *separator = L'\0';
+    separator = wcsrchr(output, L'\\');
+    if (!separator) separator = wcsrchr(output, L'/');
+    if (!separator) {
+        napi_host_shim_error = ERROR_BAD_PATHNAME;
+        return false;
+    }
+    separator[1] = L'\0';
+    size_t prefix = wcslen(output);
+    size_t suffix_length = wcslen(suffix);
+    if (prefix + suffix_length + 1 > capacity) {
+        napi_host_shim_error = ERROR_INSUFFICIENT_BUFFER;
+        return false;
+    }
+    memcpy(output + prefix, suffix, (suffix_length + 1) * sizeof(wchar_t));
+    return true;
+}
+
+static bool napi_same_file(const wchar_t *left_path, const wchar_t *right_path) {
+    HANDLE left = CreateFileW(left_path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (left == INVALID_HANDLE_VALUE) return false;
+    HANDLE right = CreateFileW(right_path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (right == INVALID_HANDLE_VALUE) {
+        CloseHandle(left);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION left_info, right_info;
+    bool same = GetFileInformationByHandle(left, &left_info)
+        && GetFileInformationByHandle(right, &right_info)
+        && left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
+        && left_info.nFileIndexHigh == right_info.nFileIndexHigh
+        && left_info.nFileIndexLow == right_info.nFileIndexLow;
+    CloseHandle(right);
+    CloseHandle(left);
+    return same;
+}
+
+static HMODULE napi_load_host_shim_at(const wchar_t *expected) {
+    HMODULE module = LoadLibraryW(expected);
+    if (!module) {
+        napi_host_shim_error = GetLastError();
+        return NULL;
+    }
+    wchar_t actual[32768];
+    DWORD length = GetModuleFileNameW(module, actual, (DWORD) (sizeof(actual) / sizeof(actual[0])));
+    if (length == 0 || length >= sizeof(actual) / sizeof(actual[0])
+        || !napi_same_file(expected, actual)) {
+        napi_host_shim_error = length == 0 ? GetLastError() : ERROR_INVALID_DLL;
+        FreeLibrary(module);
+        return NULL;
+    }
+    return module;
+}
+
+static HMODULE napi_load_host_shim(const wchar_t *suffix, wchar_t *expected, size_t capacity) {
+    if (!napi_path_from_executable(suffix, expected, capacity)) return NULL;
+    return napi_load_host_shim_at(expected);
+}
+
+static void napi_load_host_shim_once(void) {
+    static const wchar_t stage_suffix[] = L"lib\\cno\\node.exe";
+    wchar_t expected[32768];
+    napi_host_shim = napi_load_host_shim(stage_suffix, expected,
+        sizeof(expected) / sizeof(expected[0]));
+    if (napi_host_shim) return;
+    if (napi_host_shim_error != ERROR_FILE_NOT_FOUND
+        && napi_host_shim_error != ERROR_PATH_NOT_FOUND) return;
+
+    static const wchar_t install_suffix[] = L"lib\\cno\\node.exe";
+    if (!napi_path_from_parent(install_suffix, expected,
+        sizeof(expected) / sizeof(expected[0]))) return;
+    napi_host_shim = napi_load_host_shim_at(expected);
+}
+
+static bool napi_ensure_host_shim(void) {
+    uv_once(&napi_host_shim_once, napi_load_host_shim_once);
+    return napi_host_shim != NULL;
+}
+#endif
 
 static void napi_dynlib_cleanup_at_exit(void);
 
@@ -3558,6 +3693,16 @@ static JSValue tjs__napi_dlopen(JSContext *ctx, JSValueConst this_val,
     const char *path = JS_ToCString(ctx, argv[0]);
     if (!path) return JS_EXCEPTION;
     TJS_CAPABILITY(tjs__capability_resource(ctx, TJS_CAP_DYNLIB | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "nodeapi.dlopen", path), JS_FreeCString(ctx, path));
+
+#ifdef _WIN32
+    if (!napi_ensure_host_shim()) {
+        JSValue error = JS_ThrowReferenceError(ctx,
+            "cannot load Node-API host shim (Windows error %lu)",
+            (unsigned long) napi_host_shim_error);
+        JS_FreeCString(ctx, path);
+        return error;
+    }
+#endif
 
     TJSDynLib *node = calloc(1, sizeof(*node));
     if (!node) {
