@@ -463,11 +463,6 @@ if (BUILD_WITH_WASM)
     set(WAMR_BUILD_LOAD_CUSTOM_SECTION 1)
     set(WAMR_DISABLE_HW_BOUND_CHECK 1)
     set(WAMR_DISABLE_STACK_HW_BOUND_CHECK 1)
-    # Apple Clang doesn't support the assembly version of invokeNative
-    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-        set(WAMR_BUILD_INVOKE_NATIVE_GENERAL 1)
-    endif()
-
     include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
 
     add_library(vmlib STATIC ${WAMR_RUNTIME_LIB_SOURCE})

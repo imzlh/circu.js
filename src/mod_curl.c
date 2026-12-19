@@ -2307,8 +2307,12 @@ static JSValue tjs_curl_set_http_version(JSContext *ctx, JSValueConst this_val, 
 #ifdef CURL_HTTP_VERSION_3
     else if (strcmp(version, "3") == 0) v = CURL_HTTP_VERSION_3;
 #endif
-    curl_easy_setopt(curl->handle, CURLOPT_HTTP_VERSION, v);
+    CURLcode rc = curl_easy_setopt(curl->handle, CURLOPT_HTTP_VERSION, v);
     JS_FreeCString(ctx, version);
+    if (rc != CURLE_OK) {
+        return JS_ThrowPlainError(ctx, "setHTTPVersion failed (CURLcode %d): %s",
+                                  (int) rc, curl_easy_strerror(rc));
+    }
     return JS_DupValue(ctx, this_val);
 }
 
