@@ -155,6 +155,13 @@ static HMODULE napi_load_host_shim_at(const wchar_t *expected) {
         FreeLibrary(module);
         return NULL;
     }
+    typedef BOOL (WINAPI *napi_host_validate_fn)(void);
+    napi_host_validate_fn validate = (napi_host_validate_fn) GetProcAddress(module, "cno_nodeapi_host_validate");
+    if (!validate || !validate()) {
+        napi_host_shim_error = ERROR_PROC_NOT_FOUND;
+        FreeLibrary(module);
+        return NULL;
+    }
     return module;
 }
 

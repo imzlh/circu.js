@@ -564,39 +564,58 @@ set_target_properties(cjs-cli
 )
 
 if(WIN32)
-    if(NOT CJS_NODEAPI_HOST_MODULE_NAME)
-        set(CJS_NODEAPI_HOST_MODULE_NAME "cjs.exe")
+    if(CNO_NODEAPI_HOST_ARCH STREQUAL "arm64"
+       OR CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "^(ARM64|arm64)$"
+       OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+        set(_NODEAPI_HOST_ARCH arm64)
+        set(_NODEAPI_HOST_ASM_SUFFIX armasm64.asm)
+    else()
+        set(_NODEAPI_HOST_ARCH x64)
+        set(_NODEAPI_HOST_ASM_SUFFIX masm.asm)
     endif()
+    enable_language(ASM_MASM)
     find_program(NODE_EXECUTABLE NAMES node.exe node REQUIRED)
     set(_NODEAPI_HOST_DEF "${CMAKE_CURRENT_BINARY_DIR}/nodeapi-host.def")
+    set(_NODEAPI_HOST_SHIM_DEF "${CMAKE_CURRENT_BINARY_DIR}/nodeapi-host-shim.def")
+    set(_NODEAPI_HOST_BINDINGS "${CMAKE_CURRENT_BINARY_DIR}/nodeapi-host-bindings.h")
+    set(_NODEAPI_HOST_ASM "${CMAKE_CURRENT_BINARY_DIR}/nodeapi-host-${_NODEAPI_HOST_ASM_SUFFIX}")
     add_custom_command(
-        OUTPUT "${_NODEAPI_HOST_DEF}"
+        OUTPUT "${_NODEAPI_HOST_DEF}" "${_NODEAPI_HOST_SHIM_DEF}"
+               "${_NODEAPI_HOST_BINDINGS}" "${_NODEAPI_HOST_ASM}"
         COMMAND "${NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate-nodeapi-host-def.mjs"
                 "$<TARGET_FILE:uv_a>"
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/mod_nodeapi.c"
                 "${_NODEAPI_HOST_DEF}"
-                "${CJS_NODEAPI_HOST_MODULE_NAME}"
+                "${_NODEAPI_HOST_SHIM_DEF}"
+                "${_NODEAPI_HOST_BINDINGS}"
+                "${_NODEAPI_HOST_ASM}"
+                "${_NODEAPI_HOST_ARCH}"
         DEPENDS uv_a
                 scripts/generate-nodeapi-host-def.mjs
                 src/mod_nodeapi.c
-        COMMENT "Generate Node-API and libuv host forwarders"
+        COMMENT "Generate Node-API proxy exports"
         VERBATIM)
-    set_source_files_properties("${_NODEAPI_HOST_DEF}" PROPERTIES GENERATED TRUE)
-    add_library(cno-nodeapi-host SHARED src/nodeapi_host_shim.c "${_NODEAPI_HOST_DEF}")
-    target_link_options(cno-nodeapi-host PRIVATE "/DEF:${_NODEAPI_HOST_DEF}")
+    set_source_files_properties(
+        "${_NODEAPI_HOST_DEF}" "${_NODEAPI_HOST_SHIM_DEF}"
+        "${_NODEAPI_HOST_BINDINGS}" "${_NODEAPI_HOST_ASM}"
+        PROPERTIES GENERATED TRUE)
+    add_custom_target(cno-nodeapi-host-exports DEPENDS
+        "${_NODEAPI_HOST_DEF}" "${_NODEAPI_HOST_SHIM_DEF}"
+        "${_NODEAPI_HOST_BINDINGS}" "${_NODEAPI_HOST_ASM}")
+    add_dependencies(cjs-cli cno-nodeapi-host-exports)
+    target_link_options(cjs-cli PRIVATE "/DEF:${_NODEAPI_HOST_DEF}")
+    set_property(TARGET cjs-cli APPEND PROPERTY LINK_DEPENDS "${_NODEAPI_HOST_DEF}")
+    add_library(cno-nodeapi-host SHARED src/nodeapi_host_shim.c "${_NODEAPI_HOST_ASM}"
+        "${_NODEAPI_HOST_BINDINGS}")
+    add_dependencies(cno-nodeapi-host cno-nodeapi-host-exports)
+    target_include_directories(cno-nodeapi-host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_options(cno-nodeapi-host PRIVATE "/DEF:${_NODEAPI_HOST_SHIM_DEF}")
     set_target_properties(cno-nodeapi-host PROPERTIES
         OUTPUT_NAME node
         PREFIX ""
         SUFFIX ".exe"
     )
-    if(CJS_NODEAPI_HOST_MODULE_NAME STREQUAL "cjs.exe")
-        add_custom_command(TARGET cno-nodeapi-host POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/lib/cno"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                    "$<TARGET_FILE:cno-nodeapi-host>" "${CMAKE_CURRENT_BINARY_DIR}/lib/cno/node.exe"
-            VERBATIM)
-    endif()
 endif()
 
 # ffi and capability test.
