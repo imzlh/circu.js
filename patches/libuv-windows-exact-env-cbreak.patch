@@ -1,0 +1,165 @@
+diff --git a/include/uv.h b/include/uv.h
+index bf0ccb6..564f665 100644
+--- a/include/uv.h
++++ b/include/uv.h
+@@ -1176,7 +1176,10 @@ enum uv_process_flags {
+    * search for the exact file name before trying variants with
+    * extensions like '.exe' or '.cmd'.
+    */
+-  UV_PROCESS_WINDOWS_FILE_PATH_EXACT_NAME = (1 << 7)
++  UV_PROCESS_WINDOWS_FILE_PATH_EXACT_NAME = (1 << 7),
++  /* Use the supplied Windows environment block as-is, without adding
++   * required variables from the parent environment. */
++  UV_PROCESS_WINDOWS_CLEAR_ENV = (1 << 8)
+ };
+ 
+ /*
+diff --git a/src/win/process.c b/src/win/process.c
+index 86234b0..0e4a4f7 100644
+--- a/src/win/process.c
++++ b/src/win/process.c
+@@ -645,7 +645,7 @@ static int qsort_wcscmp(const void *a, const void *b) {
+  * https://github.com/Alexpux/Cygwin/blob/b266b04fbbd3a595f02ea149e4306d3ab9b1fe3d/winsup/cygwin/environ.cc#L955
+  *
+  */
+-int make_program_env(char* env_block[], WCHAR** dst_ptr) {
++int make_program_env(char* env_block[], WCHAR** dst_ptr, int add_required_vars) {
+   WCHAR* dst;
+   WCHAR* ptr;
+   char** env;
+@@ -659,6 +659,7 @@ int make_program_env(char* env_block[], WCHAR** dst_ptr) {
+   WCHAR** env_copy;
+   char* p;
+   size_t required_vars_value_len[ARRAY_SIZE(required_vars)];
++  size_t required_var_count = add_required_vars ? ARRAY_SIZE(required_vars) : 0;
+ 
+   /* first pass: determine size in UTF-16 */
+   for (env = env_block; *env; env++) {
+@@ -698,10 +699,11 @@ int make_program_env(char* env_block[], WCHAR** dst_ptr) {
+   assert(env_len == 0 || env_len == (size_t) (ptr - dst_copy));
+ 
+   /* sort our (UTF-16) copy */
+-  qsort(env_copy, env_block_count-1, sizeof(wchar_t*), qsort_wcscmp);
++  if (env_block_count > 1)
++    qsort(env_copy, env_block_count-1, sizeof(wchar_t*), qsort_wcscmp);
+ 
+   /* third pass: check for required variables */
+-  for (ptr_copy = env_copy, i = 0; i < ARRAY_SIZE(required_vars); ) {
++  for (ptr_copy = env_copy, i = 0; i < required_var_count; ) {
+     int cmp;
+     if (!*ptr_copy) {
+       cmp = -1;
+@@ -726,18 +728,19 @@ int make_program_env(char* env_block[], WCHAR** dst_ptr) {
+     }
+   }
+ 
+-  /* final pass: copy, in sort order, and inserting required variables */
+-  dst = uv__malloc((1+env_len) * sizeof(WCHAR));
++  /* final pass: copy the environment and insert missing required variables. */
++  /* Even an empty Windows environment block needs two terminating NULs. */
++  dst = uv__malloc((env_len == 0 ? 2 : 1 + env_len) * sizeof(WCHAR));
+   if (!dst) {
+     uv__free(p);
+     return UV_ENOMEM;
+   }
+ 
+   for (ptr = dst, ptr_copy = env_copy, i = 0;
+-       *ptr_copy || i < ARRAY_SIZE(required_vars);
++       *ptr_copy || i < required_var_count;
+        ptr += len) {
+     int cmp;
+-    if (i >= ARRAY_SIZE(required_vars)) {
++    if (i >= required_var_count) {
+       cmp = 1;
+     } else if (!*ptr_copy) {
+       cmp = -1;
+@@ -773,6 +776,8 @@ int make_program_env(char* env_block[], WCHAR** dst_ptr) {
+   /* Terminate with an extra NULL. */
+   assert(env_len == (size_t) (ptr - dst));
+   *ptr = L'\0';
++  if (env_len == 0)
++    ptr[1] = L'\0';
+ 
+   uv__free(p);
+   *dst_ptr = dst;
+@@ -937,7 +942,8 @@ int uv_spawn(uv_loop_t* loop,
+                               UV_PROCESS_WINDOWS_HIDE |
+                               UV_PROCESS_WINDOWS_HIDE_CONSOLE |
+                               UV_PROCESS_WINDOWS_HIDE_GUI |
+-                              UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS)));
++                              UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS |
++                              UV_PROCESS_WINDOWS_CLEAR_ENV)));
+ 
+   err = uv__utf8_to_utf16_alloc(options->file, &application);
+   if (err)
+@@ -951,7 +957,9 @@ int uv_spawn(uv_loop_t* loop,
+     goto done_uv;
+ 
+   if (options->env) {
+-     err = make_program_env(options->env, &env);
++     err = make_program_env(options->env,
++                            &env,
++                            !(options->flags & UV_PROCESS_WINDOWS_CLEAR_ENV));
+      if (err)
+        goto done_uv;
+   }
+diff --git a/src/win/tty.c b/src/win/tty.c
+index 97ef9d6..70abc81 100644
+--- a/src/win/tty.c
++++ b/src/win/tty.c
+@@ -30,6 +30,7 @@
+ #endif
+ 
+ #include "uv.h"
++#include "uv/embedder.h"
+ #include "internal.h"
+ #include "handle-inl.h"
+ #include "stream-inl.h"
+@@ -364,7 +365,10 @@ static void uv__tty_capture_initial_style(
+ }
+ 
+ 
+-int uv_tty_set_mode(uv_tty_t* tty, uv_tty_mode_t mode) {
++static int uv_tty_set_mode_internal(uv_tty_t* tty,
++                                   uv_tty_mode_t mode,
++                                   int cbreak,
++                                   int apply_same_mode) {
+   DWORD flags;
+   DWORD try_set_flags;
+   unsigned char was_reading;
+@@ -376,7 +380,7 @@ int uv_tty_set_mode(uv_tty_t* tty, uv_tty_mode_t mode) {
+     return UV_EINVAL;
+   }
+ 
+-  if ((int)mode == tty->tty.rd.mode.mode) {
++  if (!apply_same_mode && (int)mode == tty->tty.rd.mode.mode) {
+     return 0;
+   }
+ 
+@@ -390,7 +394,8 @@ int uv_tty_set_mode(uv_tty_t* tty, uv_tty_mode_t mode) {
+       InterlockedExchange(&uv__tty_console_in_need_mode_reset, 1);
+       /* fallthrough */
+     case UV_TTY_MODE_RAW:
+-      flags = ENABLE_WINDOW_INPUT;
++      flags = ENABLE_WINDOW_INPUT |
++              (cbreak ? ENABLE_PROCESSED_INPUT : 0);
+       break;
+     case UV_TTY_MODE_IO:
+       return UV_ENOTSUP;
+@@ -436,6 +441,16 @@ int uv_tty_set_mode(uv_tty_t* tty, uv_tty_mode_t mode) {
+   return 0;
+ }
+ 
++int uv_tty_set_mode(uv_tty_t* tty, uv_tty_mode_t mode) {
++  return uv_tty_set_mode_internal(tty, mode, 0, 0);
++}
++
++int uv_tty_set_mode_with_cbreak(uv_tty_t* tty,
++                                uv_tty_mode_t mode,
++                                int cbreak) {
++  return uv_tty_set_mode_internal(tty, mode, !!cbreak, 1);
++}
++
+ 
+ int uv_tty_get_winsize(uv_tty_t* tty, int* width, int* height) {
+   CONSOLE_SCREEN_BUFFER_INFO info;

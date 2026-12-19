@@ -2681,7 +2681,7 @@ static JSValue tjs_syncfs_chown(JSContext* ctx, JSValueConst this_val, int argc,
 
 #ifdef _WIN32
     JS_FreeCString(ctx, path);
-    return tjs_throw_errno_msg(ctx, UV_ENOSYS, "chown not supported on Windows");
+    return JS_UNDEFINED;
 #else
     int ret = chown(path, uid, gid);
 

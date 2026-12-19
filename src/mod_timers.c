@@ -57,6 +57,7 @@ struct TJSImmediateState {
     size_t dispatch_refs;
     TJSTimer *head;
     TJSTimer *tail;
+    TJSTimer *dispatch_head;
 };
 
 static void free_timer_values(JSContext *ctx, TJSTimer *th);
@@ -121,7 +122,7 @@ static void immediate_state_queue_remove(TJSTimer *th) {
 }
 
 static void immediate_state_maybe_close(TJSImmediateState *state) {
-    if (!state || state->head || state->dispatch_refs ||
+    if (!state || state->head || state->dispatch_head || state->dispatch_refs ||
         uv_is_closing((uv_handle_t *)&state->check)) return;
     uv_check_stop(&state->check);
     state->runtime->timers.immediates = NULL;
@@ -274,8 +275,10 @@ static bool run_timer(TJSTimer *th) {
     if (!th->immediate)
         th->active_refs++;
     th->in_cb = true;
-    /* Micro-tasks should run before timers. */
-    tjs__execute_jobs(qrt);
+    /* waitIO pumps native callbacks while its caller's JavaScript stack is
+     * active, but Promise jobs must remain deferred until it returns. */
+    if (qrt->jobs.waitio_depth == 0)
+        tjs__execute_jobs(qrt);
 
     /* Check again in case the timer was destroyed during job execution. */
     if (!th->immediate && uv_is_closing(handle)) {
@@ -301,19 +304,26 @@ static void uv__timer_cb(uv_timer_t *handle) {
 
 static void uv__immediate_cb(uv_check_t *handle) {
     TJSImmediateState *state = handle->data;
-    if (state->dispatch_refs) return;
-    state->dispatch_refs++;
-    TJSTimer *th = state->head;
-    state->head = NULL;
-    state->tail = NULL;
-    for (TJSTimer *queued = th; queued; queued = queued->immediate_next) {
-        queued->immediate_prev = NULL;
-        queued->immediate_queued = false;
-        state->dispatch_refs++;
-        queued->active_refs++;
+    /* waitIO may re-enter the loop from a job drained before this callback.
+     * Keep the detached batch cursor on the shared state so a nested check can
+     * advance siblings while the outer callback is suspended in waitIO. */
+    if (!state->dispatch_head) {
+        if (!state->head) return;
+        state->dispatch_head = state->head;
+        state->head = NULL;
+        state->tail = NULL;
+        for (TJSTimer *queued = state->dispatch_head; queued; queued = queued->immediate_next) {
+            queued->immediate_prev = NULL;
+            queued->immediate_queued = false;
+            state->dispatch_refs++;
+            queued->active_refs++;
+        }
     }
-    while (th) {
-        TJSTimer *next = th->immediate_next;
+
+    state->dispatch_refs++;
+    while (state->dispatch_head) {
+        TJSTimer *th = state->dispatch_head;
+        state->dispatch_head = th->immediate_next;
         th->immediate_next = NULL;
         CHECK_EQ(state->runtime->timers.pending_immediates > 0, true);
         state->runtime->timers.pending_immediates--;
@@ -325,7 +335,6 @@ static void uv__immediate_cb(uv_check_t *handle) {
             destroy_timer(th);
             immediate_timer_release_ref(th);
         }
-        th = next;
     }
     state->dispatch_refs--;
     immediate_state_maybe_close(state);

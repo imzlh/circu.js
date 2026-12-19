@@ -5,17 +5,54 @@
 #include "private.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
+
+extern pthread_mutex_t tjs_process_env_mutex;
 
 static pid_t fail_kill_pids[2];
 static size_t fail_kill_pid_count;
 static unsigned injected_kill_failures;
 static volatile sig_atomic_t teardown_watchdog_pid;
+static unsigned fail_poll_after_ready;
+
+static int process_runtime_poll_syscall(struct pollfd *fds, nfds_t count,
+                                        int timeout) {
+#ifdef SYS_poll
+    return (int)syscall(SYS_poll, fds, count, timeout);
+#else
+    struct timespec value;
+    struct timespec *timeout_value = NULL;
+    if (timeout >= 0) {
+        value.tv_sec = timeout / 1000;
+        value.tv_nsec = (long)(timeout % 1000) * 1000000L;
+        timeout_value = &value;
+    }
+    return (int)syscall(SYS_ppoll, fds, count, timeout_value, NULL,
+                        sizeof(uint64_t));
+#endif
+}
+
+int poll(struct pollfd *fds, nfds_t count, int timeout) {
+    int result = process_runtime_poll_syscall(fds, count, timeout);
+    if (result > 0 && fail_poll_after_ready != 0) {
+        fail_poll_after_ready--;
+        errno = EBADF;
+        return -1;
+    }
+    return result;
+}
 
 static void teardown_timeout(int signal_number) {
     (void)signal_number;
@@ -64,6 +101,162 @@ static TJSRuntime *new_runtime(void) {
     /* The embedded runner normally unreferences this before executing JS. */
     uv_unref((uv_handle_t *)&runtime->stop);
     return runtime;
+}
+
+typedef struct {
+    uv_mutex_t mutex;
+    uv_cond_t cond;
+    bool env_locked;
+} EnvMutexHold;
+
+static void hold_process_env_mutex(void *arg) {
+    EnvMutexHold *hold = arg;
+    CHECK_EQ(pthread_mutex_lock(&tjs_process_env_mutex), 0);
+    uv_mutex_lock(&hold->mutex);
+    hold->env_locked = true;
+    uv_cond_signal(&hold->cond);
+    uv_mutex_unlock(&hold->mutex);
+    uv_sleep(250);
+    CHECK_EQ(pthread_mutex_unlock(&tjs_process_env_mutex), 0);
+}
+
+static void test_environment_atfork_handlers_unlock_both_processes(void) {
+    TJSRuntime *runtime = new_runtime();
+    EnvMutexHold hold = { 0 };
+    CHECK_EQ(uv_mutex_init(&hold.mutex), 0);
+    CHECK_EQ(uv_cond_init(&hold.cond), 0);
+    uv_thread_t holder;
+    CHECK_EQ(uv_thread_create(&holder, hold_process_env_mutex, &hold), 0);
+
+    uv_mutex_lock(&hold.mutex);
+    while (!hold.env_locked)
+        uv_cond_wait(&hold.cond, &hold.mutex);
+    uv_mutex_unlock(&hold.mutex);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        int r = pthread_mutex_trylock(&tjs_process_env_mutex);
+        if (r != 0) _exit(41);
+        if (pthread_mutex_unlock(&tjs_process_env_mutex) != 0) _exit(42);
+        _exit(0);
+    }
+    CHECK_GT(pid, 0);
+    CHECK_EQ(pthread_mutex_trylock(&tjs_process_env_mutex), 0);
+    CHECK_EQ(pthread_mutex_unlock(&tjs_process_env_mutex), 0);
+
+    int status;
+    CHECK_EQ(waitpid(pid, &status, 0), pid);
+    CHECK(WIFEXITED(status));
+    CHECK_EQ(WEXITSTATUS(status), 0);
+    CHECK_EQ(uv_thread_join(&holder), 0);
+    uv_cond_destroy(&hold.cond);
+    uv_mutex_destroy(&hold.mutex);
+    TJS_FreeRuntime(runtime);
+}
+
+static void test_spawn_sync_reaps_after_poll_error(void) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    char pid_path[] = "/tmp/cno-spawn-sync-pid-XXXXXX";
+    int fd = mkstemp(pid_path);
+    CHECK_GE(fd, 0);
+    close(fd);
+
+    char source[2048];
+    int source_len = snprintf(source, sizeof(source),
+        "process.spawnSync('/bin/sh', ['-c', '"
+        "printf %%s $$ > %s; printf ready; exec sleep 60'])", pid_path);
+    CHECK_GT(source_len, 0);
+    CHECK_LT((size_t)source_len, sizeof(source));
+
+    fail_poll_after_ready = 1;
+    JSValue result = JS_Eval(ctx, source, (size_t)source_len,
+                             "<spawn-sync-poll-error>",
+                             JS_EVAL_TYPE_GLOBAL);
+    fail_poll_after_ready = 0;
+    bool result_is_exception = JS_IsException(result);
+    JSValue error = result_is_exception ? JS_GetException(ctx) : JS_UNDEFINED;
+    JSValue code = result_is_exception
+        ? JS_GetPropertyStr(ctx, error, "code")
+        : JS_UNDEFINED;
+    int32_t code_value;
+    int code_conversion = result_is_exception
+        ? JS_ToInt32(ctx, &code_value, code)
+        : -1;
+
+    FILE *pid_file = fopen(pid_path, "r");
+    bool pid_file_opened = pid_file != NULL;
+    int child_pid = 0;
+    int pid_read = pid_file_opened ? fscanf(pid_file, "%d", &child_pid) : -1;
+    if (pid_file_opened) fclose(pid_file);
+    unlink(pid_path);
+
+    bool reaped = false;
+    bool cleaned_up = false;
+    if (pid_read == 1 && child_pid > 0) {
+        int child_status = 0;
+        errno = 0;
+        pid_t waited = waitpid((pid_t)child_pid, &child_status, WNOHANG);
+        reaped = waited == -1 && errno == ECHILD;
+        cleaned_up = reaped;
+        if (!cleaned_up) {
+            (void)kill((pid_t)child_pid, SIGKILL);
+            for (;;) {
+                waited = waitpid((pid_t)child_pid, &child_status, 0);
+                if (waited == (pid_t)child_pid) {
+                    cleaned_up = true;
+                    break;
+                }
+                if (waited == -1 && errno == EINTR) continue;
+                cleaned_up = waited == -1 && errno == ECHILD;
+                break;
+            }
+        }
+    }
+
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, error);
+    if (!result_is_exception) JS_FreeValue(ctx, result);
+
+    CHECK(result_is_exception);
+    CHECK_EQ(code_conversion, 0);
+    CHECK_EQ(code_value, UV_EBADF);
+    CHECK(pid_file_opened);
+    CHECK_EQ(pid_read, 1);
+    CHECK(reaped);
+    CHECK(cleaned_up);
+    TJS_FreeRuntime(runtime);
+}
+
+static void test_spawn_sync_resets_child_signal_mask(void) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    sigset_t blocked, original;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGTERM);
+    CHECK_EQ(pthread_sigmask(SIG_BLOCK, &blocked, &original), 0);
+
+    JSValue result = JS_Eval(ctx,
+        "process.spawnSync('/bin/sh', ['-c',"
+        "'kill -TERM $$; printf survived'])",
+        strlen("process.spawnSync('/bin/sh', ['-c',"
+               "'kill -TERM $$; printf survived'])"),
+        "<spawn-sync-signal-mask>", JS_EVAL_TYPE_GLOBAL);
+    int restore = pthread_sigmask(SIG_SETMASK, &original, NULL);
+    CHECK_EQ(restore, 0);
+    if (JS_IsException(result)) TJS_DumpException(ctx);
+    CHECK(!JS_IsException(result));
+
+    JSValue signal = JS_GetPropertyStr(ctx, result, "signal");
+    int32_t signal_number;
+    CHECK_EQ(JS_ToInt32(ctx, &signal_number, signal), 0);
+    CHECK_EQ(signal_number, SIGTERM);
+    JSValue status = JS_GetPropertyStr(ctx, result, "status");
+    CHECK(JS_IsNull(status));
+    JS_FreeValue(ctx, status);
+    JS_FreeValue(ctx, signal);
+    JS_FreeValue(ctx, result);
+    TJS_FreeRuntime(runtime);
 }
 
 typedef struct {
@@ -476,6 +669,9 @@ static void test_teardown_does_not_wait_after_kill_failure(void) {
 int main(void) {
     test_wait_init_reentry(true);
     test_wait_init_reentry(false);
+    test_environment_atfork_handlers_unlock_both_processes();
+    test_spawn_sync_reaps_after_poll_error();
+    test_spawn_sync_resets_child_signal_mask();
     test_process_classes_across_runtimes();
     test_process_probe_preserves_permission_errors();
     test_fork_last_job();

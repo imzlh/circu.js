@@ -2141,6 +2141,7 @@ static JSValue tjs_waitIO(JSContext* ctx, JSValue this_val, int argc, JSValue *a
 
     // Restore state
     trt->jobs.waitio_depth = prev_depth;
+    tjs__notify_work(trt);
 
     JS_FreeValue(ctx, abort_check);
 

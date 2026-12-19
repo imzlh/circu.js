@@ -35,6 +35,8 @@ declare namespace CModuleProcess {
         env?: Record<string, string>;
         /** Clear inherited environment before applying env */
         clearEnv?: boolean;
+        /** Use the supplied environment exactly on Windows async spawns (Deno clearEnv). */
+        windowsExactEnv?: boolean;
         /** User ID */
         uid?: number;
         /** Group ID */

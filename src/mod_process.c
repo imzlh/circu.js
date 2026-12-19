@@ -54,9 +54,11 @@
     #include <sys/resource.h>
     #include <sys/types.h>
     #include <sys/socket.h>
+    #include <signal.h>
+    #include <poll.h>
     #include <sys/wait.h>
     #include <sys/ioctl.h>
-    #include <sys/select.h>
+    #include <pthread.h>
     #include <termios.h>
     #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__)
     #include <util.h>
@@ -66,6 +68,36 @@
     #include <pty.h>
     #endif
     extern char **environ;
+#endif
+
+#ifndef _WIN32
+pthread_mutex_t tjs_process_env_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t tjs_process_env_atfork_once = PTHREAD_ONCE_INIT;
+static int tjs_process_env_atfork_error;
+
+static void tjs_process_env_fork_prepare(void) {
+    if (pthread_mutex_lock(&tjs_process_env_mutex) != 0) abort();
+}
+
+static void tjs_process_env_fork_parent(void) {
+    if (pthread_mutex_unlock(&tjs_process_env_mutex) != 0) abort();
+}
+
+static void tjs_process_env_fork_child(void) {
+    if (pthread_mutex_unlock(&tjs_process_env_mutex) != 0) abort();
+}
+
+static void tjs_process_env_register_atfork(void) {
+    tjs_process_env_atfork_error = pthread_atfork(
+        tjs_process_env_fork_prepare, tjs_process_env_fork_parent,
+        tjs_process_env_fork_child);
+}
+
+static int tjs_process_env_ensure_atfork(void) {
+    int r = pthread_once(&tjs_process_env_atfork_once,
+                         tjs_process_env_register_atfork);
+    return r != 0 ? r : tjs_process_env_atfork_error;
+}
 #endif
 
 typedef struct TJSProcess TJSProcess;
@@ -2169,6 +2201,163 @@ static void spawn_sync_set_nonblock(int fd) {
     if (flags != -1) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+static char **process_copy_env(JSContext *ctx, char **source) {
+    size_t count = 0;
+    if (source) {
+        while (source[count]) {
+            if (count >= SIZE_MAX / sizeof(char *) - 1) {
+                JS_ThrowOutOfMemory(ctx);
+                return NULL;
+            }
+            count++;
+        }
+    }
+    char **copy = js_mallocz(ctx, sizeof(char *) * (count + 1));
+    if (!copy) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = strlen(source[i]);
+        copy[i] = js_malloc(ctx, len + 1);
+        if (!copy[i]) {
+            free_env(ctx, copy);
+            return NULL;
+        }
+        memcpy(copy[i], source[i], len + 1);
+    }
+    return copy;
+}
+
+static char **spawn_sync_build_env(JSContext *ctx, char **source,
+                                   char **overrides, bool clear_env) {
+    if (clear_env) return overrides ? overrides : empty_env(ctx);
+    if (!overrides) return process_copy_env(ctx, source);
+
+    size_t base_count = 0, override_count = 0;
+    if (source) while (source[base_count]) base_count++;
+    while (overrides[override_count]) override_count++;
+    size_t max_count = SIZE_MAX / sizeof(char *) - 1;
+    if (override_count > max_count || base_count > max_count - override_count) {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    char **env = js_mallocz(ctx, sizeof(char *) * (base_count + override_count + 1));
+    if (!env) return NULL;
+
+    for (size_t i = 0; i < base_count; i++) {
+        size_t len = strlen(source[i]);
+        env[i] = js_malloc(ctx, len + 1);
+        if (!env[i]) {
+            free_env(ctx, env);
+            return NULL;
+        }
+        memcpy(env[i], source[i], len + 1);
+    }
+
+    for (size_t i = 0; i < override_count; i++) {
+        const char *entry = overrides[i];
+        const char *eq = strchr(entry, '=');
+        if (!eq || eq == entry) continue;
+        size_t key_len = (size_t)(eq - entry);
+        size_t j;
+        for (j = 0; j < base_count; j++) {
+            if (strncmp(env[j], entry, key_len) == 0 && env[j][key_len] == '=')
+                break;
+        }
+        char *copy = js_strdup(ctx, entry);
+        if (!copy) {
+            free_env(ctx, env);
+            return NULL;
+        }
+        if (j < base_count) {
+            js_free(ctx, env[j]);
+            env[j] = copy;
+        } else {
+            env[base_count++] = copy;
+        }
+    }
+    return env;
+}
+
+static const char *spawn_sync_env_value(char **env, const char *name) {
+    size_t len = strlen(name);
+    if (!env) return NULL;
+    for (size_t i = 0; env[i]; i++) {
+        if (strncmp(env[i], name, len) == 0 && env[i][len] == '=')
+            return env[i] + len + 1;
+    }
+    return NULL;
+}
+
+static char **spawn_sync_exec_paths(JSContext *ctx, const char *file,
+                                    char **env) {
+    if (strchr(file, '/')) {
+        char **paths = js_mallocz(ctx, sizeof(char *) * 2);
+        if (!paths) return NULL;
+        paths[0] = js_strdup(ctx, file);
+        if (!paths[0]) {
+            js_free(ctx, paths);
+            return NULL;
+        }
+        return paths;
+    }
+
+    const char *path = spawn_sync_env_value(env, "PATH");
+    if (!path) path = "/usr/bin:/bin";
+    size_t count = 1;
+    for (const char *p = path; *p; p++) {
+        if (*p == ':') {
+            if (count >= SIZE_MAX / sizeof(char *) - 1) {
+                JS_ThrowOutOfMemory(ctx);
+                return NULL;
+            }
+            count++;
+        }
+    }
+    char **paths = js_mallocz(ctx, sizeof(char *) * (count + 1));
+    if (!paths) return NULL;
+
+    size_t file_len = strlen(file);
+    const char *start = path;
+    size_t path_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *end = strchr(start, ':');
+        size_t dir_len = end ? (size_t)(end - start) : strlen(start);
+        if (dir_len >= PATH_MAX) {
+            if (!end) break;
+            start = end + 1;
+            continue;
+        }
+        bool separator = dir_len != 0;
+        size_t suffix_len = file_len + (separator ? 1 : 0);
+        if (suffix_len < file_len || dir_len > SIZE_MAX - suffix_len - 1) {
+            JS_ThrowOutOfMemory(ctx);
+            free_env(ctx, paths);
+            return NULL;
+        }
+        size_t len = dir_len + (separator ? 1 : 0) + file_len;
+        paths[path_count] = js_malloc(ctx, len + 1);
+        if (!paths[path_count]) {
+            free_env(ctx, paths);
+            return NULL;
+        }
+        if (dir_len) {
+            memcpy(paths[path_count], start, dir_len);
+            paths[path_count][dir_len] = '/';
+        }
+        memcpy(paths[path_count] + dir_len + (separator ? 1 : 0), file, file_len + 1);
+        path_count++;
+        if (!end) break;
+        start = end + 1;
+    }
+    return paths;
+}
+
+static void spawn_sync_reap_after_error(pid_t pid) {
+    int r = process_posix_force_reap(pid, NULL, NULL);
+    if (r == 0 || r == process_no_child_error()) return;
+    if (process_reaper_adopt_pid(pid) == 0) return;
+    (void)process_posix_force_reap(pid, NULL, NULL);
+}
+
 static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc == 0) return JS_ThrowTypeError(ctx, "spawnSync: expected command or argv array");
 
@@ -2204,7 +2393,16 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
     JSValue ret = JS_EXCEPTION;
     TJSSpawnSyncBuf out = { 0 }, err = { 0 };
     char **env_arr = NULL;
+    char **child_env = NULL;
+    char **exec_paths = NULL;
+    char **shell_args = NULL;
     char *cwd = NULL;
+    int args_count = 0;
+    pid_t pid = -1;
+    bool child_done = true;
+    bool ignore_in = strcmp(stdin_mode, "ignore") == 0;
+    bool ignore_out = strcmp(stdout_mode, "ignore") == 0;
+    bool ignore_err = strcmp(stderr_mode, "ignore") == 0;
     bool clear_env;
     if (bool_prop(ctx, opts, "clearEnv", &clear_env) < 0) goto cleanup;
 
@@ -2231,7 +2429,29 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
         JS_FreeValue(ctx, v);
     }
 
+    while (args[args_count]) args_count++;
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_PROCESS | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "process.spawnSync"), (free_env(ctx, env_arr), js_free(ctx, cwd), spawn_sync_free_input(input), tjs__free_args(ctx, args)));
+
+#ifndef _WIN32
+    pthread_mutex_lock(&tjs_process_env_mutex);
+#endif
+    child_env = spawn_sync_build_env(ctx, environ, env_arr, clear_env);
+#ifndef _WIN32
+    pthread_mutex_unlock(&tjs_process_env_mutex);
+#endif
+    if (!child_env) goto cleanup;
+    exec_paths = spawn_sync_exec_paths(ctx, args[0], child_env);
+    if (!exec_paths) goto cleanup;
+    if (args_count > INT_MAX - 2) {
+        JS_ThrowOutOfMemory(ctx);
+        goto cleanup;
+    }
+    shell_args = js_malloc(ctx, sizeof(char *) * ((size_t)args_count + 2));
+    if (!shell_args) goto cleanup;
+    shell_args[0] = (char *)"sh";
+    shell_args[1] = NULL;
+    for (int i = 1; i < args_count; i++) shell_args[i + 1] = args[i];
+    shell_args[args_count + 1] = NULL;
 
     if (pipe_in && pipe(in_pipe) == -1) { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
     if (cap_out && pipe(out_pipe) == -1) { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
@@ -2245,20 +2465,20 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
         if (exec_pipe[i] != -1) spawn_sync_set_cloexec(exec_pipe[i]);
     }
 
-    pid_t pid = fork();
+    pid = fork();
     if (pid < 0) { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
 
     if (pid == 0) {
         if (pipe_in) dup2(in_pipe[0], STDIN_FILENO);
-        else if (!strcmp(stdin_mode, "ignore")) {
+        else if (ignore_in) {
             int fd = open("/dev/null", O_RDONLY); if (fd >= 0) { dup2(fd, STDIN_FILENO); if (fd > STDERR_FILENO) close(fd); }
         }
         if (cap_out) dup2(out_pipe[1], STDOUT_FILENO);
-        else if (!strcmp(stdout_mode, "ignore")) {
+        else if (ignore_out) {
             int fd = open("/dev/null", O_WRONLY); if (fd >= 0) { dup2(fd, STDOUT_FILENO); if (fd > STDERR_FILENO) close(fd); }
         }
         if (cap_err) dup2(err_pipe[1], STDERR_FILENO);
-        else if (!strcmp(stderr_mode, "ignore")) {
+        else if (ignore_err) {
             int fd = open("/dev/null", O_WRONLY); if (fd >= 0) { dup2(fd, STDERR_FILENO); if (fd > STDERR_FILENO) close(fd); }
         }
         if (in_pipe[0] != -1) close(in_pipe[0]);
@@ -2273,20 +2493,43 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
             if (write(exec_pipe[1], &e, sizeof(e)) < 0) { /* parent already gone */ }
             _exit(127);
         }
-        if (clear_env) environ = NULL;
-        if (env_arr) {
-            for (int i = 0; env_arr[i]; i++) {
-                char *eq = strchr(env_arr[i], '=');
-                if (eq) { *eq = '\0'; setenv(env_arr[i], eq + 1, 1); *eq = '='; }
-            }
-        }
-        execvp(args[0], args);
-        {
+        sigset_t empty_signal_mask;
+        sigemptyset(&empty_signal_mask);
+        if (sigprocmask(SIG_SETMASK, &empty_signal_mask, NULL) != 0) {
             int e = errno;
             if (write(exec_pipe[1], &e, sizeof(e)) < 0) { /* parent already gone */ }
+            _exit(127);
+        }
+        int exec_error = ENOENT;
+        bool saw_eacces = false;
+        for (char **candidate = exec_paths; *candidate; candidate++) {
+            execve(*candidate, args, child_env);
+            int e = errno;
+            if (e == ENOEXEC) {
+                shell_args[1] = *candidate;
+                execve("/bin/sh", shell_args, child_env);
+                e = errno;
+            }
+            if (e == EACCES) {
+                saw_eacces = true;
+                exec_error = e;
+                continue;
+            }
+            if (e == ENOENT || e == ENOTDIR) {
+                exec_error = e;
+                continue;
+            }
+            exec_error = e;
+            break;
+        }
+        if (saw_eacces && (exec_error == ENOENT || exec_error == ENOTDIR))
+            exec_error = EACCES;
+        {
+            if (write(exec_pipe[1], &exec_error, sizeof(exec_error)) < 0) { /* parent already gone */ }
         }
         _exit(127);
     }
+    child_done = false;
 
     /* Parent holds the write end: close it so the post-wait read reaches EOF
      * both when exec succeeded (CLOEXEC) and when the child died. */
@@ -2300,7 +2543,6 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
     if (out_pipe[0] != -1) spawn_sync_set_nonblock(out_pipe[0]);
     if (err_pipe[0] != -1) spawn_sync_set_nonblock(err_pipe[0]);
 
-    bool child_done = false;
     int wait_status = 0;
     struct rusage child_usage;
     memset(&child_usage, 0, sizeof(child_usage));
@@ -2308,46 +2550,81 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
         if (!child_done) {
             pid_t wr = wait4(pid, &wait_status, WNOHANG, &child_usage);
             if (wr == pid) child_done = true;
-            else if (wr < 0 && errno != EINTR) { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
+            else if (wr < 0 && errno != EINTR) {
+                int wait_error = errno;
+                if (wait_error == ECHILD) child_done = true;
+                ret = tjs_throw_errno(ctx, uv_translate_sys_error(wait_error));
+                goto cleanup;
+            }
         }
 
         if (in_pipe[1] != -1 && input_off >= input_len) { close(in_pipe[1]); in_pipe[1] = -1; }
         if (child_done && out_pipe[0] == -1 && err_pipe[0] == -1 && in_pipe[1] == -1) break;
 
-        fd_set rfds, wfds;
-        FD_ZERO(&rfds); FD_ZERO(&wfds);
-        int maxfd = -1;
-        if (out_pipe[0] != -1) { FD_SET(out_pipe[0], &rfds); if (out_pipe[0] > maxfd) maxfd = out_pipe[0]; }
-        if (err_pipe[0] != -1) { FD_SET(err_pipe[0], &rfds); if (err_pipe[0] > maxfd) maxfd = err_pipe[0]; }
-        if (in_pipe[1] != -1) { FD_SET(in_pipe[1], &wfds); if (in_pipe[1] > maxfd) maxfd = in_pipe[1]; }
-        if (maxfd < 0) {
+        struct pollfd poll_fds[3];
+        nfds_t poll_count = 0;
+        int out_index = -1, err_index = -1, in_index = -1;
+        if (out_pipe[0] != -1) {
+            out_index = (int)poll_count;
+            poll_fds[poll_count++] = (struct pollfd){ out_pipe[0], POLLIN, 0 };
+        }
+        if (err_pipe[0] != -1) {
+            err_index = (int)poll_count;
+            poll_fds[poll_count++] = (struct pollfd){ err_pipe[0], POLLIN, 0 };
+        }
+        if (in_pipe[1] != -1) {
+            in_index = (int)poll_count;
+            poll_fds[poll_count++] = (struct pollfd){ in_pipe[1], POLLOUT, 0 };
+        }
+        if (poll_count == 0) {
             if (!child_done) {
                 pid_t wr;
                 do { wr = wait4(pid, &wait_status, 0, &child_usage); }
                 while (wr < 0 && errno == EINTR);
                 if (wr == pid) child_done = true;
-                else { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
+                else {
+                    int wait_error = errno;
+                    if (wait_error == ECHILD) child_done = true;
+                    ret = tjs_throw_errno(ctx, uv_translate_sys_error(wait_error));
+                    goto cleanup;
+                }
             }
             continue;
         }
         int sr;
-        do { sr = select(maxfd + 1, &rfds, &wfds, NULL, NULL); } while (sr < 0 && errno == EINTR);
+        do { sr = poll(poll_fds, poll_count, -1); } while (sr < 0 && errno == EINTR);
         if (sr < 0) { ret = tjs_throw_errno(ctx, uv_translate_sys_error(errno)); goto cleanup; }
+        for (nfds_t i = 0; i < poll_count; i++) {
+            if (poll_fds[i].revents & POLLNVAL) {
+                ret = tjs_throw_errno(ctx, uv_translate_sys_error(EBADF));
+                goto cleanup;
+            }
+        }
 
         uint8_t buf[8192];
-        if (out_pipe[0] != -1 && FD_ISSET(out_pipe[0], &rfds)) {
-            ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+        if (out_index >= 0 &&
+            (poll_fds[out_index].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n;
+            do { n = read(out_pipe[0], buf, sizeof(buf)); }
+            while (n < 0 && errno == EINTR);
             if (n > 0) { if (spawn_sync_buf_append(&out, buf, (size_t)n)) { ret = JS_ThrowOutOfMemory(ctx); goto cleanup; } }
             else if (n == 0 || errno != EAGAIN) { close(out_pipe[0]); out_pipe[0] = -1; }
         }
-        if (err_pipe[0] != -1 && FD_ISSET(err_pipe[0], &rfds)) {
-            ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+        if (err_index >= 0 &&
+            (poll_fds[err_index].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n;
+            do { n = read(err_pipe[0], buf, sizeof(buf)); }
+            while (n < 0 && errno == EINTR);
             if (n > 0) { if (spawn_sync_buf_append(&err, buf, (size_t)n)) { ret = JS_ThrowOutOfMemory(ctx); goto cleanup; } }
             else if (n == 0 || errno != EAGAIN) { close(err_pipe[0]); err_pipe[0] = -1; }
         }
-        if (in_pipe[1] != -1 && FD_ISSET(in_pipe[1], &wfds)) {
+        if (in_index >= 0 &&
+            (poll_fds[in_index].revents & (POLLOUT | POLLHUP | POLLERR))) {
             size_t remain = input_len - input_off;
-            ssize_t n = remain ? write(in_pipe[1], input + input_off, remain > 8192 ? 8192 : remain) : 0;
+            size_t chunk = remain > 8192 ? 8192 : remain;
+            ssize_t n;
+            do { n = chunk ? write(in_pipe[1], input + input_off, chunk) : 0; }
+            while (n < 0 && errno == EINTR);
             if (n > 0) input_off += (size_t)n;
             else if (n == 0 || (errno != EAGAIN && errno != EPIPE)) { close(in_pipe[1]); in_pipe[1] = -1; }
             else if (errno == EPIPE) { close(in_pipe[1]); in_pipe[1] = -1; }
@@ -2386,7 +2663,9 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
      * success (CLOEXEC closed the write end) or on an empty-queue failure. */
     if (exec_pipe[0] != -1) {
         int e = 0;
-        ssize_t n = read(exec_pipe[0], &e, sizeof(e));
+        ssize_t n;
+        do { n = read(exec_pipe[0], &e, sizeof(e)); }
+        while (n < 0 && errno == EINTR);
         if (n == (ssize_t)sizeof(e) && e != 0)
             exec_errno = e;
     }
@@ -2395,6 +2674,8 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
                                  &normalized_usage, exec_errno);
 
 cleanup:
+    if (pid > 0 && !child_done)
+        spawn_sync_reap_after_error(pid);
     if (in_pipe[0] != -1) close(in_pipe[0]);
     if (in_pipe[1] != -1) close(in_pipe[1]);
     if (out_pipe[0] != -1) close(out_pipe[0]);
@@ -2406,6 +2687,9 @@ cleanup:
     spawn_sync_buf_free(&out);
     spawn_sync_buf_free(&err);
     spawn_sync_free_input(input);
+    if (child_env != env_arr) free_env(ctx, child_env);
+    free_env(ctx, exec_paths);
+    if (shell_args) js_free(ctx, shell_args);
     free_env(ctx, env_arr);
     if (cwd) js_free(ctx, cwd);
     tjs__free_args(ctx, args);
@@ -2692,13 +2976,24 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
         in_w = INVALID_HANDLE_VALUE;
     }
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD wait_result = WaitForSingleObject(pi.hProcess, INFINITE);
+    if (wait_result != WAIT_OBJECT_0) {
+        DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
+        tjs_throw_errno_msg(ctx, uv_translate_sys_error((int)wait_error),
+                            "WaitForSingleObject failed: %lu", wait_error);
+        goto cleanup;
+    }
     if (in_thread) WaitForSingleObject(in_thread, INFINITE);
     if (out_thread) WaitForSingleObject(out_thread, INFINITE);
     if (err_thread) WaitForSingleObject(err_thread, INFINITE);
 
     DWORD code = 0;
-    GetExitCodeProcess(pi.hProcess, &code);
+    if (!GetExitCodeProcess(pi.hProcess, &code)) {
+        DWORD exit_error = GetLastError();
+        tjs_throw_errno_msg(ctx, uv_translate_sys_error((int)exit_error),
+                            "GetExitCodeProcess failed: %lu", exit_error);
+        goto cleanup;
+    }
     uv_rusage_t child_usage;
     memset(&child_usage, 0, sizeof(child_usage));
     FILETIME create_time, exit_time, kernel_time, user_time;
@@ -2986,17 +3281,19 @@ pty_fail:
             if (!options.env && JS_HasException(ctx)) { JS_FreeValue(ctx, js_env); goto fail; }
         }
         JS_FreeValue(ctx, js_env);
-        bool clear_env;
-        if (bool_prop(ctx, arg1, "clearEnv", &clear_env) < 0) goto fail;
-        if (clear_env) {
-            /* Vendored libuv has no exact-env flag: an empty array clears
-             * inheritance. */
+        bool clear_env, windows_exact_env;
+        if (bool_prop(ctx, arg1, "clearEnv", &clear_env) < 0 ||
+            bool_prop(ctx, arg1, "windowsExactEnv", &windows_exact_env) < 0) goto fail;
+        if (clear_env || windows_exact_env) {
+            /* A non-NULL env array prevents parent-environment inheritance. */
             if (!options.env) {
                 options.env = empty_env(ctx);
                 if (!options.env) goto fail;
             }
-// #ifdef _WIN32: options.flags |= UV_PROCESS_WINDOWS_CLEAR_ENV; #endif
         }
+#ifdef _WIN32
+        if (windows_exact_env) options.flags |= UV_PROCESS_WINDOWS_CLEAR_ENV;
+#endif
 
         JSValue js_cwd = JS_GetPropertyStr(ctx, arg1, "cwd");
         if (JS_IsException(js_cwd)) { JS_FreeValue(ctx, js_cwd); goto fail; }
@@ -3099,6 +3396,15 @@ pty_fail:
         if (is_verbatim) options.flags |= UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS;
 #endif
     }
+
+#ifndef _WIN32
+    if (!options.env) {
+        pthread_mutex_lock(&tjs_process_env_mutex);
+        options.env = process_copy_env(ctx, environ);
+        pthread_mutex_unlock(&tjs_process_env_mutex);
+        if (!options.env) goto fail;
+    }
+#endif
 
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_PROCESS | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "process.spawn"), (tjs__free_args(ctx, options.args), argv0_file_owned ? js_free(ctx, argv0_file_owned) : (void)0, free_env(ctx, (char **)options.env), options.cwd ? js_free(ctx, (void *)options.cwd) : (void)0, stdio_heap ? js_free(ctx, stdio_heap) : (void)0));
 
@@ -3774,9 +4080,16 @@ static JSValue tjs_exec(JSContext *ctx, JSValue this_val, int argc, JSValue *arg
 
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_PROCESS | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "process.exec"), tjs__free_args(ctx, args));
 
+#ifndef _WIN32
+    pthread_mutex_lock(&tjs_process_env_mutex);
+#endif
     execvp(args[0], args);
+    int exec_error = errno;
+#ifndef _WIN32
+    pthread_mutex_unlock(&tjs_process_env_mutex);
+#endif
     /* execvp only returns on error */
-    JSValue err = tjs_throw_errno(ctx, uv_translate_sys_error(errno));
+    JSValue err = tjs_throw_errno(ctx, uv_translate_sys_error(exec_error));
     for (int i = 0; args[i]; i++) js_free(ctx, args[i]);
     js_free(ctx, args);
     return err;
@@ -3812,6 +4125,15 @@ static const JSCFunctionListEntry tjs_process_funcs[] = {
 /* clang-format on */
 
 void tjs__mod_process_init(JSContext *ctx, JSValue ns) {
+#ifndef _WIN32
+    int env_init_result = tjs_process_env_ensure_atfork();
+    if (env_init_result != 0) {
+        JS_ThrowInternalError(ctx,
+                              "failed to register process environment fork handlers: %s",
+                              strerror(env_init_result));
+        return;
+    }
+#endif
     if (tjs__streams_register_pipe_class(ctx) < 0) return;
     if (tjs_process_register_class(ctx) < 0) return;
 

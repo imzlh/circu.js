@@ -1646,6 +1646,41 @@ static JSValue tjs_ssl_static_load_pem(JSContext *ctx, JSValueConst this_val,
 }
 
 /* createSelfSignedCert(options) - Create self-signed certificate */
+static int tjs_ssl_add_subject_alt_name(X509 *cert, const char *common_name) {
+    GENERAL_NAMES *names = GENERAL_NAMES_new();
+    GENERAL_NAME *name = GENERAL_NAME_new();
+    ASN1_OCTET_STRING *ip = NULL;
+    ASN1_IA5STRING *dns = NULL;
+    int result = 0;
+
+    if (!names || !name) goto done;
+
+    ip = a2i_IPADDRESS(common_name);
+    if (ip) {
+        GENERAL_NAME_set0_value(name, GEN_IPADD, ip);
+        ip = NULL;
+    } else {
+        ERR_clear_error();
+        const size_t length = strlen(common_name);
+        if (length > INT_MAX) goto done;
+        dns = ASN1_IA5STRING_new();
+        if (!dns || ASN1_STRING_set(dns, common_name, (int) length) != 1) goto done;
+        GENERAL_NAME_set0_value(name, GEN_DNS, dns);
+        dns = NULL;
+    }
+
+    if (!sk_GENERAL_NAME_push(names, name)) goto done;
+    name = NULL;
+    result = X509_add1_ext_i2d(cert, NID_subject_alt_name, names, 0, X509V3_ADD_DEFAULT) == 1;
+
+done:
+    ASN1_OCTET_STRING_free(ip);
+    ASN1_IA5STRING_free(dns);
+    GENERAL_NAME_free(name);
+    GENERAL_NAMES_free(names);
+    return result;
+}
+
 static JSValue tjs_ssl_static_create_self_signed_cert(JSContext *ctx, JSValueConst this_val,
                                                  int argc, JSValueConst *argv) {
     JSValue options = argc > 0 ? argv[0] : JS_UNDEFINED;
@@ -1759,6 +1794,15 @@ static JSValue tjs_ssl_static_create_self_signed_cert(JSContext *ctx, JSValueCon
                                      "failed to set certificate subject");
     }
     X509_NAME_free(name);
+
+    if (!tjs_ssl_add_subject_alt_name(cert, cn)) {
+        X509_free(cert);
+        EVP_PKEY_free(pkey);
+        if (cn_owned) JS_FreeCString(ctx, cn);
+        JS_FreeValue(ctx, cn_val);
+        JS_FreeValue(ctx, days_val);
+        return tjs_throw_plain_error(ctx, "failed to set certificate subject alternative name");
+    }
     
     /* Sign certificate */
     X509_sign(cert, pkey, EVP_sha256());

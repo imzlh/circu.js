@@ -41,6 +41,20 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <errno.h>
+#include <pthread.h>
+#endif
+
+#ifndef _WIN32
+extern pthread_mutex_t tjs_process_env_mutex;
+static void tjs__env_lock(void) {
+    pthread_mutex_lock(&tjs_process_env_mutex);
+}
+static void tjs__env_unlock(void) {
+    pthread_mutex_unlock(&tjs_process_env_mutex);
+}
+#else
+static void tjs__env_lock(void) {}
+static void tjs__env_unlock(void) {}
 #endif
 
 #ifndef _WIN32
@@ -177,7 +191,9 @@ static JSValue tjs_environ(JSContext *ctx, JSValue this_val, int argc, JSValue *
     int envcount, r;
 
     TJS_CAPABILITY(tjs__capability_env(ctx, TJS_CAP_ENV | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "os.environ", NULL), (void)0);
+    tjs__env_lock();
     r = uv_os_environ(&env, &envcount);
+    tjs__env_unlock();
     if (r != 0) {
         return tjs_throw_errno(ctx, r);
     }
@@ -198,7 +214,9 @@ static JSValue tjs_envKeys(JSContext *ctx, JSValue this_val, int argc, JSValue *
     int envcount, r;
 
     TJS_CAPABILITY(tjs__capability_env(ctx, TJS_CAP_ENV | TJS_CAP_IO_ACCESS, TJS_CAP_FLAG_REPLACEABLE, "os.envKeys", NULL), (void)0);
+    tjs__env_lock();
     r = uv_os_environ(&env, &envcount);
+    tjs__env_unlock();
     if (r != 0) {
         return tjs_throw_errno(ctx, r);
     }
@@ -230,24 +248,29 @@ static JSValue tjs_getenv(JSContext *ctx, JSValue this_val, int argc, JSValue *a
     int r;
 
     TJS_CAPABILITY(tjs__capability_env(ctx, TJS_CAP_ENV | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "os.getenv", name), JS_FreeCString(ctx, name));
+    tjs__env_lock();
     r = uv_os_getenv(name, dbuf, &size);
     if (r != 0) {
         if (r != UV_ENOBUFS) {
+            tjs__env_unlock();
             JS_FreeCString(ctx, name);
             return tjs_throw_errno(ctx, r);
         }
         dbuf = js_malloc(ctx, size);
         if (!dbuf) {
+            tjs__env_unlock();
             JS_FreeCString(ctx, name);
             return JS_EXCEPTION;
         }
         r = uv_os_getenv(name, dbuf, &size);
         if (r != 0) {
+            tjs__env_unlock();
             JS_FreeCString(ctx, name);
             js_free(ctx, dbuf);
             return tjs_throw_errno(ctx, r);
         }
     }
+    tjs__env_unlock();
 
     JS_FreeCString(ctx, name);
     JSValue ret = JS_NewStringLen(ctx, dbuf, size);
@@ -279,7 +302,9 @@ static JSValue tjs_setenv(JSContext *ctx, JSValue this_val, int argc, JSValue *a
     }
 
     TJS_CAPABILITY(tjs__capability_env(ctx, TJS_CAP_ENV | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "os.setenv", name), (JS_FreeCString(ctx, value), JS_FreeCString(ctx, name)));
+    tjs__env_lock();
     int r = uv_os_setenv(name, value);
+    tjs__env_unlock();
     JS_FreeCString(ctx, name);
     JS_FreeCString(ctx, value);
     if (r != 0) {
@@ -300,7 +325,9 @@ static JSValue tjs_unsetenv(JSContext *ctx, JSValue this_val, int argc, JSValue 
     }
 
     TJS_CAPABILITY(tjs__capability_env(ctx, TJS_CAP_ENV | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "os.unsetenv", name), JS_FreeCString(ctx, name));
+    tjs__env_lock();
     int r = uv_os_unsetenv(name);
+    tjs__env_unlock();
     JS_FreeCString(ctx, name);
     if (r != 0) {
         return tjs_throw_errno(ctx, r);
@@ -368,21 +395,26 @@ static JSValue tjs_homedir(JSContext *ctx, JSValue this_val) {
     int r;
 
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_OS | TJS_CAP_IO_ACCESS, TJS_CAP_FLAG_REPLACEABLE, "os.homeDir"), (void)0);
+    tjs__env_lock();
     r = uv_os_homedir(dbuf, &size);
     if (r != 0) {
         if (r != UV_ENOBUFS) {
+            tjs__env_unlock();
             return tjs_throw_errno(ctx, r);
         }
         dbuf = js_malloc(ctx, size);
         if (!dbuf) {
+            tjs__env_unlock();
             return JS_EXCEPTION;
         }
         r = uv_os_homedir(dbuf, &size);
         if (r != 0) {
+            tjs__env_unlock();
             js_free(ctx, dbuf);
             return tjs_throw_errno(ctx, r);
         }
     }
+    tjs__env_unlock();
 
     JSValue ret = JS_NewStringLen(ctx, dbuf, size);
 
@@ -400,21 +432,26 @@ static JSValue tjs_tmpdir(JSContext *ctx, JSValue this_val) {
     int r;
 
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_OS | TJS_CAP_IO_ACCESS, TJS_CAP_FLAG_REPLACEABLE, "os.tmpDir"), (void)0);
+    tjs__env_lock();
     r = uv_os_tmpdir(dbuf, &size);
     if (r != 0) {
         if (r != UV_ENOBUFS) {
+            tjs__env_unlock();
             return tjs_throw_errno(ctx, r);
         }
         dbuf = js_malloc(ctx, size);
         if (!dbuf) {
+            tjs__env_unlock();
             return JS_EXCEPTION;
         }
         r = uv_os_tmpdir(dbuf, &size);
         if (r != 0) {
+            tjs__env_unlock();
             js_free(ctx, dbuf);
             return tjs_throw_errno(ctx, r);
         }
     }
+    tjs__env_unlock();
 
     JSValue ret = JS_NewStringLen(ctx, dbuf, size);
 

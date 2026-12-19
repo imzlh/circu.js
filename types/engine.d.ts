@@ -630,9 +630,11 @@ declare namespace CModuleEngine {
      *
      * This repeatedly enters the libuv loop (`UV_RUN_ONCE`) until the Promise
      * settles, `abortCheck` returns true, the loop is exhausted, or the native
-     * iteration guard trips. It can re-enter I/O callbacks and jobs while the
-     * current JavaScript stack is still active, so it is only appropriate for
-     * carefully controlled bootstrap/debug paths.
+     * iteration guard trips. Promise jobs remain deferred until it returns, so
+     * a Promise that only settles through JavaScript jobs cannot complete here.
+     * It can re-enter I/O callbacks while the current JavaScript stack is still
+     * active, so it is only appropriate for carefully controlled bootstrap/debug
+     * paths.
      *
      * Rejected promises throw their rejection reason. If `abortCheck` throws,
      * that exception is rethrown. If `abortCheck` returns true before

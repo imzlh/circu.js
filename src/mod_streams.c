@@ -41,6 +41,7 @@
 #include <io.h>
 #include <winsock2.h>
 #include <mswsock.h>
+#include <uv/embedder.h>
 #endif
 
 
@@ -114,6 +115,9 @@ typedef struct {
 
     // for tty only
     int tty_mode;
+#ifdef _WIN32
+    bool tty_cbreak;
+#endif
 
     // Linux PTY masters report EIO when the slave side closes.
     bool pty_master;
@@ -1992,10 +1996,13 @@ rollback: {
         return saved_error;
     }
 #else
-    int r = uv_tty_set_mode(&s->h.tty, mode);
+    bool requested_cbreak = mode != UV_TTY_MODE_NORMAL && cbreak;
+    if (s->tty_mode == mode && s->tty_cbreak == requested_cbreak)
+        return 0;
+    int r = uv_tty_set_mode_with_cbreak(&s->h.tty, mode, requested_cbreak);
     if (r != 0) return r;
     s->tty_mode = mode;
-    (void)cbreak;
+    s->tty_cbreak = requested_cbreak;
     return 0;
 #endif
 }

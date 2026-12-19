@@ -14,10 +14,10 @@ index 21544bd8..6ba861a4 100644
  
 diff --git a/include/uv/embedder.h b/include/uv/embedder.h
 new file mode 100644
-index 00000000..10bc8708
+index 00000000..643e0e6
 --- /dev/null
 +++ b/include/uv/embedder.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,43 @@
 +#ifndef UV_EMBEDDER_H_
 +#define UV_EMBEDDER_H_
 +
@@ -48,6 +48,13 @@ index 00000000..10bc8708
 +                                    uv_signal_ingress_cb ingress_cb,
 +                                    uv_signal_delivery_cb delivery_cb,
 +                                    void* opaque);
++
++#ifdef _WIN32
++/* Set a Windows TTY mode with terminal-generated signals optionally enabled. */
++UV_EXTERN int uv_tty_set_mode_with_cbreak(uv_tty_t* tty,
++                                          uv_tty_mode_t mode,
++                                          int cbreak);
++#endif
 +
 +#ifdef __cplusplus
 +}

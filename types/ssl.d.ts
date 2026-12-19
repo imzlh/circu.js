@@ -339,7 +339,7 @@ declare namespace CModuleSSL {
      * Self-Signed Certificate Options
      */
     export interface SelfSignedCertOptions {
-        /** Common Name (CN) for certificate */
+        /** Common Name (CN), also emitted as a DNS or IP subjectAltName. */
         commonName?: string;
 
         /** Certificate validity in days */

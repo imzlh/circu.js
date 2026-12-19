@@ -264,7 +264,7 @@ if(NOT _cjs_libuv_major MATCHES "UV_VERSION_MAJOR +1$")
         "libuv 2.x has incompatible file descriptor and other APIs.")
 endif()
 find_package(Git REQUIRED)
-foreach(_cjs_libuv_patch_name copyfile-safety signal-ingress)
+foreach(_cjs_libuv_patch_name copyfile-safety signal-ingress windows-exact-env-cbreak)
     set(_cjs_libuv_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libuv-${_cjs_libuv_patch_name}.patch")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cjs_libuv_patch}")
     execute_process(

@@ -863,15 +863,18 @@ static void uv__maybe_idle(TJSRuntime* qrt) {
     /* Cleanup callbacks may notify after the core handles have closed. */
     if (qrt->freeing) return;
 
-    /* ticks_pending counts as work: the nextTick queue lives outside the
-     * QuickJS job queue, so JS_IsJobPending() cannot see it. stop_pending
-     * likewise: a TJS_Stop from a callback must keep the loop alive until
-     * uv__stop dispatches EV_EXIT, or a natural drain races the async and
-     * the exit status is lost. */
-    bool pending_jobs = JS_IsJobPending(qrt->rt) || qrt->jobs.ticks_pending ||
+    /* waitIO defers Promise jobs and nextTicks while it pumps native I/O.
+     * They must not keep this idle handle active or UV_RUN_ONCE spins at
+     * timeout zero. stop_pending and queued immediates are independent loop
+     * work: retain the referenced stop wakeup and the unreferenced immediate
+     * check so neither is lost while waitIO is active. */
+    bool pending_jobs = qrt->jobs.waitio_depth == 0 &&
+        (JS_IsJobPending(qrt->rt) || qrt->jobs.ticks_pending);
+    bool pending_stop =
         atomic_load_explicit(&qrt->jobs.stop_pending, memory_order_acquire);
-    if (pending_jobs || qrt->timers.pending_immediates) {
-        if (pending_jobs)
+    bool pending_immediates = qrt->timers.pending_immediates != 0;
+    if (pending_jobs || pending_stop || pending_immediates) {
+        if (pending_jobs || pending_stop)
             uv_ref((uv_handle_t *)&qrt->jobs.idle);
         else
             uv_unref((uv_handle_t *)&qrt->jobs.idle);
