@@ -29,6 +29,7 @@
 #include "utils.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <limits.h>
 #include <errno.h>
@@ -60,6 +61,11 @@
     #include <sys/ioctl.h>
     #include <pthread.h>
     #include <termios.h>
+    #if defined(__APPLE__)
+    #include <spawn.h>
+    #include <sys/sysctl.h>
+    #include <dlfcn.h>
+    #endif
     #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__)
     #include <util.h>
     #elif defined(__FreeBSD__)
@@ -1676,6 +1682,95 @@ static JSValue pty_unix_spawn_abort(JSContext *ctx, JSValue error,
     return error;
 }
 
+#if defined(__APPLE__) && defined(POSIX_SPAWN_SETSID) && \
+    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+typedef int (*tjs_spawn_addchdir_fn)(posix_spawn_file_actions_t *, const char *);
+
+static bool pty_macos_spawn_supported(void) {
+    int mib[] = { CTL_KERN, KERN_OSRELEASE };
+    char release[256];
+    size_t size = sizeof(release);
+    unsigned int major;
+
+    /* POSIX_SPAWN_SETSID was silently ignored before macOS Catalina. */
+    return sysctl(mib, 2, release, &size, NULL, 0) == 0 &&
+        sscanf(release, "%u.", &major) == 1 && major >= 19;
+}
+
+static bool pty_macos_posix_spawn(const char *slave_name, const char *cwd,
+                                  int master_fd, int slave_fd,
+                                  char **exec_paths, char **exec_argv,
+                                  char **shell_argv, char **child_env,
+                                  pid_t *pid_out) {
+    if (!pty_macos_spawn_supported() || !slave_name || !*slave_name)
+        return false;
+
+    tjs_spawn_addchdir_fn addchdir = NULL;
+    if (cwd) {
+        addchdir = (tjs_spawn_addchdir_fn)dlsym(
+            RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
+        if (!addchdir) return false;
+    }
+
+    posix_spawnattr_t attributes;
+    posix_spawn_file_actions_t actions;
+    bool attributes_initialized = false;
+    bool actions_initialized = false;
+    int error = posix_spawnattr_init(&attributes);
+    if (error != 0) return false;
+    attributes_initialized = true;
+
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT;
+    sigset_t signal_mask;
+    if (pthread_sigmask(SIG_SETMASK, NULL, &signal_mask) != 0 ||
+        posix_spawnattr_setsigmask(&attributes, &signal_mask) != 0 ||
+        posix_spawnattr_setflags(&attributes, flags | POSIX_SPAWN_SETSIGMASK) != 0)
+        goto fallback;
+
+    error = posix_spawn_file_actions_init(&actions);
+    if (error != 0) goto fallback;
+    actions_initialized = true;
+
+    /* The session leader must open the slave after POSIX_SPAWN_SETSID to
+     * acquire it as its controlling terminal. Close the parent's descriptors
+     * first, including when openpty reused one of the standard fd numbers. */
+    if ((cwd && addchdir(&actions, cwd) != 0) ||
+        posix_spawn_file_actions_addclose(&actions, master_fd) != 0 ||
+        posix_spawn_file_actions_addclose(&actions, slave_fd) != 0 ||
+        posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, slave_name,
+                                         O_RDWR, 0) != 0 ||
+        posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDOUT_FILENO) != 0 ||
+        posix_spawn_file_actions_adddup2(&actions, STDIN_FILENO, STDERR_FILENO) != 0)
+        goto fallback;
+
+    for (char **candidate = exec_paths; *candidate; candidate++) {
+        pid_t child = -1;
+        error = posix_spawn(&child, *candidate, &actions, &attributes,
+                            exec_argv, child_env);
+        if (error == ENOEXEC) {
+            shell_argv[1] = *candidate;
+            error = posix_spawn(&child, "/bin/sh", &actions, &attributes,
+                                shell_argv, child_env);
+        }
+        if (error == 0) {
+            *pid_out = child;
+            (void)posix_spawn_file_actions_destroy(&actions);
+            (void)posix_spawnattr_destroy(&attributes);
+            return true;
+        }
+        if (error != EACCES && error != ENOENT && error != ENOTDIR)
+            break;
+    }
+
+fallback:
+    if (actions_initialized)
+        (void)posix_spawn_file_actions_destroy(&actions);
+    if (attributes_initialized)
+        (void)posix_spawnattr_destroy(&attributes);
+    return false;
+}
+#endif
+
 static JSValue pty_unix_spawn(TJSProcess *p, JSContext *ctx,
                                const char *name, const char *cwd,
                                char **env_arr, char **argv_arr, int argc_val,
@@ -1686,7 +1781,12 @@ static JSValue pty_unix_spawn(TJSProcess *p, JSContext *ctx,
     ws.ws_row = (unsigned short)rows;
 
     int master_fd = -1, slave_fd = -1;
+#ifdef __APPLE__
+    char slave_name[PATH_MAX] = {0};
+    if (openpty(&master_fd, &slave_fd, slave_name, NULL, &ws) == -1) {
+#else
     if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) == -1) {
+#endif
         int e = errno;
         return tjs_throw_errno_msg(ctx, e, "openpty: %s", strerror(e));
     }
@@ -1728,39 +1828,49 @@ static JSValue pty_unix_spawn(TJSProcess *p, JSContext *ctx,
     shell_argv[0] = (char *)"sh";
     for (int i = 1; i < exec_argc; i++) shell_argv[i + 1] = exec_argv[i];
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        int e = errno;
-        free_env(ctx, exec_paths);
-        js_free(ctx, shell_argv);
-        if (child_env != env_arr) free_env(ctx, child_env);
-        close(master_fd); close(slave_fd);
-        return tjs_throw_errno_msg(ctx, e, "fork: %s", strerror(e));
-    }
-
-    if (pid == 0) {
-        /* Child — no QuickJS API, _exit on any error */
-        close(master_fd);
-        if (setsid() < 0) _exit(1);
-#ifdef TIOCSCTTY
-        if (ioctl(slave_fd, TIOCSCTTY, NULL) < 0) _exit(1);
+    pid_t pid = -1;
+    bool spawned = false;
+#if defined(__APPLE__) && defined(POSIX_SPAWN_SETSID) && \
+    defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+    spawned = pty_macos_posix_spawn(slave_name, cwd, master_fd, slave_fd,
+                                    exec_paths, exec_argv, shell_argv,
+                                    child_env, &pid);
 #endif
-        if (dup2(slave_fd, STDIN_FILENO)  < 0) _exit(1);
-        if (dup2(slave_fd, STDOUT_FILENO) < 0) _exit(1);
-        if (dup2(slave_fd, STDERR_FILENO) < 0) _exit(1);
-        if (slave_fd > STDERR_FILENO) close(slave_fd);
-        if (cwd && chdir(cwd) < 0) _exit(1);
-        for (char **candidate = exec_paths; *candidate; candidate++) {
-            execve(*candidate, exec_argv, child_env);
+    if (!spawned) {
+        pid = fork();
+        if (pid < 0) {
             int e = errno;
-            if (e == ENOEXEC) {
-                shell_argv[1] = *candidate;
-                execve("/bin/sh", shell_argv, child_env);
-                e = errno;
-            }
-            if (e != EACCES && e != ENOENT && e != ENOTDIR) break;
+            free_env(ctx, exec_paths);
+            js_free(ctx, shell_argv);
+            if (child_env != env_arr) free_env(ctx, child_env);
+            close(master_fd); close(slave_fd);
+            return tjs_throw_errno_msg(ctx, e, "fork: %s", strerror(e));
         }
-        _exit(1);
+
+        if (pid == 0) {
+            /* Child — no QuickJS API, _exit on any error */
+            close(master_fd);
+            if (setsid() < 0) _exit(1);
+#ifdef TIOCSCTTY
+            if (ioctl(slave_fd, TIOCSCTTY, NULL) < 0) _exit(1);
+#endif
+            if (dup2(slave_fd, STDIN_FILENO)  < 0) _exit(1);
+            if (dup2(slave_fd, STDOUT_FILENO) < 0) _exit(1);
+            if (dup2(slave_fd, STDERR_FILENO) < 0) _exit(1);
+            if (slave_fd > STDERR_FILENO) close(slave_fd);
+            if (cwd && chdir(cwd) < 0) _exit(1);
+            for (char **candidate = exec_paths; *candidate; candidate++) {
+                execve(*candidate, exec_argv, child_env);
+                int e = errno;
+                if (e == ENOEXEC) {
+                    shell_argv[1] = *candidate;
+                    execve("/bin/sh", shell_argv, child_env);
+                    e = errno;
+                }
+                if (e != EACCES && e != ENOENT && e != ENOTDIR) break;
+            }
+            _exit(1);
+        }
     }
 
     free_env(ctx, exec_paths);

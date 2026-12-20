@@ -163,3 +163,80 @@ index 97ef9d6..70abc81 100644
  
  int uv_tty_get_winsize(uv_tty_t* tty, int* width, int* height) {
    CONSOLE_SCREEN_BUFFER_INFO info;
+diff --git a/src/win/fs.c b/src/win/fs.c
+index c5678436..109fccd0 100644
+--- a/src/win/fs.c
++++ b/src/win/fs.c
+@@ -629,7 +629,16 @@ void fs__open(uv_fs_t* req) {
+     return;
+   }
+ 
+-  fd = _open_osfhandle((intptr_t) file, flags);
++  /* CreateFileW has already applied the open-action and attribute flags.
++   * Pass only flags that describe the CRT descriptor. In particular, flags
++   * such as UV_FS_O_TRUNC are not valid _open_osfhandle() descriptor flags.
++   */
++  fd = _open_osfhandle((intptr_t) file,
++                       flags & (UV_FS_O_APPEND |
++                                UV_FS_O_WRONLY |
++                                UV_FS_O_RDWR |
++                                _O_TEXT |
++                                _O_BINARY));
+   if (fd < 0) {
+     /* The only known failure mode for _open_osfhandle() is EMFILE, in which
+      * case GetLastError() will return zero. However we'll try to handle other
+diff --git a/test/test-fs-open-flags.c b/test/test-fs-open-flags.c
+index e64ac20d..75cc4cba 100644
+--- a/test/test-fs-open-flags.c
++++ b/test/test-fs-open-flags.c
+@@ -42,6 +42,7 @@ static uv_fs_t mkdir_req;
+ static uv_fs_t open_req;
+ static uv_fs_t read_req;
+ static uv_fs_t rmdir_req;
++static uv_fs_t stat_req;
+ static uv_fs_t unlink_req;
+ static uv_fs_t write_req;
+ 
+@@ -415,11 +416,42 @@ static void fs_open_flags(int add_flags) {
+   writeFail(empty_dir, UV_EISDIR);
+   readFail(empty_dir, UV_EISDIR);
+ }
++
++static void truncate_without_create(int access) {
++  int r;
++  uv_file fd;
++
++  refresh();
++
++  r = uv_fs_stat(NULL, &stat_req, dummy_file, NULL);
++  ASSERT_OK(r);
++  ASSERT_EQ(stat_req.statbuf.st_size, 1);
++  uv_fs_req_cleanup(&stat_req);
++
++  r = uv_fs_open(NULL, &open_req, dummy_file, access | UV_FS_O_TRUNC, 0, NULL);
++  ASSERT_GE(r, 0);
++  fd = open_req.result;
++  uv_fs_req_cleanup(&open_req);
++
++  r = uv_fs_close(NULL, &close_req, fd, NULL);
++  ASSERT_OK(r);
++  uv_fs_req_cleanup(&close_req);
++
++  r = uv_fs_stat(NULL, &stat_req, dummy_file, NULL);
++  ASSERT_OK(r);
++  ASSERT_EQ(stat_req.statbuf.st_size, 0);
++  uv_fs_req_cleanup(&stat_req);
++
++  cleanup();
++}
++
+ TEST_IMPL(fs_open_flags) {
+   setup();
+ 
+   fs_open_flags(0);
+   fs_open_flags(UV_FS_O_FILEMAP);
++  truncate_without_create(UV_FS_O_WRONLY);
++  truncate_without_create(UV_FS_O_RDWR);
+ 
+   /* Cleanup. */
+   rmdir(empty_dir);
