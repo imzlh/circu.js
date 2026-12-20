@@ -164,22 +164,20 @@ index 97ef9d6..70abc81 100644
  int uv_tty_get_winsize(uv_tty_t* tty, int* width, int* height) {
    CONSOLE_SCREEN_BUFFER_INFO info;
 diff --git a/src/win/fs.c b/src/win/fs.c
-index c5678436..109fccd0 100644
+index c5678436..c462b46b 100644
 --- a/src/win/fs.c
 +++ b/src/win/fs.c
-@@ -629,7 +629,16 @@ void fs__open(uv_fs_t* req) {
+@@ -629,7 +629,14 @@ void fs__open(uv_fs_t* req) {
      return;
    }
  
 -  fd = _open_osfhandle((intptr_t) file, flags);
-+  /* CreateFileW has already applied the open-action and attribute flags.
-+   * Pass only flags that describe the CRT descriptor. In particular, flags
-+   * such as UV_FS_O_TRUNC are not valid _open_osfhandle() descriptor flags.
++  /* CreateFileW has already applied access, open-action, and attribute flags.
++   * _open_osfhandle accepts only descriptor modes such as append/text/binary;
++   * passing UV_FS_O_WRONLY or UV_FS_O_RDWR makes it fail with EINVAL.
 +   */
 +  fd = _open_osfhandle((intptr_t) file,
 +                       flags & (UV_FS_O_APPEND |
-+                                UV_FS_O_WRONLY |
-+                                UV_FS_O_RDWR |
 +                                _O_TEXT |
 +                                _O_BINARY));
    if (fd < 0) {
