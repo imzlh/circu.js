@@ -90,8 +90,10 @@ static int tjs__wopen_shared(const WCHAR *wpath, int flags, int mode) {
         return -1;
     }
 
-    /* _open_osfhandle only understands these; the rest were applied above. */
-    int osf = flags & (O_RDONLY | O_APPEND | O_TEXT | O_WRONLY);
+    /* CreateFileW already applied access, open-action, and attributes.
+     * _open_osfhandle accepts descriptor modes such as append/text/binary;
+     * passing O_WRONLY or O_RDWR makes the CRT call fail with EINVAL. */
+    int osf = flags & (O_APPEND | O_TEXT | O_BINARY);
     int fd = _open_osfhandle((intptr_t) h, osf);
     if (fd < 0) {
         CloseHandle(h);
