@@ -683,14 +683,20 @@ static JSValue tjs_new_stat(JSContext *ctx, uv_stat_t *st) {
                                          (times && times->valid)                                                       \
                                              ? times->x##_ms                                                           \
                                              : (st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6)),                  \
-                              JS_PROP_C_W_E);
+                              JS_PROP_C_W_E);                                                                           \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(x) "Ms", \
+                              JS_NewFloat64(ctx, (times && times->valid)                                               \
+                                                    ? times->x##_raw_ms                                                 \
+                                                    : (st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6)), 0);
 #else
 #define SET_TIMESPEC_FIELD(x)                                                                                          \
     JS_DefinePropertyValueStr(ctx,                                                                                     \
                               obj,                                                                                     \
                               STRINGIFY(x),                                                                            \
                               JS_NewDate(ctx, st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6),                     \
-                              JS_PROP_C_W_E);
+                              JS_PROP_C_W_E);                                                                           \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(x) "Ms", \
+                              JS_NewFloat64(ctx, st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6), 0);
 #endif
     SET_TIMESPEC_FIELD(atim);
     SET_TIMESPEC_FIELD(mtim);

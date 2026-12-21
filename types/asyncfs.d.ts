@@ -193,6 +193,14 @@ declare namespace CModuleAsyncFS {
         readonly mtim: Date;
         readonly ctim: Date;
         readonly birthtim: Date;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly atimMs?: number;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly mtimMs?: number;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly ctimMs?: number;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly birthtimMs?: number;
         readonly [Symbol.toStringTag]: 'StatResult';
     }
 

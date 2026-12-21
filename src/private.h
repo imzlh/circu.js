@@ -348,6 +348,10 @@ typedef struct {
     double mtim_ms;
     double ctim_ms;
     double birthtim_ms;
+    double atim_raw_ms;
+    double mtim_raw_ms;
+    double ctim_raw_ms;
+    double birthtim_raw_ms;
 } tjs_win_stat_times_t;
 
 /* follow_symlinks == 0 describes the reparse point itself, for lstat. */

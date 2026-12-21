@@ -153,8 +153,16 @@ declare namespace CModuleFS {
         readonly atim: Date;
         readonly mtim: Date;
         readonly ctim: Date;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly atimMs?: number;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly mtimMs?: number;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly ctimMs?: number;
         /** macOS only in the sync implementation. */
         readonly birthtim?: Date;
+        /** Raw Unix milliseconds before Date's integer-millisecond clipping. */
+        readonly birthtimMs?: number;
     }
 
     /** Filesystem statistics information. */

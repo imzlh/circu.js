@@ -749,23 +749,26 @@ static inline JSValue build_stat_obj(JSContext* ctx, struct stat* st) {
     JS_DefinePropertyValueStr(ctx, obj, "atim", JS_NewDate(ctx, (double) st->st_atime * 1000.0), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, obj, "mtim", JS_NewDate(ctx, (double) st->st_mtime * 1000.0), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, obj, "ctim", JS_NewDate(ctx, (double) st->st_ctime * 1000.0), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, obj, "atimMs", JS_NewFloat64(ctx, (double) st->st_atime * 1000.0), 0);
+    JS_DefinePropertyValueStr(ctx, obj, "mtimMs", JS_NewFloat64(ctx, (double) st->st_mtime * 1000.0), 0);
+    JS_DefinePropertyValueStr(ctx, obj, "ctimMs", JS_NewFloat64(ctx, (double) st->st_ctime * 1000.0), 0);
 #else
 #ifdef __APPLE__
     // macOS uses timespec suffix instead of tim
-#define SET_TIMESPEC_FIELD(x, rename)                                                                                          \
-        JS_DefinePropertyValueStr(ctx,                                                                                     \
-                                  obj,                                                                                     \
-                                  STRINGIFY(rename),                                                                            \
-                                  JS_NewDate(ctx, st->st_##x##timespec.tv_sec * 1e3 + st->st_##x##timespec.tv_nsec / 1e6),                     \
-                                  JS_PROP_C_W_E);
+#define SET_TIMESPEC_FIELD(x, rename) \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(rename), \
+                              JS_NewDate(ctx, st->st_##x##timespec.tv_sec * 1e3 + st->st_##x##timespec.tv_nsec / 1e6), \
+                              JS_PROP_C_W_E); \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(rename) "Ms", \
+                              JS_NewFloat64(ctx, st->st_##x##timespec.tv_sec * 1e3 + st->st_##x##timespec.tv_nsec / 1e6), 0);
 #else
     // Linux and other Unix systems use tim suffix
-#define SET_TIMESPEC_FIELD(x, rename)                                                                                          \
-        JS_DefinePropertyValueStr(ctx,                                                                                     \
-                                  obj,                                                                                     \
-                                  STRINGIFY(rename),                                                                            \
-                                  JS_NewDate(ctx, st->st_##x##tim.tv_sec * 1e3 + st->st_##x##tim.tv_nsec / 1e6),                     \
-                                  JS_PROP_C_W_E);
+#define SET_TIMESPEC_FIELD(x, rename) \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(rename), \
+                              JS_NewDate(ctx, st->st_##x##tim.tv_sec * 1e3 + st->st_##x##tim.tv_nsec / 1e6), \
+                              JS_PROP_C_W_E); \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(rename) "Ms", \
+                              JS_NewFloat64(ctx, st->st_##x##tim.tv_sec * 1e3 + st->st_##x##tim.tv_nsec / 1e6), 0);
 #endif
 
     SET_TIMESPEC_FIELD(a, atim);
@@ -810,6 +813,10 @@ static double tjs_filetime_ticks_to_ms(int64_t ticks) {
     return (double) ms;
 }
 
+static double tjs_filetime_ticks_to_raw_ms(int64_t ticks) {
+    return (double) (ticks - TJS_FILETIME_UNIX_EPOCH_TICKS) / TJS_FILETIME_TICKS_PER_MS;
+}
+
 static void tjs_win_stat_times_from_handle(HANDLE handle, tjs_win_stat_times_t* out) {
     FILE_BASIC_INFO bi;
 
@@ -827,6 +834,10 @@ static void tjs_win_stat_times_from_handle(HANDLE handle, tjs_win_stat_times_t* 
     out->mtim_ms = tjs_filetime_ticks_to_ms(bi.LastWriteTime.QuadPart);
     out->ctim_ms = tjs_filetime_ticks_to_ms(bi.ChangeTime.QuadPart);
     out->birthtim_ms = tjs_filetime_ticks_to_ms(bi.CreationTime.QuadPart);
+    out->atim_raw_ms = tjs_filetime_ticks_to_raw_ms(bi.LastAccessTime.QuadPart);
+    out->mtim_raw_ms = tjs_filetime_ticks_to_raw_ms(bi.LastWriteTime.QuadPart);
+    out->ctim_raw_ms = tjs_filetime_ticks_to_raw_ms(bi.ChangeTime.QuadPart);
+    out->birthtim_raw_ms = tjs_filetime_ticks_to_raw_ms(bi.CreationTime.QuadPart);
     out->valid = 1;
 }
 
@@ -897,7 +908,10 @@ static inline JSValue build_uv_stat_obj(JSContext* ctx,
     JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(x), \
         JS_NewDate(ctx, (times && times->valid) ? times->x##_ms \
                                                : (st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6)), \
-        JS_PROP_C_W_E);
+        JS_PROP_C_W_E); \
+    JS_DefinePropertyValueStr(ctx, obj, STRINGIFY(x) "Ms", \
+        JS_NewFloat64(ctx, (times && times->valid) ? times->x##_raw_ms \
+                                                   : (st->st_##x.tv_sec * 1e3 + st->st_##x.tv_nsec / 1e6)), 0);
 
     SET_TIMESPEC_FIELD(atim);
     SET_TIMESPEC_FIELD(mtim);

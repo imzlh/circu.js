@@ -225,6 +225,7 @@ struct TJSWasmInstance {
     TJSWasmExternRefBox **externrefs;
     uint32_t externref_count;
     uint32_t externref_capacity;
+    bool needs_externref_reclaim;
     /* One cached ArrayBuffer per concrete memory. Multi-memory instances and
      * imported memories cannot share a single "default memory" cache. */
     TJSWasmMemoryBuffer *memory_buffers;
@@ -257,13 +258,18 @@ struct TJSWasmMemoryBuffer {
 struct TJSWasmExternRefBox {
     JSRuntime *rt;
     TJSWasmInstance *owner;
+    uint32_t owner_slot;
     JSValue value;
     TJSWasmExternRefBox *live_prev;
     TJSWasmExternRefBox *live_next;
+    TJSWasmExternRefBox *deferred_next;
 };
 
 static thread_local TJSWasmInstance *tjs__wasm_live_instances;
 static thread_local TJSWasmExternRefBox *tjs__wasm_live_externrefs;
+static thread_local TJSWasmExternRefBox *tjs__wasm_deferred_externrefs;
+static thread_local uint32_t tjs__wasm_guest_call_depth;
+static thread_local bool tjs__wasm_reclaiming_externrefs;
 static _Atomic uint64_t tjs__wasm_exception_serial = 1;
 
 static void tjs__wasm_new_exception_token(char *token, size_t token_size) {
@@ -307,6 +313,17 @@ static void tjs__wasm_invalidate_memory(JSRuntime *rt,
                                         wasm_memory_inst_t memory);
 static size_t tjs__wasm_mem_byte_length(wasm_memory_inst_t mem);
 static wasm_valkind_t tjs__wasm_func_type_get_result_valkind_safe(WASMFuncType *func_type, uint32_t result_index);
+static void tjs__wasm_safe_externref_boundary(void);
+
+static void tjs__wasm_guest_call_enter(void) {
+    tjs__wasm_guest_call_depth++;
+}
+
+static void tjs__wasm_guest_call_leave(void) {
+    tjs__wasm_guest_call_depth--;
+    if (tjs__wasm_guest_call_depth == 0)
+        tjs__wasm_safe_externref_boundary();
+}
 
 /* A failed detach means WAMR moved its memory; continuing would hand JS a
  * dangling pointer, so drop the diagnostic and abort. */
@@ -342,6 +359,8 @@ static void tjs_wasm_instance_finalizer(JSRuntime *rt, JSValue val) {
                 i->externrefs[j]->owner = NULL;
         if (i->module_inst) {
             wasm_runtime_deinstantiate(i->module_inst);
+            i->module_inst = NULL;
+            tjs__wasm_safe_externref_boundary();
         }
         js_free_rt(rt, i->externrefs);
         while (i->memory_buffers) {
@@ -857,22 +876,33 @@ static void tjs__externref_box_cleanup(void *opaque) {
     if (box->live_next)
         box->live_next->live_prev = box->live_prev;
     if (box->owner) {
-        for (uint32_t index = 0; index < box->owner->externref_count;
-             index++) {
-            if (box->owner->externrefs[index] == box) {
-                box->owner->externrefs[index] = NULL;
-                break;
+        TJSWasmInstance *owner = box->owner;
+        uint32_t slot = box->owner_slot;
+        if (slot < owner->externref_count && owner->externrefs[slot] == box) {
+            uint32_t last = owner->externref_count - 1;
+            if (slot != last) {
+                TJSWasmExternRefBox *moved = owner->externrefs[last];
+                owner->externrefs[slot] = moved;
+                moved->owner_slot = slot;
             }
+            owner->externrefs[last] = NULL;
+            owner->externref_count = last;
         }
     }
-    JS_FreeValueRT(box->rt, box->value);
-    js_free_rt(box->rt, box);
+    box->deferred_next = tjs__wasm_deferred_externrefs;
+    tjs__wasm_deferred_externrefs = box;
 }
 
 /* Register a JSValue as an externref. Returns the WAMR externref index via p_idx. */
-static bool tjs__externref_box(TJSWasmInstance *inst, JSContext *ctx, JSValue val, uint32_t *p_idx) {
+static bool tjs__externref_box(TJSWasmInstance *inst,
+                               JSContext *ctx,
+                               JSValue val,
+                               uint32_t *p_idx,
+                               TJSWasmExternRefBox **p_box) {
     if (JS_IsNull(val)) {
         *p_idx = NULL_REF;
+        if (p_box)
+            *p_box = NULL;
         return true;
     }
 
@@ -907,7 +937,11 @@ static bool tjs__externref_box(TJSWasmInstance *inst, JSContext *ctx, JSValue va
         return false;
     }
 
+    box->owner_slot = inst->externref_count;
     inst->externrefs[inst->externref_count++] = box;
+    inst->needs_externref_reclaim = true;
+    if (p_box)
+        *p_box = box;
     box->live_next = tjs__wasm_live_externrefs;
     if (box->live_next)
         box->live_next->live_prev = box;
@@ -925,11 +959,12 @@ static bool tjs__externref_box_key(TJSWasmInstance *inst, JSContext *ctx, JSValu
     }
 
     uint32_t externref_idx;
-    if (!tjs__externref_box(inst, ctx, val, &externref_idx)) {
+    TJSWasmExternRefBox *box;
+    if (!tjs__externref_box(inst, ctx, val, &externref_idx, &box)) {
         return false;
     }
 
-    *p_key = (uintptr_t)inst->externrefs[inst->externref_count - 1];
+    *p_key = (uintptr_t)box;
     return true;
 }
 
@@ -1437,11 +1472,11 @@ static int tjs__wasm_cached_membuf_is_stale(JSContext *ctx,
     return 0;
 }
 
-static JSValue tjs__call_wasm_func_inst(JSContext *ctx,
-                                        TJSWasmInstance *inst,
-                                        wasm_function_inst_t func,
-                                        int argc,
-                                        JSValue *argv) {
+static JSValue tjs__call_wasm_func_inst_inner(JSContext *ctx,
+                                              TJSWasmInstance *inst,
+                                              wasm_function_inst_t func,
+                                              int argc,
+                                              JSValue *argv) {
     uint32_t param_count = wasm_func_get_param_count(func, inst->module_inst);
     uint32_t result_count = wasm_func_get_result_count(func, inst->module_inst);
 
@@ -1527,27 +1562,123 @@ static JSValue tjs__call_wasm_func_inst(JSContext *ctx,
 
     if (result_count == 0) {
         return JS_UNDEFINED;
-    } else if (result_count == 1) {
-        if (result_types[0] == WASM_EXTERNREF) {
-            /* call_wasm() finalizes externref results to the host object
-             * pointer exposed through wasm_val_t. */
-            void *key = (void *) results[0].of.foreign;
-            return JS_DupValue(ctx, tjs__externref_unbox_key(inst, key));
+    }
+
+    JSValue converted[TJS__WASM_MAX_ARGS];
+    uint32_t converted_count = 0;
+    for (uint32_t j = 0; j < result_count; j++) {
+        if (result_types[j] == WASM_EXTERNREF) {
+            /* Duplicate every returned externref before the outermost call
+             * reclaims temporary WAMR map entries. */
+            void *key = (void *)results[j].of.foreign;
+            converted[j] = JS_DupValue(ctx, tjs__externref_unbox_key(inst, key));
+        } else {
+            converted[j] = tjs__wasm_val_to_js(ctx, &results[j]);
         }
-        return tjs__wasm_val_to_js(ctx, &results[0]);
-    } else {
-        JSValue rets = JS_NewArray(ctx);
-        for (uint32_t j = 0; j < result_count; j++) {
-            if (result_types[j] == WASM_EXTERNREF) {
-                void *key = (void *) results[j].of.foreign;
-                JS_SetPropertyUint32(ctx, rets, j,
-                    JS_DupValue(ctx, tjs__externref_unbox_key(inst, key)));
-            } else {
-                JS_SetPropertyUint32(ctx, rets, j, tjs__wasm_val_to_js(ctx, &results[j]));
-            }
+        if (JS_IsException(converted[j])) {
+            for (uint32_t k = 0; k < converted_count; k++)
+                JS_FreeValue(ctx, converted[k]);
+            return JS_EXCEPTION;
         }
+        converted_count++;
+    }
+
+    if (result_count == 1)
+        return converted[0];
+
+    JSValue rets = JS_NewArray(ctx);
+    if (JS_IsException(rets)) {
+        for (uint32_t j = 0; j < converted_count; j++)
+            JS_FreeValue(ctx, converted[j]);
         return rets;
     }
+    for (uint32_t j = 0; j < result_count; j++) {
+        /* JS_SetPropertyUint32 consumes converted[j], including on failure. */
+        if (JS_SetPropertyUint32(ctx, rets, j, converted[j]) < 0) {
+            for (uint32_t k = j + 1; k < result_count; k++)
+                JS_FreeValue(ctx, converted[k]);
+            JS_FreeValue(ctx, rets);
+            return JS_EXCEPTION;
+        }
+    }
+    return rets;
+}
+
+static void tjs__wasm_drain_deferred_externrefs(void) {
+    while (tjs__wasm_deferred_externrefs) {
+        TJSWasmExternRefBox *box = tjs__wasm_deferred_externrefs;
+        tjs__wasm_deferred_externrefs = box->deferred_next;
+        JS_FreeValueRT(box->rt, box->value);
+        js_free_rt(box->rt, box);
+    }
+}
+
+static void tjs__wasm_mark_call_reclaim(JSContext *ctx,
+                                        TJSWasmInstance *instance) {
+    if (instance->externref_count)
+        instance->needs_externref_reclaim = true;
+    for (uint32_t index = 0; index < instance->extern_import_count; index++) {
+        TJSWasmExternImport *binding = instance->extern_imports + index;
+        if (JS_IsUndefined(binding->provider))
+            continue;
+        TJSWasmInstance *provider =
+            tjs_wasm_instance_get(ctx, binding->provider);
+        if (!provider)
+            continue;
+        if (provider->externref_count)
+            provider->needs_externref_reclaim = true;
+        if (binding->kind == WASM_IMPORT_EXPORT_KIND_TABLE
+            || binding->kind == WASM_IMPORT_EXPORT_KIND_GLOBAL) {
+            TJSWasmInstance *owner = tjs__wasm_canonical_extern_owner(
+                ctx, provider, binding->kind, binding->source_index);
+            if (owner && owner->externref_count)
+                owner->needs_externref_reclaim = true;
+        }
+    }
+}
+
+static void tjs__wasm_safe_externref_boundary(void) {
+    if (tjs__wasm_guest_call_depth || tjs__wasm_reclaiming_externrefs)
+        return;
+
+    tjs__wasm_reclaiming_externrefs = true;
+    for (;;) {
+        bool reclaimed_instance = false;
+        for (TJSWasmInstance *candidate = tjs__wasm_live_instances; candidate;
+             candidate = candidate->live_next) {
+            if (candidate->needs_externref_reclaim) {
+                candidate->needs_externref_reclaim = false;
+                reclaimed_instance = true;
+                if (candidate->module_inst)
+                    wasm_externref_reclaim(candidate->module_inst);
+            }
+            if (candidate->module_inst && candidate->externref_count)
+                wasm_externref_reclaim_pending(candidate->module_inst);
+        }
+
+        if (tjs__wasm_deferred_externrefs) {
+            tjs__wasm_drain_deferred_externrefs();
+            continue;
+        }
+        if (!reclaimed_instance)
+            break;
+    }
+    tjs__wasm_reclaiming_externrefs = false;
+}
+
+/* A host import can re-enter any Instance.call while WAMR still has the outer
+ * guest stack live. Reclaim only after the outermost call has converted all
+ * results to JS, or after it has returned an exception with no guest stack. */
+static JSValue tjs__call_wasm_func_inst(JSContext *ctx,
+                                        TJSWasmInstance *inst,
+                                        wasm_function_inst_t func,
+                                        int argc,
+                                        JSValue *argv) {
+    tjs__wasm_guest_call_enter();
+    tjs__wasm_mark_call_reclaim(ctx, inst);
+    JSValue result = tjs__call_wasm_func_inst_inner(ctx, inst, func, argc, argv);
+    tjs__wasm_guest_call_leave();
+    return result;
 }
 
 static JSValue tjs_wasm_callfunction(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -1893,8 +2024,11 @@ static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
     inst_args->defer_initialize = !JS_IsUndefined(before_initialize);
 
     // Instantiate the module
+    tjs__wasm_mark_call_reclaim(ctx, i);
+    tjs__wasm_guest_call_enter();
     i->module_inst = wasm_runtime_instantiate_ex2(m->module, inst_args,
                                                   error_buf, sizeof(error_buf));
+    tjs__wasm_guest_call_leave();
     wasm_runtime_instantiation_args_destroy(inst_args);
     js_free(ctx, native_bindings);
     js_free(ctx, host_function_bindings);
@@ -1915,6 +2049,7 @@ static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
         && !wasm_runtime_set_running_mode(i->module_inst, running_mode)) {
         wasm_runtime_deinstantiate(i->module_inst);
         i->module_inst = NULL;
+        tjs__wasm_safe_externref_boundary();
         JS_FreeValue(ctx, obj);
         return JS_ThrowRangeError(ctx, "WAMR running mode is not supported by this build");
     }
@@ -1925,6 +2060,7 @@ static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
         if (!bounds_checks) {
             wasm_runtime_deinstantiate(i->module_inst);
             i->module_inst = NULL;
+            tjs__wasm_safe_externref_boundary();
             JS_FreeValue(ctx, obj);
             return JS_ThrowRangeError(
                 ctx, "configurable WAMR bounds checks are not enabled in this build");
@@ -1937,6 +2073,7 @@ static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
     if (!i->exec_env) {
         wasm_runtime_deinstantiate(i->module_inst);
         i->module_inst = NULL;
+        tjs__wasm_safe_externref_boundary();
         JS_FreeValue(ctx, obj);
         return JS_ThrowOutOfMemory(ctx);
     }
@@ -1959,8 +2096,12 @@ static JSValue tjs__wasm_buildinstance(JSContext *ctx, JSValue this_val,
             return result;
         }
         JS_FreeValue(ctx, result);
-        if (!wasm_initialize((WASMModuleInstance *)i->module_inst, false,
-                             i->exec_env)) {
+        tjs__wasm_mark_call_reclaim(ctx, i);
+        tjs__wasm_guest_call_enter();
+        bool initialized = wasm_initialize((WASMModuleInstance *)i->module_inst,
+                                           false, i->exec_env);
+        tjs__wasm_guest_call_leave();
+        if (!initialized) {
             JSValue error;
             if (i->has_pending_exception) {
                 JSValue exception = i->pending_exception;
@@ -3400,6 +3541,7 @@ static JSValue tjs__wasm_global_set(JSContext *ctx,
                                     void *data, JSValueConst value) {
     if (!global->is_mutable)
         return JS_ThrowTypeError(ctx, "cannot set an immutable global");
+    bool externref_updated = false;
     switch (tjs__wasm_internal_valkind(global->type)) {
         case WASM_I32: {
             int32_t converted;
@@ -3428,9 +3570,11 @@ static JSValue tjs__wasm_global_set(JSContext *ctx,
         }
         case WASM_EXTERNREF: {
             uint32_t index;
-            if (!tjs__externref_box(owner, ctx, value, &index))
+            if (!tjs__externref_box(owner, ctx, value, &index, NULL))
                 return tjs_throw_plain_error(ctx, "failed to register externref");
             memcpy(data, &index, sizeof(index));
+            owner->needs_externref_reclaim = true;
+            externref_updated = true;
             break;
         }
         case WASM_FUNCREF: {
@@ -3453,6 +3597,8 @@ static JSValue tjs__wasm_global_set(JSContext *ctx,
         default:
             return JS_ThrowTypeError(ctx, "unsupported global type");
     }
+    if (externref_updated)
+        tjs__wasm_safe_externref_boundary();
     return JS_UNDEFINED;
 }
 
@@ -3525,7 +3671,7 @@ static int tjs__wasm_table_value(JSContext *ctx, TJSWasmInstance *owner,
     }
     if (kind == WASM_EXTERNREF) {
         uint32_t index;
-        if (!tjs__externref_box(owner, ctx, value, &index)) {
+        if (!tjs__externref_box(owner, ctx, value, &index, NULL)) {
             tjs_throw_plain_error(ctx, "failed to register externref");
             return -1;
         }
@@ -3652,7 +3798,11 @@ static JSValue tjs_wasm_tablesetat(JSContext *ctx, JSValue this_val,
         return JS_EXCEPTION;
     if (!wasm_table_set_elem((WASMModuleInstance *)owner->module_inst,
                              table, element_index, element))
+    {
+        tjs__wasm_safe_externref_boundary();
         return tjs_throw_plain_error(ctx, "failed to retain table element");
+    }
+    tjs__wasm_safe_externref_boundary();
     return JS_UNDEFINED;
 }
 
@@ -3673,8 +3823,10 @@ static JSValue tjs_wasm_tablegrowat(JSContext *ctx, JSValue this_val,
         && tjs__wasm_table_value(ctx, owner, table, argv[3], &init))
         return JS_EXCEPTION;
     uint32_t old_size = table->cur_size;
-    if (!wasm_enlarge_table((WASMModuleInstance *)owner->module_inst,
-                            table_index, delta, init))
+    bool grown = wasm_enlarge_table((WASMModuleInstance *)owner->module_inst,
+                                    table_index, delta, init);
+    tjs__wasm_safe_externref_boundary();
+    if (!grown)
         return JS_NewInt32(ctx, -1);
     return JS_NewUint32(ctx, old_size);
 }
@@ -3807,7 +3959,7 @@ static JSValue tjs_wasm_setglobal(JSContext *ctx, JSValue this_val, int argc, JS
         }
         case WASM_EXTERNREF: {
             uint32_t idx;
-            if (!tjs__externref_box(global_owner, ctx, argv[2], &idx)) {
+            if (!tjs__externref_box(global_owner, ctx, argv[2], &idx, NULL)) {
                 return tjs_throw_plain_error(ctx, "failed to register externref");
             }
             memcpy(global_inst.global_data, &idx, sizeof(idx));
@@ -3844,6 +3996,10 @@ static JSValue tjs_wasm_setglobal(JSContext *ctx, JSValue this_val, int argc, JS
             return JS_ThrowTypeError(ctx, "unsupported global type");
     }
 
+    if (global_inst.kind == WASM_EXTERNREF) {
+        global_owner->needs_externref_reclaim = true;
+        tjs__wasm_safe_externref_boundary();
+    }
     return JS_UNDEFINED;
 }
 
@@ -4093,15 +4249,17 @@ static JSValue tjs_wasm_tableset(JSContext *ctx, JSValue this_val, int argc, JSV
     } else if (tbl.elem_kind == WASM_EXTERNREF) {
         if (!JS_IsNull(val)) {
             uint32_t idx;
-            if (!tjs__externref_box(table_owner, ctx, val, &idx)) {
+            if (!tjs__externref_box(table_owner, ctx, val, &idx, NULL)) {
                 return tjs_throw_plain_error(ctx, "failed to register externref");
             }
             elem = (table_elem_type_t)idx;
         }
     }
 
-    if (!wasm_table_set_elem((WASMModuleInstance *)table_owner->module_inst,
-                             table, index, elem))
+    bool set = wasm_table_set_elem((WASMModuleInstance *)table_owner->module_inst,
+                                   table, index, elem);
+    tjs__wasm_safe_externref_boundary();
+    if (!set)
         return tjs_throw_plain_error(ctx, "failed to retain table element");
 
     return JS_UNDEFINED;
@@ -4144,7 +4302,10 @@ static JSValue tjs_wasm_tablegrow(JSContext *ctx, JSValue this_val, int argc, JS
     WASMTableInstance *tbl_inst = wasm_get_table_inst(module_inst, table_idx);
     uint32_t old_size = tbl_inst->cur_size;
 
-    if (!wasm_enlarge_table(module_inst, table_idx, delta, (table_elem_type_t) NULL_REF))
+    bool grown = wasm_enlarge_table(module_inst, table_idx, delta,
+                                    (table_elem_type_t)NULL_REF);
+    tjs__wasm_safe_externref_boundary();
+    if (!grown)
         return JS_NewInt32(ctx, -1);
 
     return JS_NewUint32(ctx, old_size);
