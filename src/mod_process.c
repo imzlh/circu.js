@@ -288,6 +288,7 @@ struct TJSProcess {
 
     /* PTY-mode fields */
     pid_t   pty_pid;
+    bool    pty_debugged;
     JSValue pty_readable;
     JSValue pty_writable;
     int     pty_cols;
@@ -1301,7 +1302,21 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
     do {
         result = waitpid(p->pty_pid, &status, WNOHANG);
     } while (result < 0 && errno == EINTR);
-    if (result == 0) return;
+    if (result == 0) {
+        if (!p->pty_debugged && getenv("CNO_DEBUG_PTY_WAIT")) {
+            int alive = kill(p->pty_pid, 0);
+            int alive_error = alive == 0 ? 0 : errno;
+            fprintf(stderr,
+                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld wait=running wait_errno=%d kill0=%d kill_errno=%d\n",
+                    (long)p->pty_pid, (long)getsid(p->pty_pid),
+                    (long)getpgid(p->pty_pid),
+                    (long)tcgetsid(p->master_fd),
+                    (long)tcgetpgrp(p->master_fd), 0,
+                    alive, alive_error);
+            p->pty_debugged = true;
+        }
+        return;
+    }
     if (result < 0) {
         process_mark_lost(p, uv_translate_sys_error(errno));
         return;
