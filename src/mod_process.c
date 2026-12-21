@@ -1702,7 +1702,9 @@ static bool pty_macos_posix_spawn(const char *slave_name, const char *cwd,
                                   char **exec_paths, char **exec_argv,
                                   char **shell_argv, char **child_env,
                                   pid_t *pid_out) {
-    if (!pty_macos_spawn_supported() || !slave_name || !*slave_name)
+    /* CI can force the explicit TIOCSCTTY path to isolate spawn semantics. */
+    if (getenv("CNO_TEST_FORCE_PTY_FORK") ||
+        !pty_macos_spawn_supported() || !slave_name || !*slave_name)
         return false;
 
     tjs_spawn_addchdir_fn addchdir = NULL;
