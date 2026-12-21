@@ -1722,9 +1722,13 @@ static bool pty_macos_posix_spawn(const char *slave_name, const char *cwd,
 
     short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT;
     sigset_t signal_mask;
-    if (pthread_sigmask(SIG_SETMASK, NULL, &signal_mask) != 0 ||
-        posix_spawnattr_setsigmask(&attributes, &signal_mask) != 0 ||
-        posix_spawnattr_setflags(&attributes, flags | POSIX_SPAWN_SETSIGMASK) != 0)
+    sigset_t signal_defaults;
+    sigemptyset(&signal_mask);
+    sigfillset(&signal_defaults);
+    if (posix_spawnattr_setsigmask(&attributes, &signal_mask) != 0 ||
+        posix_spawnattr_setsigdefault(&attributes, &signal_defaults) != 0 ||
+        posix_spawnattr_setflags(&attributes, flags |
+            POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF) != 0)
         goto fallback;
 
     error = posix_spawn_file_actions_init(&actions);
