@@ -7,6 +7,7 @@ project(cjs LANGUAGES C)
 include(ExternalProject)
 include(FetchContent)
 include(GNUInstallDirs)
+include(CTest)
 
 if (NOT CMAKE_BUILD_TYPE)
     message(STATUS "No build type selected, default to Release")
@@ -14,8 +15,6 @@ if (NOT CMAKE_BUILD_TYPE)
 endif()
 message(STATUS "Building in ${CMAKE_BUILD_TYPE} mode")
 message(STATUS "Building with ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} on ${CMAKE_SYSTEM}")
-option(BUILD_TESTING "Build native circu.js tests" OFF)
-include(CTest)
 
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS ON)
@@ -520,14 +519,8 @@ target_include_directories(libcjs PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_executable(cjs-cli
     src/cli.c
 )
-if(WIN32)
-    target_sources(cjs-cli PRIVATE src/cno.manifest.rc)
-endif()
 target_link_libraries(cjs-cli PRIVATE libcjs uv_a)
 target_link_options(cjs-cli PRIVATE ${cjs_ldflags})
-if(WIN32)
-    target_link_options(cjs-cli PRIVATE "/MANIFEST:NO")
-endif()
 set_target_properties(cjs-cli
     PROPERTIES OUTPUT_NAME cjs
                ENABLE_EXPORTS ON
@@ -588,18 +581,17 @@ if(WIN32)
     )
 endif()
 
-if(BUILD_TESTING)
-    # ffi and capability test fixture.
-    add_library(ffi_fixture SHARED tests/native/ffi_fixture.c)
-    set_target_properties(ffi_fixture PROPERTIES
-        C_STANDARD 11
-        C_STANDARD_REQUIRED ON
-    )
-    if(NOT WIN32)
-        find_package(Threads REQUIRED)
-        target_link_libraries(ffi_fixture PRIVATE Threads::Threads)
-    endif()
+# ffi and capability test.
+add_library(ffi_fixture SHARED tests/native/ffi_fixture.c)
+set_target_properties(ffi_fixture PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+)
+if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    target_link_libraries(ffi_fixture PRIVATE Threads::Threads)
 endif()
+add_dependencies(cjs-cli ffi_fixture)
 
 if(BUILD_TESTING)
     function(cjs_configure_native_target TARGET)
