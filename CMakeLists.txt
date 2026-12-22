@@ -519,8 +519,14 @@ target_include_directories(libcjs PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_executable(cjs-cli
     src/cli.c
 )
+if(WIN32)
+    target_sources(cjs-cli PRIVATE src/cno.manifest.rc)
+endif()
 target_link_libraries(cjs-cli PRIVATE libcjs uv_a)
 target_link_options(cjs-cli PRIVATE ${cjs_ldflags})
+if(WIN32)
+    target_link_options(cjs-cli PRIVATE "/MANIFEST:NO")
+endif()
 set_target_properties(cjs-cli
     PROPERTIES OUTPUT_NAME cjs
                ENABLE_EXPORTS ON
