@@ -1310,6 +1310,14 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
             if (++p->pty_debug_polls < 100) return;
             int alive = kill(p->pty_pid, 0);
             int alive_error = alive == 0 ? 0 : errno;
+            siginfo_t wait_info;
+            memset(&wait_info, 0, sizeof(wait_info));
+            int wait_result;
+            do {
+                wait_result = waitid(P_PID, (id_t)p->pty_pid, &wait_info,
+                                     WEXITED | WSTOPPED | WNOHANG | WNOWAIT);
+            } while (wait_result < 0 && errno == EINTR);
+            int wait_error = wait_result < 0 ? errno : 0;
 #ifdef __APPLE__
             struct proc_bsdinfo info;
             int info_size = proc_pidinfo(p->pty_pid, PROC_PIDTBSDINFO, 0,
@@ -1318,11 +1326,12 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
             int info_size = -1;
 #endif
             fprintf(stderr,
-                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld wait=running kill0=%d kill_errno=%d proc_info=%d child_state=%d child_name=%s\n",
+                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld waitid=%d wait_errno=%d wait_pid=%ld wait_code=%d wait_status=%d kill0=%d kill_errno=%d proc_info=%d child_state=%d child_name=%s\n",
                     (long)p->pty_pid, (long)getsid(p->pty_pid),
                     (long)getpgid(p->pty_pid),
-                    (long)tcgetsid(p->master_fd),
-                    (long)tcgetpgrp(p->master_fd), alive, alive_error,
+                    (long)tcgetsid(p->master_fd), (long)tcgetpgrp(p->master_fd),
+                    wait_result, wait_error, (long)wait_info.si_pid,
+                    wait_info.si_code, wait_info.si_status, alive, alive_error,
                     info_size,
 #ifdef __APPLE__
                     info_size == sizeof(info) ? info.pbi_status : -1,
