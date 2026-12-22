@@ -6,7 +6,7 @@
 	url = https://github.com/microsoft/mimalloc
 [submodule "deps/libuv"]
 	path = deps/libuv
-	url = https://github.com/libuv/libuv
+	url = https://github.com/imzlh/libuv
 [submodule "deps/wamr"]
 	path = deps/wamr
 	url = https://github.com/imzlh/cno-wamr

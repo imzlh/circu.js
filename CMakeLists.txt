@@ -263,38 +263,6 @@ if(NOT _cjs_libuv_major MATCHES "UV_VERSION_MAJOR +1$")
         "circu.js requires libuv 1.x. Use the stable v1.53.0 tag; "
         "libuv 2.x has incompatible file descriptor and other APIs.")
 endif()
-find_package(Git REQUIRED)
-foreach(_cjs_libuv_patch_name copyfile-safety signal-ingress windows-exact-env-cbreak)
-    set(_cjs_libuv_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/libuv-${_cjs_libuv_patch_name}.patch")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cjs_libuv_patch}")
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_cjs_libuv_patch}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
-        RESULT_VARIABLE _cjs_libuv_patch_applied
-        OUTPUT_QUIET ERROR_QUIET
-    )
-    if(_cjs_libuv_patch_applied EQUAL 0)
-        message(STATUS "Required libuv ${_cjs_libuv_patch_name} patch is already applied")
-    else()
-        execute_process(
-            COMMAND "${GIT_EXECUTABLE}" apply --check "${_cjs_libuv_patch}"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
-            RESULT_VARIABLE _cjs_libuv_patch_check
-            OUTPUT_QUIET ERROR_QUIET
-        )
-        if(NOT _cjs_libuv_patch_check EQUAL 0)
-            message(FATAL_ERROR "The required libuv ${_cjs_libuv_patch_name} patch is partial or does not apply cleanly")
-        endif()
-        execute_process(
-            COMMAND "${GIT_EXECUTABLE}" apply "${_cjs_libuv_patch}"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/deps/libuv"
-            RESULT_VARIABLE _cjs_libuv_patch_result
-        )
-        if(NOT _cjs_libuv_patch_result EQUAL 0)
-            message(FATAL_ERROR "Failed to apply the required libuv ${_cjs_libuv_patch_name} patch")
-        endif()
-    endif()
-endforeach()
 add_subdirectory(deps/libuv EXCLUDE_FROM_ALL)
 if(WIN32)
     target_compile_definitions(uv_a PRIVATE BUILDING_UV_SHARED)
