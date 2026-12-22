@@ -65,6 +65,8 @@
     #include <spawn.h>
     #include <sys/sysctl.h>
     #include <dlfcn.h>
+    #include <libproc.h>
+    #include <sys/proc_info.h>
     #endif
     #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__)
     #include <util.h>
@@ -289,6 +291,7 @@ struct TJSProcess {
     /* PTY-mode fields */
     pid_t   pty_pid;
     bool    pty_debugged;
+    unsigned int pty_debug_polls;
     JSValue pty_readable;
     JSValue pty_writable;
     int     pty_cols;
@@ -1304,15 +1307,30 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
     } while (result < 0 && errno == EINTR);
     if (result == 0) {
         if (!p->pty_debugged && getenv("CNO_DEBUG_PTY_WAIT")) {
+            if (++p->pty_debug_polls < 100) return;
             int alive = kill(p->pty_pid, 0);
             int alive_error = alive == 0 ? 0 : errno;
+#ifdef __APPLE__
+            struct proc_bsdinfo info;
+            int info_size = proc_pidinfo(p->pty_pid, PROC_PIDTBSDINFO, 0,
+                                         &info, sizeof(info));
+#else
+            int info_size = -1;
+#endif
             fprintf(stderr,
-                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld wait=running wait_errno=%d kill0=%d kill_errno=%d\n",
+                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld wait=running kill0=%d kill_errno=%d proc_info=%d child_state=%d child_name=%s\n",
                     (long)p->pty_pid, (long)getsid(p->pty_pid),
                     (long)getpgid(p->pty_pid),
                     (long)tcgetsid(p->master_fd),
-                    (long)tcgetpgrp(p->master_fd), 0,
-                    alive, alive_error);
+                    (long)tcgetpgrp(p->master_fd), alive, alive_error,
+                    info_size,
+#ifdef __APPLE__
+                    info_size == sizeof(info) ? info.pbi_status : -1,
+                    info_size == sizeof(info) ? info.pbi_comm : "<unavailable>"
+#else
+                    -1, "<unavailable>"
+#endif
+                    );
             p->pty_debugged = true;
         }
         return;
