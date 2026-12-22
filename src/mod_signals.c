@@ -28,6 +28,8 @@
 #include "utils.h"
 
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <uv/embedder.h>
 
 typedef struct {
@@ -42,6 +44,12 @@ typedef struct {
 } TJSSignalHandler;
 
 static JSClassID tjs_signal_handler_class_id;
+
+static int tjs_signal_ingress_debug(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("CNO_DEBUG_SIGNAL_INGRESS") != NULL;
+    return enabled;
+}
 
 static void uv__signal_close_cb(uv_handle_t *handle) {
     TJSSignalHandler *sh = handle->data;
@@ -94,11 +102,16 @@ static void uv__signal_cb(uv_signal_t *handle, int sig_num) {
 }
 
 static int tjs_signal_ingress(void *opaque, int sig_num) {
-    return tjs__evaluation_request(opaque);
+    int targeted = tjs__evaluation_request(opaque);
+    if (tjs_signal_ingress_debug())
+        fprintf(stderr, "[cno-signal] ingress sig=%d targeted=%d\n", sig_num, targeted);
+    return targeted;
 }
 
 static void tjs_signal_delivery(uv_signal_t *handle, int sig_num, int targeted) {
     TJSSignalHandler *sh = handle->data;
+    if (tjs_signal_ingress_debug())
+        fprintf(stderr, "[cno-signal] delivery sig=%d targeted=%d\n", sig_num, targeted);
     if (targeted)
         tjs__evaluation_deliver(sh->ctx);
     JSValue arg = JS_NewBool(sh->ctx, targeted);
