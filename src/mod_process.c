@@ -1318,21 +1318,37 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
                                      WEXITED | WSTOPPED | WNOHANG | WNOWAIT);
             } while (wait_result < 0 && errno == EINTR);
             int wait_error = wait_result < 0 ? errno : 0;
+            errno = 0;
+            pid_t child_sid = getsid(p->pty_pid);
+            int child_sid_error = child_sid < 0 ? errno : 0;
+            errno = 0;
+            pid_t child_pgid = getpgid(p->pty_pid);
+            int child_pgid_error = child_pgid < 0 ? errno : 0;
+            errno = 0;
+            pid_t tty_sid = tcgetsid(p->master_fd);
+            int tty_sid_error = tty_sid < 0 ? errno : 0;
+            errno = 0;
+            pid_t tty_fg_pgid = tcgetpgrp(p->master_fd);
+            int tty_fg_error = tty_fg_pgid < 0 ? errno : 0;
 #ifdef __APPLE__
             struct proc_bsdinfo info;
+            errno = 0;
             int info_size = proc_pidinfo(p->pty_pid, PROC_PIDTBSDINFO, 0,
                                          &info, sizeof(info));
+            int info_error = info_size <= 0 ? errno : 0;
 #else
             int info_size = -1;
+            int info_error = 0;
 #endif
             fprintf(stderr,
-                    "[pty-wait-debug] pid=%ld child_sid=%ld child_pgid=%ld tty_sid=%ld tty_fg_pgid=%ld waitid=%d wait_errno=%d wait_pid=%ld wait_code=%d wait_status=%d kill0=%d kill_errno=%d proc_info=%d child_state=%d child_name=%s\n",
-                    (long)p->pty_pid, (long)getsid(p->pty_pid),
-                    (long)getpgid(p->pty_pid),
-                    (long)tcgetsid(p->master_fd), (long)tcgetpgrp(p->master_fd),
-                    wait_result, wait_error, (long)wait_info.si_pid,
+                    "[pty-wait-debug] pid=%ld child_sid=%ld child_sid_errno=%d child_pgid=%ld child_pgid_errno=%d tty_sid=%ld tty_sid_errno=%d tty_fg_pgid=%ld tty_fg_errno=%d waitid=%d wait_errno=%d wait_has_status=%d wait_pid=%ld wait_code=%d wait_status=%d kill0=%d kill_errno=%d proc_info=%d proc_errno=%d child_state=%d child_name=%s\n",
+                    (long)p->pty_pid, (long)child_sid, child_sid_error,
+                    (long)child_pgid, child_pgid_error,
+                    (long)tty_sid, tty_sid_error, (long)tty_fg_pgid, tty_fg_error,
+                    wait_result, wait_error, wait_info.si_pid != 0,
+                    (long)wait_info.si_pid,
                     wait_info.si_code, wait_info.si_status, alive, alive_error,
-                    info_size,
+                    info_size, info_error,
 #ifdef __APPLE__
                     info_size == sizeof(info) ? info.pbi_status : -1,
                     info_size == sizeof(info) ? info.pbi_comm : "<unavailable>"
