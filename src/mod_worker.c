@@ -1909,16 +1909,17 @@ void tjs__mod_worker_init(JSContext *ctx, JSValue ns) {
         return;
 
     /* MessagePipe class */
-	if (!trt->is_worker && reg_msgpipe(ctx) < 0) return;
+    if (!trt->is_worker && reg_msgpipe(ctx) < 0)
+        return;
 
-	/* If we are in a worker, we need to initialize the pipe. */
-	JS_SetPropertyStr(ctx, ns, "isWorker", JS_NewBool(ctx, trt->is_worker));
-	if (trt->is_worker){
-		JS_SetPropertyStr(ctx, ns, "pipe", trt->builtins.message_pipe);
-		trt->builtins.message_pipe = JS_UNDEFINED;	// avoid double free
-		JS_SetPropertyStr(ctx, ns, "workerData", trt->builtins.worker_udata);
-		trt->builtins.worker_udata = JS_UNDEFINED;
+    /* If we are in a worker, we need to initialize the pipe. */
+    JS_SetPropertyStr(ctx, ns, "isWorker", JS_NewBool(ctx, trt->is_worker));
+    if (trt->is_worker) {
+        JS_SetPropertyStr(ctx, ns, "pipe", trt->builtins.message_pipe);
+        trt->builtins.message_pipe = JS_UNDEFINED; // avoid double free
+        JS_SetPropertyStr(ctx, ns, "workerData", trt->builtins.worker_udata);
+        trt->builtins.worker_udata = JS_UNDEFINED;
         JS_SetPropertyStr(ctx, ns, "close", JS_NewCFunction(ctx, tjs_worker_close_current, "close", 0));
         JS_SetPropertyStr(ctx, ns, "restrict", JS_NewCFunction(ctx, tjs_worker_restrict, "restrict", 0));
-	}
+    }
 }
