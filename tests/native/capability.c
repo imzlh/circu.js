@@ -521,6 +521,10 @@ static void test_fs_seek(TJSRuntime *runtime, JSContext *ctx) {
         " if (fs.seek(seekFd, 3.9, 0) !== 3) throw Error('fractional seek');"
         " if (fs.seek(seekFd, 1n << 64n, 0) !== 0) throw Error('bigint wrap');"
         " if (fs.seek(seekFd, 1n << 200n, 0) !== 0) throw Error('large bigint wrap');"
+#ifdef __linux__
+        " if (fs.seek(seekFd, 2 ** 32 + 7, 0) !== 2 ** 32 + 7 || fs.seek(seekFd, 0, 1) !== 2 ** 32 + 7)"
+        "   throw Error('large file position truncated');"
+#endif
         " for (const offset of [-1, -Infinity, -(1n << 63n)]) {"
         "   let threw = false;"
         "   try { fs.seek(seekFd, offset, 0); } catch (error) { threw = error.code < 0; }"

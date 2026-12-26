@@ -488,6 +488,7 @@ if(CJS_HAVE_BROTLI)
     target_link_libraries(libcjs PRIVATE ${BROTLIENC_LIBRARY} ${BROTLIDEC_LIBRARY})
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(libcjs PRIVATE _FILE_OFFSET_BITS=64)
     target_link_libraries(libcjs PRIVATE util ${CMAKE_DL_LIBS})
 endif()
 # CJS_SQLITE3_LINK is resolved next to find_package(SQLite3) and is the same item

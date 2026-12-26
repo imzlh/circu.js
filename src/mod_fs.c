@@ -2241,46 +2241,64 @@ static JSValue tjs_syncfs_readdir(JSContext* ctx, JSValueConst this_val, int arg
         JS_FreeCString(ctx, path);
         return err;
     }
-    JS_FreeCString(ctx, path);
 
     JSValue arr = JS_NewArray(ctx);
+    if (JS_IsException(arr)) {
+        closedir(dir);
+        JS_FreeCString(ctx, path);
+        return arr;
+    }
     uint32_t idx = 0;
-    struct dirent* entry;
+    for (;;) {
+        errno = 0;
+        struct dirent* entry = readdir(dir);
+        if (!entry) {
+            if (errno) {
+                int error = fs_errno2uv(errno);
+                JS_FreeValue(ctx, arr);
+                arr = tjs_throw_errno_path(ctx, error, path);
+            }
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
 
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") != 0 &&
-            strcmp(entry->d_name, "..") != 0) {
-            if (with_types) {
-                int kind = UV_DIRENT_UNKNOWN;
+        JSValue value;
+        if (with_types) {
+            int kind = UV_DIRENT_UNKNOWN;
 #ifdef DT_BLK
-                if (entry->d_type == DT_BLK) kind = UV_DIRENT_BLOCK;
+            if (entry->d_type == DT_BLK) kind = UV_DIRENT_BLOCK;
 #endif
 #ifdef DT_CHR
-                else if (entry->d_type == DT_CHR) kind = UV_DIRENT_CHAR;
+            else if (entry->d_type == DT_CHR) kind = UV_DIRENT_CHAR;
 #endif
 #ifdef DT_DIR
-                else if (entry->d_type == DT_DIR) kind = UV_DIRENT_DIR;
+            else if (entry->d_type == DT_DIR) kind = UV_DIRENT_DIR;
 #endif
 #ifdef DT_FIFO
-                else if (entry->d_type == DT_FIFO) kind = UV_DIRENT_FIFO;
+            else if (entry->d_type == DT_FIFO) kind = UV_DIRENT_FIFO;
 #endif
 #ifdef DT_REG
-                else if (entry->d_type == DT_REG) kind = UV_DIRENT_FILE;
+            else if (entry->d_type == DT_REG) kind = UV_DIRENT_FILE;
 #endif
 #ifdef DT_LNK
-                else if (entry->d_type == DT_LNK) kind = UV_DIRENT_LINK;
+            else if (entry->d_type == DT_LNK) kind = UV_DIRENT_LINK;
 #endif
 #ifdef DT_SOCK
-                else if (entry->d_type == DT_SOCK) kind = UV_DIRENT_SOCKET;
+            else if (entry->d_type == DT_SOCK) kind = UV_DIRENT_SOCKET;
 #endif
-                JS_SetPropertyUint32(ctx, arr, idx++, build_dirent_obj(ctx, entry->d_name, kind));
-            } else {
-                JS_SetPropertyUint32(ctx, arr, idx++, JS_NewString(ctx, entry->d_name));
-            }
+            value = build_dirent_obj(ctx, entry->d_name, kind);
+        } else {
+            value = JS_NewString(ctx, entry->d_name);
+        }
+        if (JS_IsException(value) || JS_SetPropertyUint32(ctx, arr, idx++, value) < 0) {
+            JS_FreeValue(ctx, arr);
+            arr = JS_EXCEPTION;
+            break;
         }
     }
 
     closedir(dir);
+    JS_FreeCString(ctx, path);
 #endif
 
     return arr;
