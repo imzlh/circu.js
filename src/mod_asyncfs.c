@@ -253,6 +253,7 @@ typedef struct TJSAsyncFsReq {
 } TJSAsyncFsReq;
 
 static void tjs_file_io_cancel(TJSAsyncFsReq *base);
+static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base);
 
 static void tjs_asyncfs_register(TJSAsyncFsReq *base, TJSRuntime *trt, uv_req_t *req) {
     base->trt = trt;
@@ -273,10 +274,13 @@ static void tjs_asyncfs_cancel(TJSRuntime *trt) {
     list_for_each(pos, &trt->asyncfs_requests) {
         TJSAsyncFsReq *base = list_entry(pos, TJSAsyncFsReq, link);
         atomic_store_explicit(&base->canceled, true, memory_order_release);
-        if (base->req)
-            (void) uv_cancel(base->req);
-        else
+        if (base->req) {
+            int cancel_status = uv_cancel(base->req);
+            if (cancel_status == UV_EBUSY)
+                tjs_asyncfs_wake_fifo_open(base);
+        } else {
             tjs_file_io_cancel(base);
+        }
     }
 }
 
@@ -288,6 +292,8 @@ typedef struct {
     TJSPromise result;
     bool file_pending;
     bool open_nonblocking_fifo;
+    int open_flags;
+    int cancel_wake_fd;
     struct {
         JSValue tarray;
         uint8_t *data;
@@ -295,6 +301,69 @@ typedef struct {
         bool is_write;
     } rw;
 } TJSFsReq;
+
+static void tjs_fsreq_close_cancel_wake(TJSFsReq *fr) {
+#ifndef _WIN32
+    if (fr->cancel_wake_fd >= 0) {
+        close(fr->cancel_wake_fd);
+        fr->cancel_wake_fd = -1;
+    }
+#else
+    (void)fr;
+#endif
+}
+
+static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base) {
+#ifndef _WIN32
+#ifndef O_CLOEXEC
+    (void)base;
+    return;
+#else
+    /* A running FIFO open cannot be interrupted by uv_cancel(). During
+     * runtime teardown, briefly provide the opposite nonblocking endpoint so
+     * the worker's original open returns normally; the existing teardown path
+     * then closes that descriptor before releasing the request. Normal opens
+     * never take this path, so their rendezvous semantics stay unchanged. */
+    if (!base->req || base->req->type != UV_FS) return;
+    TJSFsReq *fr = container_of(base, TJSFsReq, base);
+    if (fr->req.fs_type != UV_FS_OPEN || fr->cancel_wake_fd >= 0 ||
+        !fr->req.path || (fr->open_flags & O_NONBLOCK)) return;
+
+    /* The thread pool clears work under wq_mutex on completion; io_uring has no done callback. */
+    if (fr->req.work_req.done != NULL) {
+        uv_mutex_lock(&base->trt->loop.wq_mutex);
+        bool running = fr->req.work_req.work != NULL;
+        uv_mutex_unlock(&base->trt->loop.wq_mutex);
+        if (!running) return;
+    }
+
+    int access = fr->open_flags & O_ACCMODE;
+    if (access == O_RDWR) return;
+
+    struct stat statbuf;
+    if (stat(fr->req.path, &statbuf) < 0 || !S_ISFIFO(statbuf.st_mode)) return;
+
+    int wake_flags = (access == O_WRONLY ? O_RDONLY : O_WRONLY) | O_NONBLOCK | O_CLOEXEC;
+    for (int attempt = 0; attempt < 2000; attempt++) {
+        int wake_fd = open(fr->req.path, wake_flags);
+        if (wake_fd >= 0) {
+            struct stat wake_stat;
+            if (fstat(wake_fd, &wake_stat) < 0 ||
+                wake_stat.st_dev != statbuf.st_dev || wake_stat.st_ino != statbuf.st_ino) {
+                close(wake_fd);
+                return;
+            }
+            fr->cancel_wake_fd = wake_fd;
+            return;
+        }
+        if (errno != ENXIO && errno != EAGAIN && errno != EINTR) return;
+        usleep(1000);
+    }
+#endif
+#else
+    (void)base;
+#endif
+}
 
 /* Special descriptors must not occupy an uncancellable libuv pool worker.
  * This thread owns only native I/O; the loop retains all JS state until join. */
@@ -353,6 +422,7 @@ static void tjs_fsreq_release_js(JSContext *ctx, TJSFsReq *fr) {
 /* The request has not been handed to libuv, so no uv request cleanup is
  * needed. This is the abort path after Promise initialization fails. */
 static void tjs_fsreq_abort(JSContext *ctx, TJSFsReq *fr) {
+    tjs_fsreq_close_cancel_wake(fr);
     tjs_fsreq_release_js(ctx, fr);
     js_free(ctx, fr);
 }
@@ -366,6 +436,7 @@ static void tjs_fsreq_cleanup_native(TJSFsReq *fr) {
 }
 
 static void tjs_fsreq_cleanup_immediate(JSContext *ctx, TJSFsReq *fr) {
+    tjs_fsreq_close_cancel_wake(fr);
     tjs_fsreq_cleanup_native(fr);
     tjs_fsreq_release_js(ctx, fr);
     js_free(ctx, fr);
@@ -374,6 +445,7 @@ static void tjs_fsreq_cleanup_immediate(JSContext *ctx, TJSFsReq *fr) {
 static void tjs_asyncfs_cleanup_fs_req(TJSFsReq *fr) {
     JSRuntime *rt = fr->base.trt->rt;
 
+    tjs_fsreq_close_cancel_wake(fr);
     /* Reconcile wrapper state before dropping fr->obj: that release may run
      * the File/Directory finalizer synchronously. */
     TJSFile *f = JS_GetOpaque(fr->obj,
@@ -741,6 +813,8 @@ static JSValue tjs_fsreq_init(JSContext *ctx, TJSFsReq *fr, JSValue obj) {
     fr->obj = JS_DupValue(ctx, obj);
     fr->file_pending = false;
     fr->open_nonblocking_fifo = false;
+    fr->open_flags = 0;
+    fr->cancel_wake_fd = -1;
     fr->rw.tarray = JS_UNDEFINED;
     fr->rw.data = NULL;
     fr->rw.len = 0;
@@ -2064,6 +2138,7 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
         return promise;
     }
     fr->open_nonblocking_fifo = nonblocking_fifo;
+    fr->open_flags = flags;
     int r = uv_fs_open(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
     if (r != 0) {
         tjs_fsreq_cleanup_immediate(ctx, fr);
