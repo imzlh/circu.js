@@ -65,8 +65,8 @@ typedef struct {
 /* TextEncoder instance state; https://encoding.spec.whatwg.org/#textencoder */
 typedef struct {
     iconv_t cd;
-    char *encoding;
     bool is_utf8;   /* true when output encoding is plain UTF-8 */
+    bool is_ascii;
 } encoder_t;
 
 /* Class IDs for QuickJS finalizers */
@@ -619,14 +619,29 @@ static const JSCFunctionListEntry tjs_text_decoder_proto_funcs[] = {
 };
 
 /* ===== TextEncoder ===== */
+static size_t encode_ascii(const char *input, size_t length, uint8_t *output,
+                           size_t capacity, size_t *read_units) {
+    const uint8_t *cursor = (const uint8_t *)input;
+    size_t written = 0, units = 0;
+    while (length && written < capacity) {
+        const uint8_t *next;
+        uint32_t scalar = utf8_decode_len(cursor, length, &next);
+        output[written++] = scalar < 0x80 ? (uint8_t)scalar : '?';
+        units += scalar > 0xffff ? 2 : 1;
+        length -= next - cursor;
+        cursor = next;
+    }
+    if (read_units)
+        *read_units = units;
+    return written;
+}
+
 static void tjs_text_encoder_finalizer(JSRuntime *rt, JSValue val) {
     encoder_t *enc = JS_GetOpaque(val, tjs_text_encoder_class_id);
     if (!enc)
         return;
     if (enc->cd != (iconv_t)-1)
         iconv_close(enc->cd);
-    if (enc->encoding)
-        js_free_rt(rt, enc->encoding);
     js_free_rt(rt, enc);
 }
 
@@ -648,33 +663,28 @@ static JSValue tjs_text_encoder_constructor(JSContext *ctx, JSValueConst new_tar
     }
     enc->cd = (iconv_t)-1;
 
+    const char *label = NULL;
     if (argc > 0 && !JS_IsUndefined(argv[0])) {
-        const char *label = JS_ToCString(ctx, argv[0]);
+        label = JS_ToCString(ctx, argv[0]);
         if (!label)
             goto fail;
-        enc->encoding = js_strdup(ctx, normalize_encoding_name(label));
-        JS_FreeCString(ctx, label);
-    } else {
-        enc->encoding = js_strdup(ctx, "UTF-8");
     }
-    if (!enc->encoding) {
-        JS_ThrowOutOfMemory(ctx);
-        goto fail;
+    const char *encoding = normalize_encoding_name(label);
+    enc->is_utf8 = encoding_is_utf8(encoding);
+    enc->is_ascii = strcmp(encoding, "ASCII") == 0;
+    if (!enc->is_ascii) {
+        enc->cd = iconv_open(encoding, "UTF-8");
+        if (enc->cd == (iconv_t)-1) {
+            JS_ThrowTypeError(ctx, "Unsupported encoding for TextEncoder: %s", encoding);
+            goto fail;
+        }
     }
-    enc->is_utf8 = (strcasecmp(enc->encoding, "UTF-8") == 0);
-
-    enc->cd = iconv_open(enc->encoding, "UTF-8");
-    if (enc->cd == (iconv_t)-1) {
-        JS_ThrowTypeError(ctx, "Unsupported encoding for TextEncoder: %s", enc->encoding);
-        goto fail;
-    }
-
+    JS_FreeCString(ctx, label);
     JS_SetOpaque(obj, enc);
     return obj;
 
 fail:
-    if (enc->encoding)
-        js_free(ctx, enc->encoding);
+    JS_FreeCString(ctx, label);
     js_free(ctx, enc);
     JS_FreeValue(ctx, obj);
     return JS_EXCEPTION;
@@ -696,6 +706,17 @@ static JSValue tjs_text_encoder_encode(JSContext *ctx, JSValueConst this_val,
     if (!str)
         return JS_EXCEPTION;
 
+    if (enc->is_ascii) {
+        uint8_t *output = js_malloc(ctx, str_len ? str_len : 1);
+        if (!output) {
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        size_t written = encode_ascii(str, str_len, output, str_len, NULL);
+        JS_FreeCString(ctx, str);
+        return TJS_NewUint8Array(ctx, output, written);
+    }
+
     iconv(enc->cd, NULL, NULL, NULL, NULL); /* reset shift state */
 
     growbuf_t gb = {0};
@@ -714,6 +735,15 @@ static JSValue tjs_text_encoder_encode(JSContext *ctx, JSValueConst this_val,
 
     JSValue result = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(gb.buf ? gb.buf : ""), gb.len);
     gb_free(ctx, &gb);
+    return result;
+}
+
+static JSValue encode_into_result(JSContext *ctx, size_t read_units, size_t written) {
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result))
+        return result;
+    JS_SetPropertyStr(ctx, result, "read", JS_NewInt64(ctx, (int64_t)read_units));
+    JS_SetPropertyStr(ctx, result, "written", JS_NewInt64(ctx, (int64_t)written));
     return result;
 }
 
@@ -739,6 +769,13 @@ static JSValue tjs_text_encoder_encode_into(JSContext *ctx, JSValueConst this_va
     if (!buf) {
         JS_FreeCString(ctx, str);
         return JS_ThrowTypeError(ctx, "Second argument must be an ArrayBufferView");
+    }
+
+    if (enc->is_ascii) {
+        size_t read_units;
+        size_t written = encode_ascii(str, str_len, buf, buf_len, &read_units);
+        JS_FreeCString(ctx, str);
+        return encode_into_result(ctx, read_units, written);
     }
 
     iconv(enc->cd, NULL, NULL, NULL, NULL);
@@ -805,12 +842,7 @@ static JSValue tjs_text_encoder_encode_into(JSContext *ctx, JSValueConst this_va
     if (hard_error)
         return JS_ThrowTypeError(ctx, "Encoding conversion failed: %s", strerror(errno));
 
-    JSValue result = JS_NewObject(ctx);
-    if (JS_IsException(result))
-        return result;
-    JS_SetPropertyStr(ctx, result, "read", JS_NewInt64(ctx, (int64_t)read_units));
-    JS_SetPropertyStr(ctx, result, "written", JS_NewInt64(ctx, (int64_t)written));
-    return result;
+    return encode_into_result(ctx, read_units, written);
 }
 
 static JSValue tjs_text_encoder_get_encoding(JSContext *ctx, JSValueConst this_val) {
@@ -847,7 +879,9 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     const char *from_n = normalize_encoding_name(from);
     const char *to_n = normalize_encoding_name(to);
 
-    iconv_t cd = iconv_open(to_n, from_n);
+    bool is_to_utf8 = encoding_is_utf8(to_n);
+    bool is_to_ascii = strcmp(to_n, "ASCII") == 0;
+    iconv_t cd = iconv_open(is_to_ascii ? "UTF-8" : to_n, from_n);
     if (cd == (iconv_t)-1) {
         JSValue err = JS_ThrowTypeError(ctx, "Conversion from %s to %s not supported", from, to);
         JS_FreeCString(ctx, from);
@@ -855,7 +889,6 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
         return err;
     }
 
-    bool is_to_utf8 = (strcasecmp(to_n, "UTF-8") == 0);
     /* Computed BEFORE JS_FreeCString(): for labels the normalizer does not
      * rewrite, from_n aliases `from`; reading it after the free is a UAF. */
     size_t from_unit = encoding_unit_width(from_n);
@@ -876,7 +909,7 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     growbuf_t gb = {0};
     size_t trailing = 0;
     int rc = iconv_drive(ctx, cd, (const char *)inbuf, inlen,
-                         /*fatal=*/false, is_to_utf8, from_is_utf8, from_unit,
+                         /*fatal=*/false, is_to_utf8 || is_to_ascii, from_is_utf8, from_unit,
                          /*whole_surrogate=*/false, &gb, &trailing);
 
     if (rc == 0 && trailing > 0) {
@@ -901,8 +934,11 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     JSValue result;
     if (is_to_utf8)
         result = JS_NewStringLen(ctx, gb.buf ? gb.buf : "", gb.len);
-    else
+    else {
+        if (is_to_ascii)
+            gb.len = encode_ascii(gb.buf, gb.len, (uint8_t *)gb.buf, gb.len, NULL);
         result = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(gb.buf ? gb.buf : ""), gb.len);
+    }
     gb_free(ctx, &gb);
     return result;
 }

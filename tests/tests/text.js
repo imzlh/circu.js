@@ -50,12 +50,27 @@ await test('text.Encoder.encode - replaces unrepresentable custom output', () =>
     assertEquals(Array.from(encoded).join(','), '65,63,66', 'Unrepresentable characters should become question marks');
 });
 
+await test('text.Encoder ASCII encodes Unicode scalars without changing literal asterisks', () => {
+    const encoded = new text.Encoder('US-ASCII').encode('*é😀\ud800');
+    assertEquals(Array.from(encoded).join(','), '42,63,63,63');
+});
+
 await test('text.Encoder.encodeInto - replaces unrepresentable custom output', () => {
     const output = new Uint8Array(2);
     const result = new text.Encoder('ASCII').encodeInto('é', output);
     assertEquals(result.read, 1, 'The source character should be consumed');
     assertEquals(result.written, 1, 'The replacement should be written');
     assertEquals(output[0], 0x3f, 'Unrepresentable characters should become question marks');
+});
+
+await test('text.Encoder.encodeInto ASCII counts UTF-16 units and leaves a small suffix unread', () => {
+    const output = new Uint8Array([0, 0, 0xff]);
+    const result = new text.Encoder('ASCII').encodeInto('*😀é', output.subarray(0, 2));
+    assertEquals(result.read, 3, 'A supplementary character consumes two UTF-16 units');
+    assertEquals(result.written, 2, 'Unrepresentable scalars use one replacement byte');
+    assertEquals(output[0], 42, 'A literal asterisk is preserved');
+    assertEquals(output[1], 63, 'An unrepresentable scalar becomes a question mark');
+    assertEquals(output[2], 0xff, 'Output beyond the destination remains unchanged');
 });
 
 await test('text.Encoder.encodeInto - encode into existing buffer', () => {
