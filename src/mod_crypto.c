@@ -26,7 +26,6 @@
 #include "private.h"
 #include "utils.h"
 #include "capability.h"
-#include "blake2b.h"
 
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -1444,52 +1443,6 @@ static JSValue tjs_crypto_rsa_pss_verify(JSContext* ctx, JSValueConst this_val, 
     return JS_NewBool(ctx, verified);
 }
 
-static int tjs_crypto_blake2b_init(JSContext* ctx, TJSBlake2bState* state, JSValueConst digest_length_value, JSValueConst key_value) {
-    double digest_length;
-    if (!JS_IsNumber(digest_length_value) || JS_ToFloat64(ctx, &digest_length, digest_length_value) < 0 ||
-        !isfinite(digest_length) || digest_length < 1 || digest_length > 64 || floor(digest_length) != digest_length) {
-        JS_ThrowRangeError(ctx, "blake2b digest length must be an integer from 1 to 64");
-        return -1;
-    }
-    size_t key_length = 0;
-    const uint8_t* key = NULL;
-    if (!JS_IsUndefined(key_value)) {
-        key = JS_GetAnyBuffer(ctx, &key_length, key_value);
-        if (!key) {
-            return -1;
-        }
-        if (key_length > 64) {
-            JS_ThrowRangeError(ctx, "blake2b key must be at most 64 bytes");
-            return -1;
-        }
-    }
-    tjs_blake2b_init(state, (size_t)digest_length, key, key_length);
-    return 0;
-}
-
-static JSValue tjs_crypto_blake2b(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 2) {
-        return JS_ThrowTypeError(ctx, "blake2b() requires 2 arguments: digestLength and data");
-    }
-    TJSBlake2bState state;
-    if (tjs_crypto_blake2b_init(ctx, &state, argv[0], argc >= 3 ? argv[2] : JS_UNDEFINED) < 0) {
-        return JS_EXCEPTION;
-    }
-    size_t data_length;
-    const uint8_t* data = JS_GetAnyBuffer(ctx, &data_length, argv[1]);
-    if (!data) {
-        OPENSSL_cleanse(&state, sizeof(state));
-        return JS_EXCEPTION;
-    }
-    tjs_blake2b_update(&state, data, data_length);
-    uint8_t digest[64];
-    tjs_blake2b_final(&state, digest);
-    JSValue result = JS_NewArrayBufferCopy(ctx, digest, state.digest_length);
-    OPENSSL_cleanse(digest, sizeof(digest));
-    OPENSSL_cleanse(&state, sizeof(state));
-    return result;
-}
-
 static JSValue tjs_crypto_md4(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc < 1)
         return JS_ThrowTypeError(ctx, "md4() requires 1 argument: data");
@@ -2863,7 +2816,6 @@ static const JSCFunctionListEntry tjs_gcm_proto_funcs[] = {
 
 enum {
     HASH_BACKEND_EVP,
-    HASH_BACKEND_BLAKE2B,
     HASH_BACKEND_MD4,
 };
 
@@ -2879,12 +2831,6 @@ typedef struct {
     bool xof;
 } TJSEVPHash;
 
-typedef struct {
-    TJSHash base;
-    TJSBlake2bState state;
-    TJSBlake2bState initial;
-} TJSBlake2bHash;
-
 #if !defined(OPENSSL_NO_MD4) && !defined(OPENSSL_NO_DEPRECATED_3_0)
 typedef struct {
     TJSHash base;
@@ -2893,15 +2839,14 @@ typedef struct {
 #endif
 
 static void tjs_hash_free(JSRuntime* rt, TJSHash* hash) {
-    if (hash->backend == HASH_BACKEND_BLAKE2B) {
-        OPENSSL_cleanse(hash, sizeof(TJSBlake2bHash));
 #if !defined(OPENSSL_NO_MD4) && !defined(OPENSSL_NO_DEPRECATED_3_0)
-    } else if (hash->backend == HASH_BACKEND_MD4) {
+    if (hash->backend == HASH_BACKEND_MD4) {
         OPENSSL_cleanse(hash, sizeof(TJSMD4Hash));
-#endif
-    } else {
-        EVP_MD_CTX_free(((TJSEVPHash*)hash)->ctx);
+        js_free_rt(rt, hash);
+        return;
     }
+#endif
+    EVP_MD_CTX_free(((TJSEVPHash*)hash)->ctx);
     js_free_rt(rt, hash);
 }
 
@@ -2925,26 +2870,6 @@ static JSValue tjs_hash_new(JSContext* ctx, TJSHash* hash) {
     }
     JS_SetOpaque(object, hash);
     return object;
-}
-
-static JSValue tjs_crypto_create_blake2b(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "createBlake2b() requires 1 argument: digestLength");
-    }
-    TJSBlake2bState initial;
-    if (tjs_crypto_blake2b_init(ctx, &initial, argv[0], argc >= 2 ? argv[1] : JS_UNDEFINED) < 0) {
-        return JS_EXCEPTION;
-    }
-    TJSBlake2bHash* hash = js_malloc(ctx, sizeof(*hash));
-    if (!hash) {
-        OPENSSL_cleanse(&initial, sizeof(initial));
-        return JS_EXCEPTION;
-    }
-    hash->base.backend = HASH_BACKEND_BLAKE2B;
-    hash->state = initial;
-    hash->initial = initial;
-    OPENSSL_cleanse(&initial, sizeof(initial));
-    return tjs_hash_new(ctx, &hash->base);
 }
 
 static JSValue tjs_crypto_create_md4(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
@@ -3010,14 +2935,14 @@ static JSValue tjs_hash_update(JSContext* ctx, JSValueConst this_val, int argc, 
         return JS_EXCEPTION;
     }
     
-    if (h->backend == HASH_BACKEND_BLAKE2B) {
-        tjs_blake2b_update(&((TJSBlake2bHash*)h)->state, data, data_len);
 #if !defined(OPENSSL_NO_MD4) && !defined(OPENSSL_NO_DEPRECATED_3_0)
-    } else if (h->backend == HASH_BACKEND_MD4) {
+    if (h->backend == HASH_BACKEND_MD4) {
         if (!MD4_Update(&((TJSMD4Hash*)h)->state, data, data_len))
             return tjs_throw_plain_error(ctx, "MD4 update failed");
+        return JS_DupValue(ctx, this_val);
+    }
 #endif
-    } else if (EVP_DigestUpdate(((TJSEVPHash*)h)->ctx, data, data_len) != 1) {
+    if (EVP_DigestUpdate(((TJSEVPHash*)h)->ctx, data, data_len) != 1) {
         return tjs_throw_plain_error(ctx, "Hash update failed");
     }
     
@@ -3031,15 +2956,6 @@ static JSValue tjs_hash_digest(JSContext* ctx, JSValueConst this_val, int argc, 
         return JS_EXCEPTION;
     }
     
-    if (h->backend == HASH_BACKEND_BLAKE2B) {
-        TJSBlake2bHash* blake2b = (TJSBlake2bHash*)h;
-        uint8_t digest[64];
-        tjs_blake2b_final(&blake2b->state, digest);
-        blake2b->state = blake2b->initial;
-        JSValue result = JS_NewArrayBufferCopy(ctx, digest, blake2b->initial.digest_length);
-        OPENSSL_cleanse(digest, sizeof(digest));
-        return result;
-    }
 #if !defined(OPENSSL_NO_MD4) && !defined(OPENSSL_NO_DEPRECATED_3_0)
     if (h->backend == HASH_BACKEND_MD4) {
         TJSMD4Hash* md4 = (TJSMD4Hash*)h;
@@ -3092,14 +3008,6 @@ static JSValue tjs_hash_copy(JSContext* ctx, JSValueConst this_val, int argc, JS
         return JS_EXCEPTION;
     }
 
-    if (source->backend == HASH_BACKEND_BLAKE2B) {
-        TJSBlake2bHash* copy = js_malloc(ctx, sizeof(*copy));
-        if (!copy) {
-            return JS_EXCEPTION;
-        }
-        *copy = *(TJSBlake2bHash*)source;
-        return tjs_hash_new(ctx, &copy->base);
-    }
 #if !defined(OPENSSL_NO_MD4) && !defined(OPENSSL_NO_DEPRECATED_3_0)
     if (source->backend == HASH_BACKEND_MD4) {
         TJSMD4Hash* copy = js_malloc(ctx, sizeof(*copy));
@@ -3616,7 +3524,6 @@ static const JSCFunctionListEntry tjs_crypto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("sha3_384", 1, tjs_crypto_hash, HASH_SHA3_384),
     JS_CFUNC_MAGIC_DEF("sha3_512", 1, tjs_crypto_hash, HASH_SHA3_512),
     JS_CFUNC_MAGIC_DEF("blake2b512", 1, tjs_crypto_hash, HASH_BLAKE2B512),
-    JS_CFUNC_DEF("blake2b", 3, tjs_crypto_blake2b),
     JS_CFUNC_MAGIC_DEF("blake2s256", 1, tjs_crypto_hash, HASH_BLAKE2S256),
     JS_CFUNC_MAGIC_DEF("shake128", 1, tjs_crypto_hash, HASH_SHAKE128),
     JS_CFUNC_MAGIC_DEF("shake256", 1, tjs_crypto_hash, HASH_SHAKE256),
@@ -3654,7 +3561,6 @@ static const JSCFunctionListEntry tjs_crypto_funcs[] = {
     JS_CFUNC_MAGIC_DEF("createSha3_384", 0, tjs_crypto_create_hash, HASH_SHA3_384),
     JS_CFUNC_MAGIC_DEF("createSha3_512", 0, tjs_crypto_create_hash, HASH_SHA3_512),
     JS_CFUNC_MAGIC_DEF("createBlake2b512", 0, tjs_crypto_create_hash, HASH_BLAKE2B512),
-    JS_CFUNC_DEF("createBlake2b", 2, tjs_crypto_create_blake2b),
     JS_CFUNC_MAGIC_DEF("createBlake2s256", 0, tjs_crypto_create_hash, HASH_BLAKE2S256),
     JS_CFUNC_MAGIC_DEF("createShake128", 1, tjs_crypto_create_hash, HASH_SHAKE128),
     JS_CFUNC_MAGIC_DEF("createShake256", 1, tjs_crypto_create_hash, HASH_SHAKE256),

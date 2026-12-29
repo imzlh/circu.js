@@ -26,6 +26,8 @@
 #include "private.h"
 #include "utils.h"
 
+#include <openssl/crypto.h>
+#include <math.h>
 #include <string.h>
 #include <stdint.h>
 
@@ -2357,7 +2359,275 @@ static JSValue tjs_hash_cityhash32(JSContext *ctx, JSValueConst this_val, int ar
     return JS_NewUint32(ctx, cityHash32(data, len));
 }
 
+typedef struct {
+    uint64_t chaining[8];
+    uint64_t counter[2];
+    uint8_t block[128];
+    size_t buffered;
+    size_t digest_length;
+} Blake2bState;
+
+typedef struct {
+    Blake2bState state;
+    Blake2bState initial;
+} Blake2bHash;
+
+static JSClassID blake2b_class_id;
+
+static const uint64_t blake2b_iv[8] = {
+    UINT64_C(0x6a09e667f3bcc908), UINT64_C(0xbb67ae8584caa73b),
+    UINT64_C(0x3c6ef372fe94f82b), UINT64_C(0xa54ff53a5f1d36f1),
+    UINT64_C(0x510e527fade682d1), UINT64_C(0x9b05688c2b3e6c1f),
+    UINT64_C(0x1f83d9abfb41bd6b), UINT64_C(0x5be0cd19137e2179),
+};
+
+static const uint8_t blake2b_sigma[12][16] = {
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+    { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+    { 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 },
+    { 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
+    { 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 },
+    { 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
+    { 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 },
+    { 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
+    { 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 },
+    { 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+    { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+    { 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+};
+
+static inline uint64_t blake2b_rotate_right(uint64_t value, unsigned int shift) {
+    return (value >> shift) | (value << (64 - shift));
+}
+
+static inline void blake2b_mix(uint64_t *working, size_t first, size_t second, size_t third, size_t fourth,
+                              uint64_t message_first, uint64_t message_second) {
+    working[first] += working[second] + message_first;
+    working[fourth] = blake2b_rotate_right(working[fourth] ^ working[first], 32);
+    working[third] += working[fourth];
+    working[second] = blake2b_rotate_right(working[second] ^ working[third], 24);
+    working[first] += working[second] + message_second;
+    working[fourth] = blake2b_rotate_right(working[fourth] ^ working[first], 16);
+    working[third] += working[fourth];
+    working[second] = blake2b_rotate_right(working[second] ^ working[third], 63);
+}
+
+static void blake2b_compress(Blake2bState *state, const uint8_t *block, bool final) {
+    uint64_t working[16];
+    uint64_t message[16];
+    for (size_t index = 0; index < 16; index++) {
+        message[index] = read_u64_le(block + index * 8);
+    }
+    memcpy(working, state->chaining, sizeof(state->chaining));
+    memcpy(working + 8, blake2b_iv, sizeof(blake2b_iv));
+    working[12] ^= state->counter[0];
+    working[13] ^= state->counter[1];
+    if (final) {
+        working[14] = ~working[14];
+    }
+    for (size_t round = 0; round < 12; round++) {
+        const uint8_t *sigma = blake2b_sigma[round];
+        blake2b_mix(working, 0, 4, 8, 12, message[sigma[0]], message[sigma[1]]);
+        blake2b_mix(working, 1, 5, 9, 13, message[sigma[2]], message[sigma[3]]);
+        blake2b_mix(working, 2, 6, 10, 14, message[sigma[4]], message[sigma[5]]);
+        blake2b_mix(working, 3, 7, 11, 15, message[sigma[6]], message[sigma[7]]);
+        blake2b_mix(working, 0, 5, 10, 15, message[sigma[8]], message[sigma[9]]);
+        blake2b_mix(working, 1, 6, 11, 12, message[sigma[10]], message[sigma[11]]);
+        blake2b_mix(working, 2, 7, 8, 13, message[sigma[12]], message[sigma[13]]);
+        blake2b_mix(working, 3, 4, 9, 14, message[sigma[14]], message[sigma[15]]);
+    }
+    for (size_t index = 0; index < 8; index++) {
+        state->chaining[index] ^= working[index] ^ working[index + 8];
+    }
+}
+
+static void blake2b_add_counter(Blake2bState *state, size_t length) {
+    state->counter[0] += length;
+    if (state->counter[0] < length) {
+        state->counter[1]++;
+    }
+}
+
+static int blake2b_init(JSContext *ctx, Blake2bState *state, JSValueConst digest_length_value, JSValueConst key_value) {
+    double digest_length;
+    if (!JS_IsNumber(digest_length_value) || JS_ToFloat64(ctx, &digest_length, digest_length_value) < 0 ||
+        !isfinite(digest_length) || digest_length < 1 || digest_length > 64 || floor(digest_length) != digest_length) {
+        JS_ThrowRangeError(ctx, "blake2b digest length must be an integer from 1 to 64");
+        return -1;
+    }
+    size_t key_length = 0;
+    const uint8_t *key = NULL;
+    if (!JS_IsUndefined(key_value)) {
+        key = JS_GetAnyBuffer(ctx, &key_length, key_value);
+        if (!key) {
+            return -1;
+        }
+        if (key_length > 64) {
+            JS_ThrowRangeError(ctx, "blake2b key must be at most 64 bytes");
+            return -1;
+        }
+    }
+    memset(state, 0, sizeof(*state));
+    memcpy(state->chaining, blake2b_iv, sizeof(blake2b_iv));
+    state->chaining[0] ^= UINT64_C(0x01010000) | (key_length << 8) | (size_t)digest_length;
+    state->digest_length = (size_t)digest_length;
+    if (key_length) {
+        memcpy(state->block, key, key_length);
+        state->buffered = sizeof(state->block);
+    }
+    return 0;
+}
+
+static void blake2b_update(Blake2bState *state, const uint8_t *data, size_t length) {
+    if (!length) {
+        return;
+    }
+    if (state->buffered) {
+        size_t available = sizeof(state->block) - state->buffered;
+        if (length <= available) {
+            memcpy(state->block + state->buffered, data, length);
+            state->buffered += length;
+            return;
+        }
+        memcpy(state->block + state->buffered, data, available);
+        blake2b_add_counter(state, sizeof(state->block));
+        blake2b_compress(state, state->block, false);
+        state->buffered = 0;
+        data += available;
+        length -= available;
+    }
+    while (length > sizeof(state->block)) {
+        blake2b_add_counter(state, sizeof(state->block));
+        blake2b_compress(state, data, false);
+        data += sizeof(state->block);
+        length -= sizeof(state->block);
+    }
+    memcpy(state->block, data, length);
+    state->buffered = length;
+}
+
+static void blake2b_final(Blake2bState *state, uint8_t *digest) {
+    memset(state->block + state->buffered, 0, sizeof(state->block) - state->buffered);
+    blake2b_add_counter(state, state->buffered);
+    blake2b_compress(state, state->block, true);
+    for (size_t index = 0; index < state->digest_length; index++) {
+        digest[index] = (uint8_t)(state->chaining[index / 8] >> ((index % 8) * 8));
+    }
+}
+
+static JSValue tjs_blake2b(JSContext *ctx, JSValueConst receiver, int argc, JSValueConst *argv) {
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "blake2b() requires 2 arguments: digestLength and data");
+    }
+    Blake2bState state;
+    if (blake2b_init(ctx, &state, argv[0], argc >= 3 ? argv[2] : JS_UNDEFINED) < 0) {
+        return JS_EXCEPTION;
+    }
+    size_t data_length;
+    const uint8_t *data = JS_GetAnyBuffer(ctx, &data_length, argv[1]);
+    if (!data) {
+        OPENSSL_cleanse(&state, sizeof(state));
+        return JS_EXCEPTION;
+    }
+    blake2b_update(&state, data, data_length);
+    uint8_t digest[64];
+    blake2b_final(&state, digest);
+    JSValue result = JS_NewArrayBufferCopy(ctx, digest, state.digest_length);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    OPENSSL_cleanse(&state, sizeof(state));
+    return result;
+}
+
+static void blake2b_finalizer(JSRuntime *runtime, JSValue value) {
+    Blake2bHash *hash = JS_GetOpaque(value, blake2b_class_id);
+    if (hash) {
+        OPENSSL_cleanse(hash, sizeof(*hash));
+        js_free_rt(runtime, hash);
+    }
+}
+
+static JSValue blake2b_new(JSContext *ctx, Blake2bHash *hash) {
+    JSValue object = JS_NewObjectClass(ctx, blake2b_class_id);
+    if (JS_IsException(object)) {
+        OPENSSL_cleanse(hash, sizeof(*hash));
+        js_free(ctx, hash);
+        return object;
+    }
+    JS_SetOpaque(object, hash);
+    return object;
+}
+
+static JSValue tjs_create_blake2b(JSContext *ctx, JSValueConst receiver, int argc, JSValueConst *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "createBlake2b() requires 1 argument: digestLength");
+    }
+    Blake2bState initial;
+    if (blake2b_init(ctx, &initial, argv[0], argc >= 2 ? argv[1] : JS_UNDEFINED) < 0) {
+        return JS_EXCEPTION;
+    }
+    Blake2bHash *hash = js_malloc(ctx, sizeof(*hash));
+    if (!hash) {
+        OPENSSL_cleanse(&initial, sizeof(initial));
+        return JS_EXCEPTION;
+    }
+    hash->state = initial;
+    hash->initial = initial;
+    OPENSSL_cleanse(&initial, sizeof(initial));
+    return blake2b_new(ctx, hash);
+}
+
+static JSValue tjs_blake2b_update(JSContext *ctx, JSValueConst receiver, int argc, JSValueConst *argv) {
+    Blake2bHash *hash = JS_GetOpaque2(ctx, receiver, blake2b_class_id);
+    if (!hash) {
+        return JS_EXCEPTION;
+    }
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "update() requires 1 argument: data");
+    }
+    size_t length;
+    const uint8_t *data = JS_GetAnyBuffer(ctx, &length, argv[0]);
+    if (!data) {
+        return JS_EXCEPTION;
+    }
+    blake2b_update(&hash->state, data, length);
+    return JS_DupValue(ctx, receiver);
+}
+
+static JSValue tjs_blake2b_digest(JSContext *ctx, JSValueConst receiver, int argc, JSValueConst *argv) {
+    Blake2bHash *hash = JS_GetOpaque2(ctx, receiver, blake2b_class_id);
+    if (!hash) {
+        return JS_EXCEPTION;
+    }
+    uint8_t digest[64];
+    blake2b_final(&hash->state, digest);
+    hash->state = hash->initial;
+    JSValue result = JS_NewArrayBufferCopy(ctx, digest, hash->initial.digest_length);
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return result;
+}
+
+static JSValue tjs_blake2b_copy(JSContext *ctx, JSValueConst receiver, int argc, JSValueConst *argv) {
+    Blake2bHash *hash = JS_GetOpaque2(ctx, receiver, blake2b_class_id);
+    if (!hash) {
+        return JS_EXCEPTION;
+    }
+    Blake2bHash *copy = js_malloc(ctx, sizeof(*copy));
+    if (!copy) {
+        return JS_EXCEPTION;
+    }
+    *copy = *hash;
+    return blake2b_new(ctx, copy);
+}
+
+static const JSCFunctionListEntry blake2b_proto_funcs[] = {
+    JS_CFUNC_DEF("update", 1, tjs_blake2b_update),
+    JS_CFUNC_DEF("digest", 0, tjs_blake2b_digest),
+    JS_CFUNC_DEF("copy", 0, tjs_blake2b_copy),
+};
+
 static const JSCFunctionListEntry tjs_algorithm_funcs[] = {
+    TJS_CFUNC_DEF("blake2b", 3, tjs_blake2b),
+    TJS_CFUNC_DEF("createBlake2b", 2, tjs_create_blake2b),
 	TJS_CFUNC_DEF("wsMask", 2, tjs_ws_mask),
 	TJS_CFUNC_DEF("wsMaskInto", 4, tjs_ws_mask_into),
 	TJS_CFUNC_DEF("bytesCompare", 2, tjs_bytes_compare),
@@ -2399,6 +2669,27 @@ static const JSCFunctionListEntry tjs_algorithm_funcs[] = {
 };
 
 void tjs__mod_algorithm_init(JSContext* ctx, JSValue ns){
+    JSRuntime *runtime = JS_GetRuntime(ctx);
+    if (JS_NewClassID(runtime, &blake2b_class_id) == JS_INVALID_CLASS_ID) {
+        JS_ThrowInternalError(ctx, "failed to allocate Blake2bHash class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(runtime, blake2b_class_id) &&
+        JS_NewClass(runtime, blake2b_class_id, &(JSClassDef){
+            .class_name = "Blake2bHash",
+            .finalizer = blake2b_finalizer,
+        }) < 0) {
+        JS_ThrowInternalError(ctx, "failed to register Blake2bHash class");
+        return;
+    }
+    JSValue prototype = JS_NewObject(ctx);
+    if (JS_IsException(prototype)) return;
+    if (JS_SetPropertyFunctionList(ctx, prototype, blake2b_proto_funcs, countof(blake2b_proto_funcs)) < 0) {
+        JS_FreeValue(ctx, prototype);
+        return;
+    }
+    JS_SetClassProto(ctx, blake2b_class_id, prototype);
+
 	JS_SetPropertyFunctionList(ctx, ns, tjs_algorithm_funcs, countof(tjs_algorithm_funcs));
 
 	JSValue xoshiro_obj = xoshiro_init(ctx);

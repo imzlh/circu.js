@@ -162,8 +162,6 @@ declare namespace CModuleCrypto {
 
     export function blake2b512(data: BufferSource): ArrayBuffer;
 
-    export function blake2b(digestLength: number, data: BufferSource, key?: BufferSource): ArrayBuffer;
-
     export function blake2s256(data: BufferSource): ArrayBuffer;
 
     export function shake128(data: BufferSource, outputLength?: number): ArrayBuffer;
@@ -359,8 +357,6 @@ declare namespace CModuleCrypto {
     export function createMd4(): Hash;
 
     export function createBlake2b512(): Hash;
-
-    export function createBlake2b(digestLength: number, key?: BufferSource): Hash;
 
     export function createBlake2s256(): Hash;
 

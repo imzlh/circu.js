@@ -124,6 +124,76 @@ await test('Non-cryptographic hashes preserve unaligned byte windows and seeded 
     }
 });
 
+function digestHex(buffer) {
+    return Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+await test('algorithm.blake2b - keyed streaming branches and resets preserve fixed state', () => {
+    const key = Uint8Array.from({ length: 64 }, (_, index) => index);
+    const empty = new Uint8Array(0);
+    for (const width of [1, 32, 64]) {
+        for (const length of [0, 1, 127, 128, 129, 256]) {
+            const input = Uint8Array.from({ length }, (_, index) => (index * 7 + 13) % 251);
+            const expected = digestHex(algorithm.blake2b(width, input, key));
+            const keyBacking = new Uint8Array(66);
+            keyBacking.set(key, 1);
+            const hash = algorithm.createBlake2b(width, new DataView(keyBacking.buffer, 1, 64));
+            keyBacking.fill(0);
+            const split = Math.min(128, length);
+            const prefix = input.slice(0, split);
+            assertEquals(hash.update(new DataView(prefix.buffer)), hash);
+            prefix.fill(0);
+            const branch = hash.copy();
+            const untouched = branch.copy();
+            assertEquals(digestHex(hash.update(input.subarray(split)).digest()), expected, `${width}/${length}`);
+            assertEquals(digestHex(branch.update(input.subarray(split)).digest()), expected, `${width}/${length} copy`);
+            assertEquals(digestHex(untouched.digest()), digestHex(algorithm.blake2b(width, input.subarray(0, split), key)));
+            assertEquals(digestHex(hash.digest()), digestHex(algorithm.blake2b(width, empty, key)));
+            assertEquals(digestHex(hash.update(input).digest()), expected, `${width}/${length} reset`);
+        }
+    }
+    assertEquals(digestHex(algorithm.blake2b(64, empty, key)),
+        '10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786'
+        + 'b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568');
+    assertEquals(digestHex(algorithm.blake2b(32, Uint8Array.of(97, 98, 99))),
+        'bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319');
+});
+
+await test('algorithm.blake2b - invalid calls do not corrupt native state', () => {
+    const empty = new Uint8Array(0);
+    const calls = [
+        () => algorithm.blake2b(),
+        () => algorithm.blake2b(32),
+        () => algorithm.createBlake2b(),
+        () => algorithm.blake2b(32, 'invalid'),
+        () => algorithm.createBlake2b(32, 'invalid'),
+        ...[0, 65, 1.5, NaN, Infinity, 2 ** 32].flatMap(width => [
+            () => algorithm.blake2b(width, empty),
+            () => algorithm.createBlake2b(width),
+        ]),
+        () => algorithm.blake2b(32, empty, new Uint8Array(65)),
+        () => algorithm.createBlake2b(32, new Uint8Array(65)),
+    ];
+    const hash = algorithm.createBlake2b(32).update(Uint8Array.of(97));
+    const prototype = Object.getPrototypeOf(hash);
+    calls.push(() => hash.update(), () => hash.update('invalid'));
+    for (const operation of ['update', 'digest', 'copy']) {
+        calls.push(() => Reflect.apply(prototype[operation], {}, [empty]));
+    }
+    for (const call of calls) {
+        let caught = false;
+        try {
+            call();
+        } catch (error) {
+            caught = true;
+            assert(error instanceof Error, 'Invalid native hash calls must throw errors');
+        }
+        assert(caught, 'Invalid native hash call did not throw');
+    }
+    assertEquals(digestHex(hash.update(Uint8Array.of(98, 99)).digest()),
+        'bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319');
+});
+
 await test('Non-cryptographic hash seeds are captured before buffer access', () => {
     const engine = import.meta.use('engine');
     for (const name of ['xxHash3', 'rapidhash', 'wyhash', 'xxHash64', 'cityHash64', 'murmur64v2']) {

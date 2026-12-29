@@ -3,6 +3,16 @@
  * Provides WebSocket masking, FNV/xxHash/MurmurHash, and Xoshiro RNG
  */
 declare namespace CModuleAlgorithm {
+    export interface Blake2bHash {
+        update(data: BufferSource): this;
+        copy(): Blake2bHash;
+        digest(): ArrayBuffer;
+    }
+
+    export function blake2b(digestLength: number, data: BufferSource, key?: BufferSource): ArrayBuffer;
+
+    export function createBlake2b(digestLength: number, key?: BufferSource): Blake2bHash;
+
     /**
      * Applies or removes a WebSocket masking key.
      * XOR is symmetric, so masking and unmasking use the same operation.
