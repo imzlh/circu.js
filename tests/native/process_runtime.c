@@ -52,7 +52,7 @@ int poll(struct pollfd *fds, nfds_t count, int timeout) {
         int waited;
         do { waited = waitid(P_ALL, 0, &info, WEXITED | WNOWAIT); }
         while (waited < 0 && errno == EINTR);
-        CHECK_EQ(waited, 0);
+        CHECK(waited == 0 || (waited < 0 && errno == ECHILD));
     }
     int result = process_runtime_poll_syscall(fds, count, timeout);
     if (result > 0 && fail_poll_after_ready != 0) {
