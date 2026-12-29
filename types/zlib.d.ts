@@ -304,24 +304,24 @@ declare namespace CModuleZLib {
      * @param data - Compressed data
      * @returns Decompressed data
      */
-    export function inflate(data: BufferSource): Uint8Array;
+    export function inflate(data: BufferSource, maxOutputLength?: number): Uint8Array;
 
     /**
      * Decompress GZIP compressed data
      * @param data - Compressed data with gzip header/footer
      * @returns Decompressed data
      */
-    export function gunzip(data: BufferSource): Uint8Array;
+    export function gunzip(data: BufferSource, maxOutputLength?: number): Uint8Array;
 
     /**
      * Decompress raw DEFLATE compressed data (no zlib header)
      * @param data - Compressed data without headers
      * @returns Decompressed data
      */
-    export function inflateRaw(data: BufferSource): Uint8Array;
+    export function inflateRaw(data: BufferSource, maxOutputLength?: number): Uint8Array;
 
     /** Auto-detect and decompress zlib or gzip wrapped data. */
-    export function unzip(data: BufferSource): Uint8Array;
+    export function unzip(data: BufferSource, maxOutputLength?: number): Uint8Array;
 
     // ============================================================================
     // Streaming Compression
@@ -415,13 +415,13 @@ declare namespace CModuleZLib {
          * @param data - Compressed input chunk
          * @returns Decompressed output chunk
          */
-        inflate(data: BufferSource, flush?: number): Uint8Array;
+        inflate(data: BufferSource, flush?: number, maxOutputLength?: number): Uint8Array;
 
         /**
          * Flush pending output
          * @returns Flushed decompressed data
          */
-        flush(): Uint8Array;
+        flush(maxOutputLength?: number): Uint8Array;
 
         /**
          * Finish decompression and validate the compressed stream trailer.
@@ -432,7 +432,7 @@ declare namespace CModuleZLib {
          * thrown message.
          * @returns Final decompressed output
          */
-        finish(): Uint8Array;
+        finish(maxOutputLength?: number): Uint8Array;
 
         /**
          * True once the trailer has been seen or finish() has run. Further

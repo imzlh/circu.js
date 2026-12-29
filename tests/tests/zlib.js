@@ -2,6 +2,7 @@
 
 const zlib = import.meta.use('zlib');
 const text = import.meta.use('text');
+const engine = import.meta.use('engine');
 
 function encode(str) {
     return new text.Encoder().encode(str);
@@ -345,6 +346,110 @@ await test('zlib streams tolerate reentrant close during argument conversion', (
         }
         assert(failure instanceof TypeError, action + ' must not continue with released state');
         stream.close();
+    }
+});
+
+await test('zlib output budgets preserve exact bounds, empty frames and first-stream semantics', () => {
+    const source = encode('bounded output '.repeat(1024));
+    for (const [compress, decompress] of [[zlib.deflate, zlib.inflate], [zlib.gzip, zlib.gunzip],
+        [zlib.deflateRaw, zlib.inflateRaw], [zlib.gzip, zlib.unzip]]) {
+        const encoded = compress(source);
+        assert(arraysEqual(decompress(encoded, source.length), source));
+        const trailing = new Uint8Array(encoded.length + 3);
+        trailing.set(encoded);
+        trailing.set([1, 2, 3], encoded.length);
+        assert(arraysEqual(decompress(trailing, source.length), source));
+        assertEquals(decompress(compress(new Uint8Array(0)), 0).length, 0);
+        for (const limit of [0, source.length - 1]) {
+            let failure;
+            try { decompress(encoded, limit); } catch (error) { failure = error; }
+            assert(failure instanceof RangeError && failure.message.includes('exceeds'));
+            assertEquals(failure.code, 'ERR_ZLIB_OUTPUT_LIMIT');
+        }
+        let failure;
+        try { decompress(encoded.subarray(0, -1), source.length); } catch (error) { failure = error; }
+        assert(failure instanceof TypeError, 'an exact budget must not hide a truncated trailer');
+    }
+});
+
+await test('zlib streaming output budgets cover split trailers, flush, reset and cumulative limits', () => {
+    const source = encode('streamed bound '.repeat(1024));
+    for (const [compress, Decoder] of [[zlib.deflate, zlib.Inflate], [zlib.gzip, zlib.Gunzip],
+        [zlib.deflateRaw, zlib.InflateRaw]]) {
+        const encoded = compress(source);
+        const decoder = new Decoder();
+        try {
+            let produced = 0;
+            for (const input of [encoded.subarray(0, -1), encoded.subarray(-1)]) {
+                const output = decoder.inflate(input, zlib.NO_FLUSH, source.length - produced);
+                assert(arraysEqual(output, source.subarray(produced, produced + output.length)));
+                produced += output.length;
+            }
+            assertEquals(produced, source.length);
+            assert(decoder.finished);
+            decoder.reset();
+            assertEquals(decoder.flush(0).length, 0);
+            let failure;
+            try { decoder.inflate(encoded, zlib.NO_FLUSH, source.length - 1); } catch (error) { failure = error; }
+            assert(failure instanceof RangeError && failure.message.includes('exceeds'));
+            assertEquals(failure.code, 'ERR_ZLIB_OUTPUT_LIMIT');
+            decoder.reset();
+            assert(arraysEqual(decoder.inflate(encoded, zlib.NO_FLUSH, source.length), source));
+            decoder.reset();
+            assertEquals(decoder.inflate(compress(new Uint8Array(0)), zlib.NO_FLUSH, 0).length, 0);
+            decoder.reset();
+            decoder.inflate(encoded.subarray(0, -1), zlib.NO_FLUSH, source.length);
+            failure = undefined;
+            try { decoder.finish(0); } catch (error) { failure = error; }
+            assert(failure instanceof TypeError, 'finish must validate the missing trailer');
+        } finally {
+            decoder.close();
+        }
+    }
+    const encoder = new zlib.Deflate();
+    const decoder = new zlib.Inflate();
+    try {
+        const first = encoder.deflate(encode('first'), zlib.SYNC_FLUSH);
+        const second = encoder.finish(encode('second'));
+        assertEquals(decoder.inflate(first, zlib.NO_FLUSH, 10).length, 5);
+        let failure;
+        try { decoder.inflate(second, zlib.NO_FLUSH, 5); } catch (error) { failure = error; }
+        assert(failure instanceof RangeError && failure.message.includes('exceeds'));
+    } finally {
+        encoder.close();
+        decoder.close();
+    }
+});
+
+await test('zlib budget conversion precedes stream and input access', () => {
+    const source = encode('conversion order');
+    for (const method of ['inflate', 'flush', 'finish']) {
+        const stream = new zlib.Inflate();
+        const limit = { valueOf() { stream.close(); return source.length; } };
+        let failure;
+        try {
+            if (method === 'inflate') stream.inflate(zlib.deflate(source), zlib.NO_FLUSH, limit);
+            else stream[method](limit);
+        } catch (error) {
+            failure = error;
+        }
+        assert(failure instanceof TypeError, method + ' must reacquire released state after conversion');
+        stream.close();
+    }
+    for (const streaming of [false, true]) {
+        const compressed = zlib.deflate(source);
+        const stream = streaming ? new zlib.Inflate() : null;
+        const limit = { valueOf() { engine.detachArrayBuffer(compressed.buffer); return source.length; } };
+        let failure;
+        try {
+            if (stream) stream.inflate(compressed, zlib.NO_FLUSH, limit);
+            else zlib.inflate(compressed, limit);
+        } catch (error) {
+            failure = error;
+        } finally {
+            stream?.close();
+        }
+        assert(failure instanceof TypeError, 'detached input must not be retained across conversion');
     }
 });
 

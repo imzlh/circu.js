@@ -36,6 +36,7 @@ enum {
     METHOD_RAW_DEFLATE,
     METHOD_UNZIP,
     STREAM_INFLATE = 1 << 8,
+    ZLIB_OUTPUT_LIMIT = 256U * 1024U * 1024U,
 };
 
 /* Magic values for compression levels */
@@ -82,6 +83,92 @@ static int get_window_bits(int method, int bits) {
 
 static JSValue tjs_zlib_empty_buffer(JSContext *ctx) {
     return JS_NewUint8ArrayCopy(ctx, NULL, 0);
+}
+
+static void tjs_zlib_detach(z_stream* state) {
+    state->next_in = Z_NULL;
+    state->avail_in = 0;
+    state->next_out = Z_NULL;
+    state->avail_out = 0;
+}
+
+static JSValue tjs_zlib_output(JSContext* ctx, uint8_t* data, size_t size) {
+    if (!size) {
+        js_free(ctx, data);
+        return tjs_zlib_empty_buffer(ctx);
+    }
+    uint8_t* result = js_realloc(ctx, data, size);
+    if (!result) {
+        js_free(ctx, data);
+        return JS_EXCEPTION;
+    }
+    return TJS_NewUint8Array(ctx, result, size);
+}
+
+typedef struct {
+    uint8_t* data;
+    size_t length;
+    int status;
+} TJSZlibInflateResult;
+
+static int tjs_zlib_inflate_output(JSContext* ctx, z_stream* state, const uint8_t* input,
+                                  size_t length, int flush, size_t limit,
+                                  const uint8_t* dictionary, uInt dictionary_length,
+                                  TJSZlibInflateResult* result) {
+    const size_t maximum = limit + 1;
+    size_t capacity = length > maximum / 4 ? maximum : length * 4;
+    if (capacity < 4096) capacity = maximum < 4096 ? maximum : 4096;
+    uint8_t* output = js_malloc(ctx, capacity);
+    if (!output) return -1;
+    state->next_in = (Bytef*)input;
+    state->avail_in = (uInt)length;
+    state->next_out = output;
+    state->avail_out = (uInt)capacity;
+    int status;
+    for (;;) {
+        uLong total_input = state->total_in;
+        uInt available_input = state->avail_in;
+        status = inflate(state, flush);
+        if (status == Z_NEED_DICT) {
+            state->total_in = total_input + (available_input - state->avail_in);
+            if (dictionary_length) {
+                status = inflateSetDictionary(state, dictionary, dictionary_length);
+                if (status == Z_DATA_ERROR) status = Z_NEED_DICT;
+                if (status == Z_OK) status = inflate(state, flush);
+            }
+        }
+        if (capacity - state->avail_out > limit) {
+            JS_ThrowRangeError(ctx, "Decompressed output exceeds the configured limit");
+            JSValue error = JS_GetException(ctx);
+            JSValue code = JS_NewString(ctx, "ERR_ZLIB_OUTPUT_LIMIT");
+            if (JS_IsException(code)) {
+                JS_FreeValue(ctx, error);
+            } else if (JS_DefinePropertyValueStr(ctx, error, "code", code, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+                JS_FreeValue(ctx, error);
+            } else {
+                JS_Throw(ctx, error);
+            }
+            goto fail;
+        }
+        if (status != Z_OK && status != Z_BUF_ERROR) break;
+        if (state->avail_out != 0) break;
+        size_t next = capacity > maximum / 2 ? maximum : capacity * 2;
+        uint8_t* grown = js_realloc(ctx, output, next);
+        if (!grown) goto fail;
+        output = grown;
+        state->next_out = output + capacity;
+        state->avail_out = (uInt)(next - capacity);
+        capacity = next;
+    }
+    result->data = output;
+    result->length = capacity - state->avail_out;
+    result->status = status;
+    tjs_zlib_detach(state);
+    return 0;
+fail:
+    tjs_zlib_detach(state);
+    js_free(ctx, output);
+    return -1;
 }
 
 /* One-shot compression */
@@ -177,113 +264,39 @@ static JSValue tjs_zlib_compress(JSContext* ctx, JSValueConst this_val, int argc
 
 /* One-shot decompression */
 static JSValue tjs_zlib_decompress(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    size_t data_len;
-    const uint8_t* data;
-    
     if (argc < 1) {
         return JS_ThrowTypeError(ctx, "decompress() requires 1 argument: data");
     }
-    
-    data = JS_GetAnyBuffer(ctx, &data_len, argv[0]);
-    if (!data) {
+    uint64_t requested = ZLIB_OUTPUT_LIMIT;
+    if (argc > 1 && !JS_IsUndefined(argv[1]) && JS_ToIndex(ctx, &requested, argv[1]) < 0) {
         return JS_EXCEPTION;
     }
-    
-    int method = magic & 0xFF;
-    int window_bits = get_window_bits(method, 15);
-    
-    /* Initial output buffer size (will grow if needed) */
-    if (data_len > SIZE_MAX / 4) {
-        return tjs_throw_plain_error(ctx, "Decompressed output too large");
-    }
-    size_t out_size = data_len * 4;
-    if (out_size < 4096) out_size = 4096;
-    
-    uint8_t* out = js_malloc(ctx, out_size);
-    if (!out) {
-        return JS_EXCEPTION;
-    }
-    
-    z_stream strm = {0};
-    strm.next_in = (Bytef*)data;
-    strm.avail_in = data_len;
-    strm.next_out = out;
-    strm.avail_out = out_size;
-    
-    int ret = inflateInit2(&strm, window_bits);
-    if (ret != Z_OK) {
-        js_free(ctx, out);
+    size_t limit = requested > ZLIB_OUTPUT_LIMIT ? ZLIB_OUTPUT_LIMIT : (size_t)requested;
+    size_t length;
+    const uint8_t* data = JS_GetAnyBuffer(ctx, &length, argv[0]);
+    if (!data) return JS_EXCEPTION;
+    if (length > UINT_MAX) return JS_ThrowRangeError(ctx, "Inflate input too large");
+    z_stream state = {0};
+    int status = inflateInit2(&state, get_window_bits(magic & 0xff, 15));
+    if (status != Z_OK) {
         return tjs_throw_plain_error(ctx, "Failed to initialize decompression");
     }
-    
-    /* Decompress with automatic buffer growth */
-    while (1) {
-        ret = inflate(&strm, Z_NO_FLUSH);
-        
-        if (ret == Z_STREAM_END) {
-            break;
-        }
-        
-        if (ret != Z_OK && ret != Z_BUF_ERROR) {
-            /* Corrupt input is catchable (an InternalError is not); copy
-             * strm.msg before inflateEnd frees the state that owns it. */
-            char msg[96];
-            snprintf(msg, sizeof(msg), "%s", strm.msg ? strm.msg : "zlib error");
-            inflateEnd(&strm);
-            js_free(ctx, out);
-            if (ret == Z_STREAM_ERROR || ret == Z_MEM_ERROR)
-                return tjs_throw_plain_error(ctx, "Decompression failed");
-            return JS_ThrowTypeError(ctx, "Decompression failed: %s", msg);
-        }
-
-        if (strm.avail_out == 0) {
-            /* Need more output space */
-            /* Limit max decompressed size to prevent decompression bombs (256MB) */
-            if (out_size > 256 * 1024 * 1024) {
-                inflateEnd(&strm);
-                js_free(ctx, out);
-                return JS_ThrowRangeError(ctx, "Decompressed output exceeds maximum size (256MB)");
-            }
-            size_t new_size = out_size * 2;
-            if (new_size < out_size) {  /* size_t overflow guard */
-                inflateEnd(&strm);
-                js_free(ctx, out);
-                return tjs_throw_plain_error(ctx, "Decompressed output too large");
-            }
-            uint8_t* new_out = js_realloc(ctx, out, new_size);
-            if (!new_out) {
-                inflateEnd(&strm);
-                js_free(ctx, out);
-                return JS_EXCEPTION;
-            }
-            out = new_out;
-            strm.next_out = out + out_size;
-            strm.avail_out = out_size;
-            out_size = new_size;
-        } else {
-            /* Z_BUF_ERROR with room = input truncated before Z_STREAM_END. */
-            inflateEnd(&strm);
-            js_free(ctx, out);
-            return JS_ThrowTypeError(ctx, "Unexpected end of compressed data");
-        }
-    }
-
-    inflateEnd(&strm);
-    
-    size_t out_len = strm.total_out;
-    if (out_len == 0) {
-        js_free(ctx, out);
-        return tjs_zlib_empty_buffer(ctx);
-    }
-    uint8_t* out_copy = js_malloc(ctx, out_len);
-    if (!out_copy) {
-        js_free(ctx, out);
+    TJSZlibInflateResult output;
+    if (tjs_zlib_inflate_output(ctx, &state, data, length, Z_FINISH, limit, NULL, 0, &output) < 0) {
+        inflateEnd(&state);
         return JS_EXCEPTION;
     }
-    memcpy(out_copy, out, out_len);
-    js_free(ctx, out);
-    
-    return TJS_NewUint8Array(ctx, out_copy, out_len);
+    status = output.status;
+    char message[96];
+    snprintf(message, sizeof(message), "%s", state.msg ? state.msg : "zlib error");
+    inflateEnd(&state);
+    if (status != Z_STREAM_END) {
+        js_free(ctx, output.data);
+        if (status == Z_OK || status == Z_BUF_ERROR) return JS_ThrowTypeError(ctx, "Unexpected end of compressed data");
+        if (status == Z_STREAM_ERROR || status == Z_MEM_ERROR) return tjs_throw_plain_error(ctx, "Decompression failed");
+        return JS_ThrowTypeError(ctx, "Decompression failed: %s", message);
+    }
+    return tjs_zlib_output(ctx, output.data, output.length);
 }
 
 /* CRC32 computation */
@@ -466,27 +479,6 @@ static JSValue tjs_zlib_constructor(JSContext* ctx, JSValueConst new_target, int
 fail:
     JS_FreeValue(ctx, object);
     return JS_EXCEPTION;
-}
-
-/* Drop the stream's references to caller/output memory between calls. */
-static void tjs_zlib_detach(z_stream* strm) {
-    strm->next_in = Z_NULL;
-    strm->avail_in = 0;
-    strm->next_out = Z_NULL;
-    strm->avail_out = 0;
-}
-
-static JSValue tjs_zlib_output(JSContext* ctx, uint8_t* data, size_t size) {
-    if (!size) {
-        js_free(ctx, data);
-        return tjs_zlib_empty_buffer(ctx);
-    }
-    uint8_t* result = js_realloc(ctx, data, size);
-    if (!result) {
-        js_free(ctx, data);
-        return JS_EXCEPTION;
-    }
-    return TJS_NewUint8Array(ctx, result, size);
 }
 
 /* Deflate.deflate() - process data */
@@ -676,6 +668,11 @@ static JSValue tjs_inflate_process(JSContext* ctx, JSValueConst this_val, int ar
     if (magic == Z_NO_FLUSH && argc >= 2 && !JS_IsUndefined(argv[1]) && JS_ToInt32(ctx, &flush, argv[1]) < 0) {
         return JS_EXCEPTION;
     }
+    int limit_argument = magic == Z_NO_FLUSH ? 2 : 0;
+    uint64_t requested = ZLIB_OUTPUT_LIMIT;
+    if (argc > limit_argument && !JS_IsUndefined(argv[limit_argument])
+        && JS_ToIndex(ctx, &requested, argv[limit_argument]) < 0) return JS_EXCEPTION;
+    size_t limit = requested > ZLIB_OUTPUT_LIMIT ? ZLIB_OUTPUT_LIMIT : (size_t)requested;
 
     TJSZlibStream* stream = JS_GetOpaque2(ctx, this_val, tjs_inflate_class_id);
     if (!stream) return JS_EXCEPTION;
@@ -690,56 +687,15 @@ static JSValue tjs_inflate_process(JSContext* ctx, JSValueConst this_val, int ar
     }
     
     if (data_len > UINT_MAX) return JS_ThrowRangeError(ctx, "Inflate input too large");
-    const size_t limit = 256U * 1024U * 1024U;
-    size_t capacity = data_len > limit / 4 ? limit : data_len * 4;
-    if (capacity < 4096) capacity = 4096;
-    uint8_t* output = js_malloc(ctx, capacity);
-    if (!output) return JS_EXCEPTION;
-
     z_stream* state = &stream->strm;
-    state->next_in = (Bytef*)data;
-    state->avail_in = (uInt)data_len;
-    state->next_out = output;
-    state->avail_out = (uInt)capacity;
-    int status;
-    while (true) {
-        uLong total_in = state->total_in;
-        uInt available = state->avail_in;
-        status = inflate(state, flush);
-        if (status == Z_NEED_DICT) {
-            state->total_in = total_in + (available - state->avail_in);
-            if (!stream->dictionary_len) break;
-            status = inflateSetDictionary(state, stream->dictionary, stream->dictionary_len);
-            if (status == Z_DATA_ERROR) status = Z_NEED_DICT;
-            if (status != Z_OK) break;
-            status = inflate(state, flush);
-        }
-        if (status != Z_OK && status != Z_BUF_ERROR) break;
-        if (state->avail_out != 0) break;
-        if (capacity == limit) {
-            tjs_zlib_detach(state);
-            js_free(ctx, output);
-            return JS_ThrowRangeError(ctx, "Decompressed output exceeds maximum size (256MB)");
-        }
-        size_t next = capacity > limit / 2 ? limit : capacity * 2;
-        uint8_t* grown = js_realloc(ctx, output, next);
-        if (!grown) {
-            tjs_zlib_detach(state);
-            js_free(ctx, output);
-            return JS_EXCEPTION;
-        }
-        output = grown;
-        state->next_out = output + capacity;
-        state->avail_out = (uInt)(next - capacity);
-        capacity = next;
-    }
-
-    size_t produced = capacity - state->avail_out;
-    tjs_zlib_detach(state);
+    TJSZlibInflateResult output;
+    if (tjs_zlib_inflate_output(ctx, state, data, data_len, flush, limit,
+                               stream->dictionary, stream->dictionary_len, &output) < 0) return JS_EXCEPTION;
+    int status = output.status;
     if (status == Z_STREAM_END) {
         stream->finished = true;
     } else if (flush == Z_FINISH || (status != Z_OK && status != Z_BUF_ERROR)) {
-        js_free(ctx, output);
+        js_free(ctx, output.data);
         if (status == Z_NEED_DICT) {
             return tjs_zlib_error(ctx, status, "Z_NEED_DICT", stream->dictionary_len ? "Bad dictionary" : "Missing dictionary");
         }
@@ -747,7 +703,7 @@ static JSValue tjs_inflate_process(JSContext* ctx, JSValueConst this_val, int ar
         if (status == Z_STREAM_ERROR) return tjs_zlib_error(ctx, status, "Z_STREAM_ERROR", "Inflate failed");
         return JS_ThrowTypeError(ctx, "Inflate failed: %s", state->msg ? state->msg : "zlib error");
     }
-    return tjs_zlib_output(ctx, output, produced);
+    return tjs_zlib_output(ctx, output.data, output.length);
 }
 
 static JSValue tjs_inflate_finished(JSContext* ctx, JSValue this_val) {
@@ -759,9 +715,9 @@ static JSValue tjs_inflate_finished(JSContext* ctx, JSValue this_val) {
 }
 
 static const JSCFunctionListEntry tjs_inflate_proto_funcs[] = {
-    JS_CFUNC_MAGIC_DEF("inflate", 2, tjs_inflate_process, Z_NO_FLUSH),
-    JS_CFUNC_MAGIC_DEF("flush", 0, tjs_inflate_process, Z_SYNC_FLUSH),
-    JS_CFUNC_MAGIC_DEF("finish", 0, tjs_inflate_process, Z_FINISH),
+    JS_CFUNC_MAGIC_DEF("inflate", 3, tjs_inflate_process, Z_NO_FLUSH),
+    JS_CFUNC_MAGIC_DEF("flush", 1, tjs_inflate_process, Z_SYNC_FLUSH),
+    JS_CFUNC_MAGIC_DEF("finish", 1, tjs_inflate_process, Z_FINISH),
     JS_CFUNC_MAGIC_DEF("reset", 0, tjs_zlib_reset, STREAM_INFLATE),
     JS_CFUNC_DEF("close", 0, tjs_zlib_close),
     JS_CFUNC_MAGIC_DEF("getTotalIn", 0, tjs_zlib_total, STREAM_INFLATE),
@@ -777,10 +733,10 @@ static const JSCFunctionListEntry tjs_zlib_funcs[] = {
     JS_CFUNC_MAGIC_DEF("deflateRaw", 4, tjs_zlib_compress, METHOD_RAW_DEFLATE),
     
     /* One-shot decompression */
-    JS_CFUNC_MAGIC_DEF("inflate", 1, tjs_zlib_decompress, METHOD_DEFLATE),
-    JS_CFUNC_MAGIC_DEF("gunzip", 1, tjs_zlib_decompress, METHOD_GZIP),
-    JS_CFUNC_MAGIC_DEF("inflateRaw", 1, tjs_zlib_decompress, METHOD_RAW_DEFLATE),
-    JS_CFUNC_MAGIC_DEF("unzip", 1, tjs_zlib_decompress, METHOD_UNZIP),
+    JS_CFUNC_MAGIC_DEF("inflate", 2, tjs_zlib_decompress, METHOD_DEFLATE),
+    JS_CFUNC_MAGIC_DEF("gunzip", 2, tjs_zlib_decompress, METHOD_GZIP),
+    JS_CFUNC_MAGIC_DEF("inflateRaw", 2, tjs_zlib_decompress, METHOD_RAW_DEFLATE),
+    JS_CFUNC_MAGIC_DEF("unzip", 2, tjs_zlib_decompress, METHOD_UNZIP),
 
     /* Checksums */
     JS_CFUNC_DEF("crc32", 2, tjs_zlib_crc32),
