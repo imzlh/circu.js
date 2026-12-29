@@ -29,18 +29,33 @@
 #include <sqlite3.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
+
+#include "sqlite-error-names.h"
 
 #define TJS_SQLITE3_MAX_SAFE_INTEGER INT64_C(9007199254740991)
 
 static JSClassID tjs_sqlite3_class_id;
 
+#ifdef TJS_SQLITE_HAS_SESSION
+typedef struct TJSSqlite3Session TJSSqlite3Session;
+#endif
+
 typedef struct {
     sqlite3 *handle;
     unsigned references;
     unsigned backups;
+    unsigned callbacks;
     bool closed;
+#ifdef TJS_SQLITE_HAS_SESSION
+    TJSSqlite3Session *sessions;
+#endif
 } TJSSqlite3Handle;
+
+#ifdef TJS_SQLITE_HAS_SESSION
+static void tjs_sqlite3_invalidate_sessions(TJSSqlite3Handle *database);
+#endif
 
 static void tjs_sqlite3_release_handle(JSRuntime *rt, TJSSqlite3Handle *h) {
     if (--h->references != 0)
@@ -56,6 +71,9 @@ static void tjs_sqlite3_finalizer(JSRuntime *rt, JSValue val) {
         return;
     }
     h->closed = true;
+#ifdef TJS_SQLITE_HAS_SESSION
+    tjs_sqlite3_invalidate_sessions(h);
+#endif
     tjs_sqlite3_release_handle(rt, h);
 }
 
@@ -219,6 +237,20 @@ static int tjs__sqlite3_reset(TJSSqlite3Stmt *statement) {
     return status;
 }
 
+static JSValue tjs_sqlite3_error_code_name(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 1)
+        return JS_ThrowTypeError(ctx, "errorCodeName(code) requires a result code");
+    if (!JS_IsNumber(argv[0]))
+        return JS_ThrowTypeError(ctx, "result code must be a number");
+    double code;
+    if (JS_ToFloat64(ctx, &code, argv[0]))
+        return JS_EXCEPTION;
+    if (!(code >= 0 && code <= INT_MAX) || code != (int)code)
+        return JS_UNDEFINED;
+    const char *name = tjs_sqlite3_error_name((int)code);
+    return name ? JS_NewString(ctx, name) : JS_UNDEFINED;
+}
+
 JSValue tjs_throw_sqlite3_errno(JSContext *ctx, int err) {
     JSValue obj;
     obj = JS_NewError(ctx);
@@ -232,6 +264,21 @@ JSValue tjs_throw_sqlite3_errno(JSContext *ctx, int err) {
         obj = JS_NULL;
     }
     return JS_Throw(ctx, obj);
+}
+
+static JSValue tjs_sqlite3_error_code_name(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "errorCodeName(errno) requires a result code");
+    }
+    int result_code;
+    if (JS_ToInt32(ctx, &result_code, argv[0])) {
+        return JS_EXCEPTION;
+    }
+    switch (result_code) {
+#include "sqlite3-error-names.inc"
+        default:
+            return JS_UNDEFINED;
+    }
 }
 
 /**
@@ -356,6 +403,17 @@ static JSValue tjs_sqlite3_close(JSContext *ctx, JSValue this_val, int argc, JSV
     if (!h->handle || h->closed) {
         return JS_UNDEFINED;
     }
+    if (h->callbacks != 0) {
+        JSValue error = JS_NewError(ctx);
+        if (JS_IsException(error))
+            return error;
+        JS_DefinePropertyValueStr(ctx, error, "message", JS_NewString(ctx, "database cannot be closed while in a callback"), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValueStr(ctx, error, "code", JS_NewString(ctx, "ERR_INVALID_STATE"), JS_PROP_C_W_E);
+        return JS_Throw(ctx, error);
+    }
+#ifdef TJS_SQLITE_HAS_SESSION
+    tjs_sqlite3_invalidate_sessions(h);
+#endif
     if (h->backups != 0) {
         h->closed = true;
         return JS_UNDEFINED;
@@ -1261,6 +1319,215 @@ static JSValue tjs_sqlite3_create_aggregate(JSContext *ctx, JSValue this_val, in
 /* backupTo(destPath [, sourceName [, destName]]) — online copy via sqlite3_backup_*
  * Returns total page count of the completed backup (Node backup() result shape).
  */
+#ifdef TJS_SQLITE_HAS_SESSION
+static JSClassID tjs_sqlite3_session_class_id;
+
+struct TJSSqlite3Session {
+    sqlite3_session *handle;
+    TJSSqlite3Handle *database;
+    TJSSqlite3Session *previous;
+    TJSSqlite3Session *next;
+    JSValue owner;
+};
+
+static void tjs_sqlite3_invalidate_sessions(TJSSqlite3Handle *database) {
+    for (TJSSqlite3Session *session = database->sessions; session; session = session->next) {
+        if (session->handle) {
+            sqlite3session_delete(session->handle);
+            session->handle = NULL;
+        }
+    }
+}
+
+static void tjs_sqlite3_session_release(JSRuntime *rt, TJSSqlite3Session *session) {
+    if (session->handle) {
+        sqlite3session_delete(session->handle);
+        session->handle = NULL;
+    }
+    if (session->database) {
+        TJSSqlite3Handle *database = session->database;
+        if (session->previous) session->previous->next = session->next;
+        else database->sessions = session->next;
+        if (session->next) session->next->previous = session->previous;
+        session->database = NULL;
+        session->previous = NULL;
+        session->next = NULL;
+        tjs_sqlite3_release_handle(rt, database);
+    }
+    JSValue owner = session->owner;
+    session->owner = JS_UNDEFINED;
+    JS_FreeValueRT(rt, owner);
+}
+
+static void tjs_sqlite3_session_finalizer(JSRuntime *rt, JSValue value) {
+    TJSSqlite3Session *session = JS_GetOpaque(value, tjs_sqlite3_session_class_id);
+    if (!session)
+        return;
+    tjs_sqlite3_session_release(rt, session);
+    js_free_rt(rt, session);
+}
+
+static void tjs_sqlite3_session_mark(JSRuntime *rt, JSValue value, JS_MarkFunc *mark) {
+    TJSSqlite3Session *session = JS_GetOpaque(value, tjs_sqlite3_session_class_id);
+    if (session) JS_MarkValue(rt, session->owner, mark);
+}
+
+static JSClassDef tjs_sqlite3_session_class = {
+    "SQLiteSession",
+    .finalizer = tjs_sqlite3_session_finalizer,
+    .gc_mark = tjs_sqlite3_session_mark,
+};
+
+static JSValue tjs_sqlite3_create_session(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Handle *database = tjs_sqlite3_get_open(ctx, this_val);
+    if (!database) return JS_EXCEPTION;
+    const char *table = NULL;
+    const char *schema = NULL;
+    if (argc > 0 && !JS_IsUndefined(argv[0])) {
+        table = JS_ToCString(ctx, argv[0]);
+        if (!table) return JS_EXCEPTION;
+    }
+    if (argc > 1 && !JS_IsUndefined(argv[1])) {
+        schema = JS_ToCString(ctx, argv[1]);
+        if (!schema) {
+            if (table) JS_FreeCString(ctx, table);
+            return JS_EXCEPTION;
+        }
+    }
+    database = tjs_sqlite3_get_open(ctx, this_val);
+    if (!database) {
+        if (table) JS_FreeCString(ctx, table);
+        if (schema) JS_FreeCString(ctx, schema);
+        return JS_EXCEPTION;
+    }
+    sqlite3_session *handle = NULL;
+    int status = sqlite3session_create(database->handle, schema ? schema : "main", &handle);
+    if (status == SQLITE_OK) status = sqlite3session_attach(handle, table);
+    if (table) JS_FreeCString(ctx, table);
+    if (schema) JS_FreeCString(ctx, schema);
+    if (status != SQLITE_OK) {
+        if (handle) sqlite3session_delete(handle);
+        return tjs__sqlite3_error(ctx, database->handle, status, -1);
+    }
+    JSValue object = JS_NewObjectClass(ctx, tjs_sqlite3_session_class_id);
+    TJSSqlite3Session *session = NULL;
+    if (!JS_IsException(object)) session = js_mallocz(ctx, sizeof(*session));
+    if (!session) {
+        JS_FreeValue(ctx, object);
+        sqlite3session_delete(handle);
+        return JS_EXCEPTION;
+    }
+    session->handle = handle;
+    session->database = database;
+    session->owner = JS_DupValue(ctx, this_val);
+    session->next = database->sessions;
+    if (session->next) session->next->previous = session;
+    database->sessions = session;
+    database->references++;
+    JS_SetOpaque(object, session);
+    return object;
+}
+
+static JSValue tjs_sqlite3_session_export(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int patchset) {
+    TJSSqlite3Session *session = JS_GetOpaque2(ctx, this_val, tjs_sqlite3_session_class_id);
+    if (!session) return JS_EXCEPTION;
+    if (!session->handle) return JS_ThrowTypeError(ctx, "session is not open");
+    int length = 0;
+    void *bytes = NULL;
+    int status = patchset ? sqlite3session_patchset(session->handle, &length, &bytes)
+                          : sqlite3session_changeset(session->handle, &length, &bytes);
+    JSValue result = status == SQLITE_OK ? JS_NewUint8ArrayCopy(ctx, bytes, (size_t)length)
+                                        : tjs__sqlite3_error(ctx, session->database->handle, status, -1);
+    sqlite3_free(bytes);
+    return result;
+}
+
+static JSValue tjs_sqlite3_session_close(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Session *session = JS_GetOpaque2(ctx, this_val, tjs_sqlite3_session_class_id);
+    if (!session) return JS_EXCEPTION;
+    tjs_sqlite3_session_release(JS_GetRuntime(ctx), session);
+    return JS_UNDEFINED;
+}
+
+typedef struct {
+    JSContext *ctx;
+    TJSSqlite3Handle *database;
+    JSValue filter;
+    JSValue conflict;
+    JSValue error;
+    bool failed;
+} TJSSqlite3Apply;
+
+static int tjs_sqlite3_apply_filter(void *opaque, const char *table) {
+    TJSSqlite3Apply *apply = opaque;
+    if (apply->failed) return 0;
+    if (JS_IsUndefined(apply->filter)) return 1;
+    JSValue name = JS_NewString(apply->ctx, table);
+    JSValue result = JS_IsException(name) ? name : JS_Call(apply->ctx, apply->filter, JS_NULL, 1, &name);
+    JS_FreeValue(apply->ctx, name);
+    if (JS_IsException(result)) {
+        apply->error = JS_GetException(apply->ctx);
+        apply->failed = true;
+        return 0;
+    }
+    int include = JS_ToBool(apply->ctx, result);
+    JS_FreeValue(apply->ctx, result);
+    return include;
+}
+
+static int tjs_sqlite3_apply_conflict(void *opaque, int reason, sqlite3_changeset_iter *iterator) {
+    TJSSqlite3Apply *apply = opaque;
+    if (apply->failed || JS_IsUndefined(apply->conflict)) return SQLITE_CHANGESET_ABORT;
+    JSValue argument = JS_NewInt32(apply->ctx, reason);
+    JSValue result = JS_Call(apply->ctx, apply->conflict, JS_NULL, 1, &argument);
+    if (JS_IsException(result)) {
+        apply->error = JS_GetException(apply->ctx);
+        apply->failed = true;
+        return SQLITE_CHANGESET_ABORT;
+    }
+    int decision = -1;
+    if (JS_IsNumber(result)) {
+        double number;
+        if (!JS_ToFloat64(apply->ctx, &number, result) && (number == 0 || number == 1 || number == 2) && !signbit(number))
+            decision = (int)number;
+    }
+    JS_FreeValue(apply->ctx, result);
+    return decision;
+}
+
+static JSValue tjs_sqlite3_apply_changeset(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Handle *database = tjs_sqlite3_get_open(ctx, this_val);
+    if (!database) return JS_EXCEPTION;
+    if (argc < 1 || JS_GetTypedArrayType(argv[0]) != JS_TYPED_ARRAY_UINT8)
+        return JS_ThrowTypeError(ctx, "changeset must be a Uint8Array");
+    JSValue filter = argc > 1 ? argv[1] : JS_UNDEFINED;
+    JSValue conflict = argc > 2 ? argv[2] : JS_UNDEFINED;
+    if ((!JS_IsUndefined(filter) && !JS_IsFunction(ctx, filter))
+        || (!JS_IsUndefined(conflict) && !JS_IsFunction(ctx, conflict)))
+        return JS_ThrowTypeError(ctx, "changeset callbacks must be functions");
+    size_t length = 0;
+    const uint8_t *input = JS_GetUint8Array(ctx, &length, argv[0]);
+    if (!input && JS_HasException(ctx)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_TRUE;
+    }
+    if (length > INT_MAX) return JS_ThrowRangeError(ctx, "changeset is too large");
+    uint8_t *bytes = js_malloc(ctx, length ? length : 1);
+    if (!bytes) return JS_EXCEPTION;
+    if (length) memcpy(bytes, input, length);
+    TJS_CAPABILITY_REVALIDATE(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_READ | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "sqlite3.applyChangeset", NULL), js_free(ctx, bytes), do { database = tjs_sqlite3_get_open(ctx, this_val); if (!database) { js_free(ctx, bytes); return JS_EXCEPTION; } } while (0));
+    TJSSqlite3Apply apply = { ctx, database, filter, conflict, JS_UNDEFINED, false };
+    database->callbacks++;
+    int status = sqlite3changeset_apply(database->handle, (int)length, bytes, tjs_sqlite3_apply_filter, tjs_sqlite3_apply_conflict, &apply);
+    database->callbacks--;
+    js_free(ctx, bytes);
+    if (apply.failed) return JS_Throw(ctx, apply.error);
+    if (status == SQLITE_ABORT) return JS_FALSE;
+    if (status != SQLITE_OK) return tjs__sqlite3_error(ctx, database->handle, status, -1);
+    return JS_TRUE;
+}
+#endif
+
 static JSValue tjs_sqlite3_backup_start(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int incremental) {
     TJSSqlite3Handle *h = tjs_sqlite3_get_open(ctx, this_val);
     if (!h)
@@ -2258,6 +2525,10 @@ static const JSCFunctionListEntry tjs_sqlite3_proto_funcs[] = {
     TJS_CFUNC_DEF("busyTimeout", 1, tjs_sqlite3_busy_timeout),
     TJS_CFUNC_DEF("createFunction", 4, tjs_sqlite3_create_function),
     TJS_CFUNC_DEF("createAggregate", 4, tjs_sqlite3_create_aggregate),
+#ifdef TJS_SQLITE_HAS_SESSION
+    TJS_CFUNC_DEF("createSession", 2, tjs_sqlite3_create_session),
+    TJS_CFUNC_DEF("applyChangeset", 3, tjs_sqlite3_apply_changeset),
+#endif
     TJS_CFUNC_MAGIC_DEF("backupTo", 3, tjs_sqlite3_backup_start, 0),
     TJS_CFUNC_MAGIC_DEF("createBackup", 3, tjs_sqlite3_backup_start, 1),
 };
@@ -2266,6 +2537,14 @@ static const JSCFunctionListEntry tjs_sqlite3_backup_proto_funcs[] = {
     TJS_CFUNC_DEF("step", 1, tjs_sqlite3_backup_step),
     TJS_CFUNC_DEF("finish", 0, tjs_sqlite3_backup_finish),
 };
+
+#ifdef TJS_SQLITE_HAS_SESSION
+static const JSCFunctionListEntry tjs_sqlite3_session_proto_funcs[] = {
+    TJS_CFUNC_MAGIC_DEF("changeset", 0, tjs_sqlite3_session_export, 0),
+    TJS_CFUNC_MAGIC_DEF("patchset", 0, tjs_sqlite3_session_export, 1),
+    TJS_CFUNC_DEF("close", 0, tjs_sqlite3_session_close),
+};
+#endif
 
 static const JSCFunctionListEntry tjs_sqlite3_stmt_proto_funcs[] = {
     TJS_CFUNC_DEF("finalize", 0, tjs_sqlite3_stmt_finalize),
@@ -2289,6 +2568,8 @@ static const JSCFunctionListEntry tjs_sqlite3_stmt_proto_funcs[] = {
 
 static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("open", 2, tjs_sqlite3_open),
+    TJS_CFUNC_DEF("errorCodeName", 1, tjs_sqlite3_error_code_name),
+    TJS_CFUNC_DEF("errorCodeName", 1, tjs_sqlite3_error_code_name),
     TJS_CONST2("O_CREATE", SQLITE_OPEN_CREATE),
     TJS_CONST2("O_READONLY", SQLITE_OPEN_READONLY),
     TJS_CONST2("O_READWRITE", SQLITE_OPEN_READWRITE),
@@ -2332,6 +2613,21 @@ void tjs__mod_sqlite3_init(JSContext *ctx, JSValue ns) {
     JSValue backup_proto = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, backup_proto, tjs_sqlite3_backup_proto_funcs, countof(tjs_sqlite3_backup_proto_funcs));
     JS_SetClassProto(ctx, tjs_sqlite3_backup_class_id, backup_proto);
+
+#ifdef TJS_SQLITE_HAS_SESSION
+    if (JS_NewClassID(rt, &tjs_sqlite3_session_class_id) == JS_INVALID_CLASS_ID) {
+        JS_ThrowInternalError(ctx, "failed to allocate SQLite session class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(rt, tjs_sqlite3_session_class_id) &&
+        JS_NewClass(rt, tjs_sqlite3_session_class_id, &tjs_sqlite3_session_class) < 0) {
+        JS_ThrowInternalError(ctx, "failed to register SQLite session class");
+        return;
+    }
+    JSValue session_proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, session_proto, tjs_sqlite3_session_proto_funcs, countof(tjs_sqlite3_session_proto_funcs));
+    JS_SetClassProto(ctx, tjs_sqlite3_session_class_id, session_proto);
+#endif
 
     /* Statement object */
     if (JS_NewClassID(rt, &tjs_sqlite3_stmt_class_id) == JS_INVALID_CLASS_ID) {

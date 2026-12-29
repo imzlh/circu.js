@@ -121,11 +121,19 @@ declare namespace CModuleSQLite3 {
          */
         backupTo(destPath: string, sourceName?: string, destName?: string): number;
         createBackup(destPath: string, sourceName?: string, destName?: string): Sqlite3Backup;
+        createSession?(table?: string, schema?: string): Sqlite3Session;
+        applyChangeset?(changeset: Uint8Array, filter?: (table: string) => unknown, onConflict?: (reason: number) => number): boolean;
     }
 
     export interface Sqlite3Backup {
         step(pages?: number): { done: boolean; busy: boolean; totalPages: number; remainingPages: number };
         finish(): void;
+    }
+
+    export interface Sqlite3Session {
+        changeset(): Uint8Array;
+        patchset(): Uint8Array;
+        close(): void;
     }
 
     /**
@@ -227,6 +235,8 @@ declare namespace CModuleSQLite3 {
      * @returns A database connection handle
      */
     export function open(filename: string, flags: number): Sqlite3Handle;
+    export function errorCodeName(errno: number): string | undefined;
+    export function errorCodeName(code: number): string | undefined;
 
     /**
      * Open flags

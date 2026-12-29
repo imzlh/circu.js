@@ -166,6 +166,10 @@ else()
     set(CJS_SQLITE3_LINK sqlite3)
 endif()
 
+include(cmake/GenerateSQLiteErrorNames.cmake)
+cjs_generate_sqlite_error_names("${SQLite3_INCLUDE_DIR}/sqlite3.h"
+    "${CMAKE_CURRENT_BINARY_DIR}/sqlite3-error-names.inc")
+
 include(CheckCSourceCompiles)
 
 set(CMAKE_REQUIRED_INCLUDES ${SQLite3_INCLUDE_DIRS})
@@ -207,6 +211,25 @@ check_c_source_compiles("
         return sink[0] && sink[1] && sink[2] ? 0 : 1;
     }
 " SQLITE_HAS_COLUMN_METADATA)
+option(CJS_WITH_SQLITE_SESSION "Enable SQLite sessions when supported by the linked library" ON)
+if(CJS_WITH_SQLITE_SESSION)
+    check_c_source_compiles("
+        #define SQLITE_ENABLE_SESSION 1
+        #define SQLITE_ENABLE_PREUPDATE_HOOK 1
+        #include <sqlite3.h>
+        int main(void) {
+            void * volatile sink[7];
+            sink[0] = (void *) &sqlite3session_create;
+            sink[1] = (void *) &sqlite3session_delete;
+            sink[2] = (void *) &sqlite3session_attach;
+            sink[3] = (void *) &sqlite3session_changeset;
+            sink[4] = (void *) &sqlite3session_patchset;
+            sink[5] = (void *) &sqlite3changeset_apply;
+            sink[6] = (void *) &sqlite3_preupdate_hook;
+            return sink[0] && sink[1] && sink[2] && sink[3] && sink[4] && sink[5] && sink[6] ? 0 : 1;
+        }
+    " SQLITE_HAS_SESSION)
+endif()
 set(CMAKE_TRY_COMPILE_TARGET_TYPE "${CJS_SAVED_TRY_COMPILE_TARGET_TYPE}")
 unset(CJS_SAVED_TRY_COMPILE_TARGET_TYPE)
 
@@ -518,6 +541,11 @@ target_compile_definitions(libcjs PRIVATE TJS__PLATFORM="${TJS_PLATFORM}")
 # since enabling extension loading is a security-relevant change, not a fix.)
 if(SQLITE_HAS_COLUMN_METADATA)
     target_compile_definitions(libcjs PRIVATE TJS_SQLITE_HAS_COLUMN_METADATA)
+endif()
+if(CJS_WITH_SQLITE_SESSION AND SQLITE_HAS_SESSION)
+    target_compile_definitions(libcjs PRIVATE TJS_SQLITE_HAS_SESSION SQLITE_ENABLE_SESSION SQLITE_ENABLE_PREUPDATE_HOOK)
+else()
+    message(STATUS "SQLite sessions disabled or unavailable")
 endif()
 target_include_directories(libcjs PUBLIC src)
 target_include_directories(libcjs PRIVATE deps/nodeapi)

@@ -36,6 +36,33 @@ await test('sqlite3 constants', () => {
     assertEquals(typeof sqlite3.O_MEMORY, 'number', 'O_MEMORY should be defined');
 });
 
+await test('sqlite3 errors - symbolic names match native result codes', () => {
+    const database = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+    try {
+        database.exec('CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT UNIQUE); CREATE TABLE strict_item(value INTEGER) STRICT');
+        database.exec("INSERT INTO item VALUES (1, 'first')");
+        for (const [sql, name] of [
+            ['SELECT * FROM absent', 'SQLITE_ERROR'],
+            ["INSERT INTO item VALUES (1, 'second')", 'SQLITE_CONSTRAINT_PRIMARYKEY'],
+            ["INSERT INTO item VALUES (2, 'first')", 'SQLITE_CONSTRAINT_UNIQUE'],
+            ["INSERT INTO strict_item VALUES ('text')", 'SQLITE_CONSTRAINT_DATATYPE'],
+        ]) {
+            let failure;
+            try { database.exec(sql); } catch (error) { failure = error; }
+            assert(failure instanceof Error);
+            assertEquals(sqlite3.errorCodeName(failure.errno), name);
+            assertEquals(failure.code, undefined);
+        }
+        assertEquals(sqlite3.errorCodeName(0), 'SQLITE_OK');
+        for (const code of [-1, 999999, 2 ** 32, 1.5, NaN, Infinity]) {
+            assertEquals(sqlite3.errorCodeName(code), undefined);
+        }
+        assertThrows(() => sqlite3.errorCodeName(), 'requires a result code');
+    } finally {
+        database.close();
+    }
+});
+
 await test('sqlite3.filename - live schema paths survive cwd changes and detach', () => {
     const directory = `${os.tmpDir}/cno-sqlite-filename-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const originalCwd = os.cwd;
@@ -223,6 +250,65 @@ await test('sqlite3.createBackup - incremental ownership survives source closure
         fs.rmdir(directory);
     }
 });
+
+const sessionProbe = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+const sessionsAvailable = typeof sessionProbe.createSession === 'function';
+sessionProbe.close();
+if (sessionsAvailable) {
+    await test('sqlite3 sessions - snapshots, callback ownership and close invalidation', () => {
+        const flags = sqlite3.O_CREATE | sqlite3.O_READWRITE;
+        const source = sqlite3.open(':memory:', flags);
+        const target = sqlite3.open(':memory:', flags);
+        let session;
+        try {
+            source.exec('CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT)');
+            target.exec('CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT)');
+            session = source.createSession();
+            source.exec("INSERT INTO item VALUES (1, 'first')");
+            const bytes = session.changeset();
+            assert(bytes.length > 0);
+            assert(session.patchset().length > 0);
+            assertEquals(target.applyChangeset(bytes, function(name) {
+                assertEquals(this, null);
+                assertEquals(name, 'item');
+                bytes.fill(0);
+                return true;
+            }), true);
+            const snapshot = session.changeset();
+            assertEquals(target.applyChangeset(snapshot), false);
+            assertEquals(target.applyChangeset(snapshot, undefined, () => 0), true);
+            const marker = { failed: true };
+            let caught;
+            try { target.applyChangeset(snapshot, undefined, () => { throw marker; }); }
+            catch (error) { caught = error; }
+            assertEquals(caught, marker);
+            assertEquals(target.applyChangeset(snapshot, undefined, () => {
+                assertThrows(() => target.close(), 'cannot be closed');
+                return 0;
+            }), true);
+            source.close();
+            assertThrows(() => session.changeset(), 'session is not open');
+            session.close();
+            session.close();
+        } finally {
+            session?.close();
+            target.close();
+            source.close();
+        }
+        for (let index = 0; index < 8; index++) {
+            (() => {
+                const owner = sqlite3.open(':memory:', flags);
+                owner.exec('CREATE TABLE item(id PRIMARY KEY)');
+                const orphan = owner.createSession();
+                owner.session = orphan;
+                orphan.self = orphan;
+                owner.exec('INSERT INTO item VALUES (1)');
+                if (index % 2 === 0) owner.close();
+            })();
+            import.meta.use('engine').gc.run();
+        }
+    });
+}
 
 // ========== SQL Execution ==========
 await test('sqlite3.exec - basic SQL execution', () => {
