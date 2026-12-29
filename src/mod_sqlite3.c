@@ -445,6 +445,34 @@ static JSValue tjs_sqlite3_in_transaction(JSContext *ctx, JSValue this_val, int 
     return JS_NewBool(ctx, sqlite3_get_autocommit(h->handle) == 0);
 }
 
+static JSValue tjs_sqlite3_filename(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Handle *database = tjs_sqlite3_get_open(ctx, this_val);
+    if (!database) {
+        return JS_EXCEPTION;
+    }
+
+    const char *schema = "main";
+    bool owned_schema = argc > 0 && !JS_IsUndefined(argv[0]);
+    if (owned_schema) {
+        schema = JS_ToCString(ctx, argv[0]);
+        if (!schema) {
+            return JS_EXCEPTION;
+        }
+        database = tjs_sqlite3_get_open(ctx, this_val);
+        if (!database) {
+            JS_FreeCString(ctx, schema);
+            return JS_EXCEPTION;
+        }
+    }
+
+    const char *filename = sqlite3_db_filename(database->handle, schema);
+    JSValue result = filename && filename[0] ? JS_NewString(ctx, filename) : JS_NULL;
+    if (owned_schema) {
+        JS_FreeCString(ctx, schema);
+    }
+    return result;
+}
+
 static JSValue tjs_sqlite3_changes(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     TJSSqlite3Handle *h = tjs_sqlite3_get_open(ctx, this_val);
 
@@ -2103,6 +2131,7 @@ static const JSCFunctionListEntry tjs_sqlite3_proto_funcs[] = {
     TJS_CFUNC_DEF("executeScript", 2, tjs_sqlite3_execute_script),
     TJS_CFUNC_DEF("prepare", 1, tjs_sqlite3_prepare),
     TJS_CFUNC_DEF("inTransaction", 0, tjs_sqlite3_in_transaction),
+    TJS_CFUNC_DEF("filename", 1, tjs_sqlite3_filename),
     TJS_CFUNC_DEF("changes", 0, tjs_sqlite3_changes),
     TJS_CFUNC_DEF("lastInsertRowid", 1, tjs_sqlite3_last_insert_rowid),
     TJS_CFUNC_DEF("interrupt", 0, tjs_sqlite3_interrupt),

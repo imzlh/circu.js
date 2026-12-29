@@ -1,6 +1,8 @@
 // tests/tests/sqlite3.js - SQLite3 module tests
 
 const sqlite3 = import.meta.use('sqlite3');
+const fs = import.meta.use('fs');
+const os = import.meta.use('os');
 
 function assertThrows(fn, messagePart) {
     let error;
@@ -32,6 +34,62 @@ await test('sqlite3 constants', () => {
     assertEquals(typeof sqlite3.O_READONLY, 'number', 'O_READONLY should be defined');
     assertEquals(typeof sqlite3.O_READWRITE, 'number', 'O_READWRITE should be defined');
     assertEquals(typeof sqlite3.O_MEMORY, 'number', 'O_MEMORY should be defined');
+});
+
+await test('sqlite3.filename - live schema paths survive cwd changes and detach', () => {
+    const directory = `${os.tmpDir}/cno-sqlite-filename-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const originalCwd = os.cwd;
+    let database;
+    fs.mkdir(directory, 0o700);
+    try {
+        os.chdir(directory);
+        database = sqlite3.open('main.db', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+        const attach = database.prepare('ATTACH DATABASE ? AS attached');
+        try {
+            attach.run(['attached.db']);
+        } finally {
+            attach.finalize();
+        }
+        const mainPath = fs.realpath('main.db');
+        const attachedPath = fs.realpath('attached.db');
+        database.exec("ATTACH DATABASE ':memory:' AS memory; CREATE TEMP TABLE item(value)");
+        os.chdir(originalCwd);
+        assertEquals(database.filename(), mainPath);
+        assertEquals(database.filename(undefined), mainPath);
+        assertEquals(database.filename('MAIN'), mainPath);
+        assertEquals(database.filename('attached'), attachedPath);
+        assertEquals(database.filename('memory'), null);
+        assertEquals(database.filename('temp'), null);
+        assertEquals(database.filename('missing'), null);
+        const retainedPath = database.filename('attached');
+        database.exec('DETACH DATABASE attached');
+        assertEquals(database.filename('attached'), null);
+        assertEquals(retainedPath, attachedPath);
+        database.close();
+        assertThrows(() => database.filename(), 'database closed');
+    } finally {
+        os.chdir(originalCwd);
+        database?.close();
+        for (const name of fs.readdir(directory)) {
+            fs.unlink(`${directory}/${name}`);
+        }
+        fs.rmdir(directory);
+    }
+});
+
+await test('sqlite3.filename - schema conversion can close the database', () => {
+    const database = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+    try {
+        assertEquals(database.filename(), null);
+        assertThrows(() => database.filename({
+            toString() {
+                database.close();
+                return 'main';
+            },
+        }), 'database closed');
+    } finally {
+        database.close();
+    }
 });
 
 // ========== SQL Execution ==========

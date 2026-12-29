@@ -53,6 +53,7 @@ declare namespace CModuleSQLite3 {
          * @returns True if a transaction is active
          */
         inTransaction(): boolean;
+        filename(schema?: string): string | null;
 
         /**
          * Number of rows changed by the most recent INSERT, UPDATE, or DELETE.
