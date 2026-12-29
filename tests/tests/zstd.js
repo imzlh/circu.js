@@ -1,0 +1,66 @@
+const algorithm = import.meta.use('algorithm');
+const engine = import.meta.use('engine');
+const zstd = import.meta.use('zstd');
+
+function expectFailure(operation, expected) {
+    let failure;
+    try {
+        operation();
+    } catch (error) {
+        failure = error;
+    }
+    assertEquals(failure?.code ?? failure?.name, expected);
+}
+
+if (zstd) {
+    await test('Zstd keeps queued input alive and bounds output across resumes', async () => {
+        const original = engine.encodeString('test payload '.repeat(10000));
+        const source = original.slice();
+        const encoder = zstd.createCompress(new Int32Array([201, 1]), undefined, source.length);
+        const pending = encoder.processAsync(source, 2);
+        source.fill(0);
+        expectFailure(() => encoder.reset(), 'TypeError');
+        expectFailure(() => encoder.process(source, 2), 'TypeError');
+        encoder.close();
+        encoder.close();
+        const packed = await pending;
+        assertEquals(encoder.getTotalIn(), original.length);
+        expectFailure(() => encoder.process(source, 2), 'TypeError');
+        const decoder = zstd.createDecompress();
+        const parts = [decoder.process(packed, 2, undefined, 4096)];
+        assert(decoder.hasPending);
+        expectFailure(() => decoder.process(packed, 2), 'TypeError');
+        expectFailure(() => decoder.process(undefined, 0), 'TypeError');
+        const size = packed.length;
+        packed.fill(0);
+        while (decoder.hasPending) {
+            assert(parts.length <= Math.ceil(original.length / 4096));
+            parts.push(await decoder.processAsync(undefined, 2, undefined, 4096));
+        }
+        assert(parts.every(part => part.length <= 4096));
+        assertEquals(decoder.getTotalIn(), size);
+        assert(algorithm.bytesEqual(algorithm.bytesConcat(parts), original));
+        decoder.close();
+    });
+
+    await test('Zstd requires reset on errors and discards suspended work on reset or close', () => {
+        const input = engine.encodeString('a'.repeat(65536));
+        const encoder = zstd.createCompress(undefined, undefined, input.length);
+        encoder.reset();
+        expectFailure(() => encoder.process(input.subarray(1), 2), 'ERR_ZSTD');
+        expectFailure(() => encoder.process(input, 2), 'TypeError');
+        encoder.reset();
+        const packed = encoder.process(input, 2);
+        encoder.close();
+        const decoder = zstd.createDecompress();
+        expectFailure(() => decoder.process(packed, 2, input.length - 1), 'ERR_ZSTD_OUTPUT_LIMIT');
+        decoder.reset();
+        assertEquals(decoder.process(packed, 2, input.length).length, input.length);
+        assertEquals(decoder.process(packed, 2, undefined, 128).length, 128);
+        decoder.reset();
+        assert(!decoder.hasPending);
+        assertEquals(decoder.process(packed, 2, undefined, 64).length, 64);
+        decoder.close();
+        assert(!decoder.hasPending);
+    });
+}

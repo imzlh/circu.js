@@ -225,16 +225,62 @@ find_package(Iconv REQUIRED)
 find_package(CURL REQUIRED)
 find_package(llhttp)
 
-# Optional Brotli (system libbrotlienc/dec) for one-shot brotliCompress/brotliDecompress
-find_path(BROTLI_INCLUDE_DIR brotli/encode.h)
-find_library(BROTLIENC_LIBRARY NAMES brotlienc)
-find_library(BROTLIDEC_LIBRARY NAMES brotlidec)
-if(BROTLI_INCLUDE_DIR AND BROTLIENC_LIBRARY AND BROTLIDEC_LIBRARY)
-    set(CJS_HAVE_BROTLI ON)
-    message(STATUS "Brotli found: ${BROTLIENC_LIBRARY} ${BROTLIDEC_LIBRARY}")
-else()
-    set(CJS_HAVE_BROTLI OFF)
-    message(STATUS "Brotli not found — brotliCompress/brotliDecompress unavailable")
+include(CMakePushCheckState)
+option(CJS_WITH_ZSTD "Enable native Zstandard compression when available" ON)
+option(CJS_WITH_BROTLI "Enable native Brotli compression when available" ON)
+if(CJS_WITH_ZSTD)
+    find_package(zstd 1.4 CONFIG QUIET)
+    if(TARGET zstd::libzstd_static)
+        set(CJS_ZSTD_LINK zstd::libzstd_static)
+    elseif(TARGET zstd::libzstd_shared)
+        set(CJS_ZSTD_LINK zstd::libzstd_shared)
+    else()
+        find_path(ZSTD_INCLUDE_DIR zstd.h)
+        find_library(ZSTD_LIBRARY NAMES zstd zstd_static)
+        if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+            cmake_push_check_state(RESET)
+            set(CMAKE_REQUIRED_INCLUDES "${ZSTD_INCLUDE_DIR}")
+            set(CMAKE_REQUIRED_LIBRARIES "${ZSTD_LIBRARY}")
+            check_c_source_compiles("
+                #include <zstd.h>
+                #include <zstd_errors.h>
+                #if ZSTD_VERSION_NUMBER < 10400
+                #error Zstandard 1.4.0 or newer is required
+                #endif
+                int main(void) { return ZSTD_compressStream2(0, 0, 0, ZSTD_e_end) != 0; }
+            " ZSTD_HAS_STREAM_API)
+            cmake_pop_check_state()
+            if(ZSTD_HAS_STREAM_API)
+                set(CJS_ZSTD_LINK "${ZSTD_LIBRARY}")
+            endif()
+        endif()
+    endif()
+endif()
+
+set(CJS_HAVE_BROTLI OFF)
+if(CJS_WITH_BROTLI)
+    find_path(BROTLI_INCLUDE_DIR brotli/encode.h)
+    find_library(BROTLIENC_LIBRARY NAMES brotlienc brotlienc-static)
+    find_library(BROTLIDEC_LIBRARY NAMES brotlidec brotlidec-static)
+    find_library(BROTLICOMMON_LIBRARY NAMES brotlicommon brotlicommon-static)
+    if(BROTLI_INCLUDE_DIR AND BROTLIENC_LIBRARY AND BROTLIDEC_LIBRARY)
+        set(CJS_BROTLI_LIBRARIES ${BROTLIENC_LIBRARY} ${BROTLIDEC_LIBRARY})
+        if(BROTLICOMMON_LIBRARY)
+            list(APPEND CJS_BROTLI_LIBRARIES ${BROTLICOMMON_LIBRARY})
+        endif()
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_INCLUDES "${BROTLI_INCLUDE_DIR}")
+        set(CMAKE_REQUIRED_LIBRARIES ${CJS_BROTLI_LIBRARIES})
+        check_c_source_compiles("
+            #include <brotli/encode.h>
+            #include <brotli/decode.h>
+            int main(void) {
+                return BrotliEncoderVersion() != BrotliDecoderVersion() || BROTLI_LARGE_MAX_WINDOW_BITS < 24;
+            }
+        " BROTLI_HAS_STREAM_API)
+        cmake_pop_check_state()
+        set(CJS_HAVE_BROTLI ${BROTLI_HAS_STREAM_API})
+    endif()
 endif()
 
 if(EXPAT_FOUND)
@@ -311,7 +357,6 @@ add_library(libcjs STATIC
     src/mod_streams.c
     src/mod_udp.c
     src/mod_zlib.c
-    src/mod_brotli.c
     src/mod_ssl.c
     src/mod_xml.c
     src/mod_crypto.c
@@ -483,9 +528,24 @@ endif()
 target_link_libraries(libcjs PRIVATE qjs uv_a OpenSSL::SSL OpenSSL::Crypto CURL::libcurl ZLIB::ZLIB EXPAT::EXPAT)
 target_include_directories(libcjs BEFORE PRIVATE "${OPENSSL_INCLUDE_DIR}")
 if(CJS_HAVE_BROTLI)
+    message(STATUS "Brotli found: ${CJS_BROTLI_LIBRARIES}")
+    target_sources(libcjs PRIVATE src/mod_brotli.c)
     target_compile_definitions(libcjs PRIVATE CJS_HAVE_BROTLI)
     target_include_directories(libcjs PRIVATE ${BROTLI_INCLUDE_DIR})
-    target_link_libraries(libcjs PRIVATE ${BROTLIENC_LIBRARY} ${BROTLIDEC_LIBRARY})
+    target_link_libraries(libcjs PRIVATE ${CJS_BROTLI_LIBRARIES})
+else()
+    message(STATUS "Native Brotli disabled or unavailable")
+endif()
+if(CJS_ZSTD_LINK)
+    message(STATUS "Zstandard found: ${CJS_ZSTD_LINK}")
+    target_sources(libcjs PRIVATE src/mod_zstd.c)
+    target_compile_definitions(libcjs PRIVATE CJS_HAVE_ZSTD)
+    if(ZSTD_INCLUDE_DIR AND NOT TARGET ${CJS_ZSTD_LINK})
+        target_include_directories(libcjs PRIVATE "${ZSTD_INCLUDE_DIR}")
+    endif()
+    target_link_libraries(libcjs PRIVATE ${CJS_ZSTD_LINK})
+else()
+    message(STATUS "Native Zstandard disabled or unavailable")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(libcjs PRIVATE _FILE_OFFSET_BITS=64)
@@ -620,6 +680,9 @@ if(BUILD_TESTING)
         tests/native/own_property_names_limited.c)
     if(CJS_HAVE_BROTLI)
         target_compile_definitions(class_ids_test PRIVATE CJS_HAVE_BROTLI)
+    endif()
+    if(CJS_ZSTD_LINK)
+        target_compile_definitions(class_ids_test PRIVATE CJS_HAVE_ZSTD)
     endif()
     cjs_add_native_test(evbus_api_test tests/native/evbus_api.c)
     cjs_add_native_test(evaluation_test tests/native/evaluation.c)

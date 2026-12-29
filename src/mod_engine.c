@@ -40,6 +40,9 @@
 #include <openssl/opensslv.h>
 #include <expat.h>
 #include <zlib.h>
+#ifdef CJS_HAVE_ZSTD
+#include <zstd.h>
+#endif
 
 #ifdef CJS_HAVE_BROTLI
 #include <brotli/encode.h>
@@ -2317,6 +2320,9 @@ void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
 #endif
     ;
     JS_DefinePropertyValueStr(ctx, versions, "expat", JS_NewString(ctx, expat_version), JS_PROP_C_W_E);
+#ifdef CJS_HAVE_ZSTD
+    JS_DefinePropertyValueStr(ctx, versions, "zstd", JS_NewString(ctx, ZSTD_versionString()), JS_PROP_C_W_E);
+#endif
 #ifdef CJS_HAVE_BROTLI
     /* Runtime version string, e.g. "1.1.0" */
     uint32_t v = BrotliEncoderVersion();

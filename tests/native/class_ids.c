@@ -32,6 +32,9 @@ static void (*const module_inits[])(JSContext *, JSValue) = {
 #endif
     tjs__mod_xml_init,
     tjs__mod_zlib_init,
+#ifdef CJS_HAVE_ZSTD
+    tjs__mod_zstd_init,
+#endif
 };
 
 enum { CLASS_ID_LIMIT = UINT16_MAX + 1 };

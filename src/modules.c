@@ -89,6 +89,9 @@ static const struct TJSModule tjs_modules[] = {
 	{ "worker", tjs__mod_worker_init, true, true, false },
 	{ "xml", tjs__mod_xml_init, true, true, false },
 	{ "zlib", tjs__mod_zlib_init, true, true, false },
+#ifdef CJS_HAVE_ZSTD
+	{ "zstd", tjs__mod_zstd_init, true, true, false },
+#endif
 	{ "socket", tjs__mod_socket_init, true, true, false },
 #ifdef _WIN32
     { "win32", tjs__mod_win32_init, true, true, false },

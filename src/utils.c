@@ -28,6 +28,7 @@
 #endif
 
 #include "utils.h"
+#include "mem.h"
 
 #include "private.h"
 #include "capability.h"
@@ -474,17 +475,31 @@ static void* tjs__buf_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t siz
     }
 }
 
-JSValue TJS_NewUint8Array(JSContext *ctx, uint8_t *data, size_t size) {
+static void *tjs__buf_realloc_untracked(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
+    if (size) return tjs__realloc(ptr, size);
+    tjs__free(ptr);
+    return NULL;
+}
+
+static JSValue tjs__take_uint8_array(JSContext *ctx, uint8_t *data, size_t size, JSReallocArrayBufferDataFunc *resize) {
     /* JS_NewUint8Array only consumes data once its ArrayBuffer was created.
      * Split the two allocations so this helper consumes data on every path. */
-    JSValue buffer = JS_NewArrayBuffer(ctx, data, size, 0, tjs__buf_realloc, NULL, false);
+    JSValue buffer = JS_NewArrayBuffer(ctx, data, size, 0, resize, NULL, false);
     if (JS_IsException(buffer)) {
-        js_free(ctx, data);
+        resize(JS_GetRuntime(ctx), NULL, data, 0);
         return buffer;
     }
     JSValue array = JS_NewTypedArray(ctx, 1, &buffer, JS_TYPED_ARRAY_UINT8);
     JS_FreeValue(ctx, buffer);
     return array;
+}
+
+JSValue TJS_NewUint8Array(JSContext *ctx, uint8_t *data, size_t size) {
+    return tjs__take_uint8_array(ctx, data, size, tjs__buf_realloc);
+}
+
+JSValue TJS_NewUntrackedUint8Array(JSContext *ctx, uint8_t *data, size_t size) {
+    return tjs__take_uint8_array(ctx, data, size, tjs__buf_realloc_untracked);
 }
 
 bool TJS_IsValidFileTime(double seconds) {

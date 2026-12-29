@@ -36,6 +36,7 @@ interface TjsModules {
 
 interface TJSOptionalModules {
     'brotli': typeof CModuleBrotli,
+    'zstd': typeof CModuleZstd,
     'wasm': typeof CModuleWASM,
     'win32': typeof CModuleWin32,
     'nodeapi': typeof CModuleNodeApi,

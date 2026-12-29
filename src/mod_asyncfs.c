@@ -114,12 +114,6 @@ static int tjs_windows_readfile_fd_check(uv_file fd) {
 
 static JSClassID tjs_file_class_id;
 
-static void* tjs__buf_realloc_untracked(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
-    (void) rt; (void) opaque;
-    if (size == 0) return tjs__free(ptr), NULL;
-    else return tjs__realloc(ptr, size);
-}
-
 static void *tjs__dbuf_realloc(void *opaque, void *ptr, size_t size) {
     (void) opaque;
     return tjs__realloc(ptr, size);
@@ -2861,19 +2855,7 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
         is_reject = true;
         dbuf_free(&fr->dbuf);
     } else {
-        /* JS_NewArrayBuffer takes ownership only after construction succeeds;
-         * keep the DynBuf attached until that handoff is complete. */
-        JSValue buffer = JS_NewArrayBuffer(ctx, fr->dbuf.buf, fr->dbuf.size, 0,
-                                           tjs__buf_realloc_untracked, NULL, false);
-        if (JS_IsException(buffer)) {
-            dbuf_free(&fr->dbuf);
-            arg = JS_EXCEPTION;
-        } else {
-            fr->dbuf.buf = NULL;
-            fr->dbuf.size = fr->dbuf.allocated_size = 0;
-            arg = JS_NewTypedArray(ctx, 1, &buffer, JS_TYPED_ARRAY_UINT8);
-            JS_FreeValue(ctx, buffer);
-        }
+        arg = TJS_NewUntrackedUint8Array(ctx, fr->dbuf.buf, fr->dbuf.size);
         if (JS_IsException(arg)) {
             arg = JS_GetException(ctx);
             is_reject = true;

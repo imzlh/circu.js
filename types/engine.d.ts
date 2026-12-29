@@ -167,6 +167,7 @@ declare namespace CModuleEngine {
         sqlite3: string;
         /** zlib version */
         zlib: string;
+        zstd?: string;
         /** OpenSSL version */
         openssl: string;
         /** libcurl version */
@@ -180,7 +181,7 @@ declare namespace CModuleEngine {
         wasm3?: string;
         /** If compiled with mimalloc (number) */
         mimalloc?: number;
-        /** If compiled with brotil */
+        /** If compiled with Brotli */
         brotli?: string;
 
         /** Core circu.js version */

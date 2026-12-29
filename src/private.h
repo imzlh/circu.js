@@ -196,6 +196,7 @@ struct TJSRuntime {
         int pause_depth; // stack depth captured at the most recent pause site
         DebugControlBlock *channel;  // owned ref (decref on stop)
     } debug;
+    struct list_head zstd_requests;
 };
 
 struct TJSApp {
@@ -337,6 +338,12 @@ void tjs__mod_wasm_init(JSContext *ctx, JSValue ns);
 
 #ifdef CJS_HAVE_BROTLI
 void tjs__mod_brotli_init(JSContext* ctx, JSValue ns);
+#endif
+
+#ifdef CJS_HAVE_ZSTD
+void tjs__mod_zstd_init(JSContext *ctx, JSValue ns);
+void tjs__mod_zstd_cleanup_runtime(TJSRuntime *runtime);
+void tjs__mod_zstd_drain_runtime(TJSRuntime *runtime);
 #endif
 
 #ifdef _WIN32
