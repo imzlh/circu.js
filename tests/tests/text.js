@@ -1,6 +1,7 @@
 // tests/tests/text.js - Text encoding/decoding module tests
 
 const text = import.meta.use('text');
+const engine = import.meta.use('engine');
 
 // ========== TextEncoder ==========
 await test('text.Encoder - basic construction', () => {
@@ -71,6 +72,42 @@ await test('text.Encoder.encodeInto ASCII counts UTF-16 units and leaves a small
     assertEquals(output[0], 42, 'A literal asterisk is preserved');
     assertEquals(output[1], 63, 'An unrepresentable scalar becomes a question mark');
     assertEquals(output[2], 0xff, 'Output beyond the destination remains unchanged');
+});
+
+await test('text.Encoder GBK preserves complete characters and input offsets across views', () => {
+    const encoder = new text.Encoder('gBk');
+    const source = 'A😀你好\ud800';
+    const output = new Uint8Array(9).fill(0xff);
+    const first = encoder.encodeInto(source, output.subarray(1, 4));
+    assertEquals(first.read, 3);
+    assertEquals(first.written, 2);
+    assertEquals(output[3], 0xff);
+    const second = encoder.encodeInto(source.slice(first.read), output.subarray(3, 8));
+    assertEquals(second.read, 3);
+    assertEquals(second.written, 5);
+    assertEquals(Array.from(output).join(','), '255,65,63,196,227,186,195,63,255');
+    assertEquals(Array.from(new text.Encoder('CP936').encode(source)).join(','), '65,63,196,227,186,195,63');
+});
+
+await test('text.Encoder preserves CP936 Euro mappings and GBK code point boundaries', () => {
+    const encoder = new text.Encoder('ms936');
+    assertEquals(Array.from(encoder.encode('€')).join(','), '128');
+    assertEquals(Array.from(text.convert('UTF-8', 'windows-936', engine.encodeString('€'))).join(','),
+        '128');
+    assertEquals(Array.from(text.convert('UTF-8', 'GBK', engine.encodeString('A😀你好'))).join(','),
+        '65,63,196,227,186,195');
+
+    const output = new Uint8Array([0xff, 0xff, 0xff]);
+    const empty = encoder.encodeInto('你', output.subarray(1, 2));
+    assertEquals(empty.read, 0);
+    assertEquals(empty.written, 0);
+    assertEquals(output[1], 0xff);
+
+    const partial = encoder.encodeInto('你好', output.subarray(1, 3));
+    assertEquals(partial.read, 1);
+    assertEquals(partial.written, 2);
+    assertEquals(output[0], 0xff);
+    assertEquals(Array.from(output).join(','), '255,196,227');
 });
 
 await test('text.Encoder.encodeInto - encode into existing buffer', () => {
@@ -171,13 +208,10 @@ await test('text.Decoder - BOM handling', () => {
 
 await test('text.Decoder - ignoreBOM option', () => {
     const decoder = new text.Decoder('utf-8', { ignoreBOM: true });
-    // UTF-8 BOM + "hello"
     const withBOM = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x65, 0x6c, 0x6c, 0x6f]);
-    const decoded = decoder.decode(withBOM);
-    
-    console.log(decoded)
-    assert(decoded == 'hello', 'Should ignore BOM with ignoreBOM option')
-    // assertEquals(decoded, 'hello', 'Should decode with ignoreBOM option');
+    assertEquals(decoder.decode(withBOM), '\ufeffhello');
+    assertEquals(decoder.decode(withBOM.subarray(0, 2), { stream: true }), '');
+    assertEquals(decoder.decode(withBOM.subarray(2)), '\ufeffhello');
 });
 
 await test('text.Decoder.decode - different encodings', () => {

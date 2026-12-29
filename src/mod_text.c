@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <zlib.h>
 
 #ifdef _WIN32
 #include <ctype.h>
@@ -63,10 +64,17 @@ typedef struct {
 } decoder_t;
 
 /* TextEncoder instance state; https://encoding.spec.whatwg.org/#textencoder */
+typedef enum {
+    ENCODE_ICONV,
+    ENCODE_ICONV_GBK,
+    ENCODE_UTF8,
+    ENCODE_ASCII,
+    ENCODE_GBK,
+} encoder_kind_t;
+
 typedef struct {
     iconv_t cd;
-    bool is_utf8;   /* true when output encoding is plain UTF-8 */
-    bool is_ascii;
+    encoder_kind_t kind;
 } encoder_t;
 
 /* Class IDs for QuickJS finalizers */
@@ -168,7 +176,27 @@ static const char *normalize_encoding_name(const char *enc) {
         return "ISO-8859-1";
     if (strcasecmp(enc, "us-ascii") == 0 || strcasecmp(enc, "ascii") == 0)
         return "ASCII";
+    if (strcasecmp(enc, "gbk") == 0 || strcasecmp(enc, "x-gbk") == 0)
+        return "GBK";
+    if (strcasecmp(enc, "cp936") == 0 || strcasecmp(enc, "ms936") == 0 ||
+        strcasecmp(enc, "windows-936") == 0)
+        return "CP936";
     return enc;
+}
+
+static bool encoding_is_gbk(const char *enc) {
+    return enc && (strcasecmp(enc, "GBK") == 0 || strcasecmp(enc, "CP936") == 0);
+}
+
+static bool encoding_is_cp936(const char *enc) {
+    return enc && strcasecmp(enc, "CP936") == 0;
+}
+
+static iconv_t open_iconv(const char *to, const char *from) {
+    iconv_t cd = iconv_open(to, from);
+    if (cd == (iconv_t)-1 && encoding_is_cp936(from) && errno == EINVAL)
+        cd = iconv_open(to, "GBK");
+    return cd;
 }
 
 /* EILSEQ resync width of a *source* encoding: splitting a UTF-16/32 unit
@@ -424,7 +452,7 @@ static JSValue tjs_text_decoder_constructor(JSContext *ctx, JSValueConst new_tar
         JS_FreeValue(ctx, v);
     }
 
-    dec->cd = iconv_open("UTF-8", dec->encoding);
+    dec->cd = open_iconv("UTF-8", dec->encoding);
     if (dec->cd == (iconv_t)-1) {
         JS_ThrowTypeError(ctx, "Unsupported encoding: %s", dec->encoding);
         goto fail;
@@ -594,7 +622,7 @@ static JSValue tjs_text_decoder_get_encoding(JSContext *ctx, JSValueConst this_v
     decoder_t *dec = JS_GetOpaque2(ctx, this_val, tjs_text_decoder_class_id);
     if (!dec)
         return JS_EXCEPTION;
-    return JS_NewString(ctx, dec->encoding);
+    return JS_NewString(ctx, encoding_is_utf8(dec->encoding) ? "utf-8" : dec->encoding);
 }
 
 static JSValue tjs_text_decoder_get_fatal(JSContext *ctx, JSValueConst this_val) {
@@ -619,14 +647,174 @@ static const JSCFunctionListEntry tjs_text_decoder_proto_funcs[] = {
 };
 
 /* ===== TextEncoder ===== */
-static size_t encode_ascii(const char *input, size_t length, uint8_t *output,
-                           size_t capacity, size_t *read_units) {
+#define WHATWG_GBK_20240918_CRC32 0x48ff1189u
+
+typedef struct {
+    uint8_t lead;
+    uint8_t trail;
+} gbk_bytes_t;
+
+static gbk_bytes_t gbk_output[UINT16_MAX + 1];
+static uv_once_t gbk_once = UV_ONCE_INIT;
+static bool gbk_ready;
+
+static void init_gbk_output(void) {
+    iconv_t decoder = iconv_open("UTF-16LE", "GBK");
+    if (decoder == (iconv_t)-1)
+        return;
+
+    for (unsigned lead = 0x81; lead <= 0xfe; lead++) {
+        uint8_t row[190 * 2], decoded[sizeof row];
+        for (unsigned col = 0; col < 190; col++) {
+            row[2 * col] = lead;
+            row[2 * col + 1] = col + (col < 63 ? 0x40 : 0x41);
+        }
+        char *input = (char *)row, *output = (char *)decoded;
+        size_t inleft = sizeof row, outleft = sizeof decoded;
+        if (iconv(decoder, &input, &inleft, &output, &outleft) != 0 || inleft || outleft) {
+            iconv_close(decoder);
+            return;
+        }
+        for (size_t offset = 0; offset < sizeof row; offset += 2) {
+            unsigned scalar = decoded[offset] | (decoded[offset + 1] << 8);
+            if (!gbk_output[scalar].lead)
+                gbk_output[scalar] = (gbk_bytes_t){lead, row[offset + 1]};
+        }
+    }
+    iconv_close(decoder);
+
+    static const struct {
+        uint16_t scalar, legacy;
+        gbk_bytes_t bytes;
+    } aliases[] = {
+        {0xfe10, 0xe78d, {0xa6, 0xd9}}, {0xfe12, 0xe78e, {0xa6, 0xda}},
+        {0xfe11, 0xe78f, {0xa6, 0xdb}}, {0xfe13, 0xe790, {0xa6, 0xdc}},
+        {0xfe14, 0xe791, {0xa6, 0xdd}}, {0xfe15, 0xe792, {0xa6, 0xde}},
+        {0xfe16, 0xe793, {0xa6, 0xdf}}, {0xfe17, 0xe794, {0xa6, 0xec}},
+        {0xfe18, 0xe795, {0xa6, 0xed}}, {0xfe19, 0xe796, {0xa6, 0xf3}},
+        {0x9fb4, 0xe81e, {0xfe, 0x59}}, {0x9fb5, 0xe826, {0xfe, 0x61}},
+        {0x9fb6, 0xe82b, {0xfe, 0x66}}, {0x9fb7, 0xe82c, {0xfe, 0x67}},
+        {0x9fb8, 0xe832, {0xfe, 0x6d}}, {0x9fb9, 0xe843, {0xfe, 0x7e}},
+        {0x9fba, 0xe854, {0xfe, 0x90}}, {0x9fbb, 0xe864, {0xfe, 0xa0}},
+    };
+    for (size_t index = 0; index < sizeof aliases / sizeof aliases[0]; index++) {
+        gbk_output[aliases[index].scalar] = aliases[index].bytes;
+        gbk_output[aliases[index].legacy] = aliases[index].bytes;
+    }
+    gbk_output[0x20ac] = (gbk_bytes_t){0, 0x80};
+    gbk_output[0xe5e5] = gbk_output[0xe7c7] = (gbk_bytes_t){0, 0};
+    gbk_output[0x1e3f] = (gbk_bytes_t){0xa8, 0xbc};
+    gbk_ready = crc32(0, (const Bytef *)gbk_output, sizeof gbk_output) == WHATWG_GBK_20240918_CRC32;
+}
+
+static bool init_encoder(encoder_t *enc, const char *target, const char *source) {
+    if (strcmp(target, "ASCII") == 0) {
+        enc->kind = ENCODE_ASCII;
+    } else {
+        enc->cd = open_iconv(target, source ? source : "UTF-8");
+        if (enc->cd != (iconv_t)-1) {
+            enc->kind = encoding_is_utf8(target) ? ENCODE_UTF8
+                : encoding_is_gbk(target) ? ENCODE_ICONV_GBK : ENCODE_ICONV;
+            return true;
+        }
+        if (!encoding_is_gbk(target) || errno != EINVAL)
+            return false;
+        uv_once(&gbk_once, init_gbk_output);
+        if (!gbk_ready)
+            return false;
+        enc->kind = ENCODE_GBK;
+    }
+    enc->cd = source ? open_iconv("UTF-8", source) : (iconv_t)-1;
+    return !source || enc->cd != (iconv_t)-1;
+}
+
+static size_t encode_iconv_gbk_into(encoder_t *enc, const char *input, size_t length,
+                                    uint8_t *output, size_t capacity, size_t *read_units,
+                                    int *error_out) {
+    char *cursor = (char *)input;
+    size_t consumed = 0, written = 0;
+    *error_out = 0;
+    iconv(enc->cd, NULL, NULL, NULL, NULL);
+
+    while (consumed < length) {
+        size_t scalar_len;
+        int source_error = utf8_failure_kind((const uint8_t *)cursor, length - consumed, &scalar_len);
+        if (length - consumed >= 3 && (uint8_t)cursor[0] == 0xed &&
+            (uint8_t)cursor[1] >= 0xa0 && (uint8_t)cursor[1] <= 0xbf &&
+            ((uint8_t)cursor[2] & 0xc0) == 0x80) {
+            source_error = EILSEQ;
+            scalar_len = 3;
+        }
+        if (source_error == EINVAL)
+            break;
+        if (source_error == EILSEQ) {
+            if (capacity - written < 1)
+                break;
+            output[written++] = '?';
+            cursor += scalar_len;
+            consumed += scalar_len;
+            continue;
+        }
+
+        const uint8_t *next;
+        utf8_decode_len((const uint8_t *)cursor, length - consumed, &next);
+        scalar_len = next - (const uint8_t *)cursor;
+        uint8_t encoded[MIN_OUT_HEADROOM];
+        char *source = cursor, *destination = (char *)encoded;
+        size_t source_left = scalar_len, destination_left = sizeof encoded;
+        errno = 0;
+        size_t result = iconv(enc->cd, &source, &source_left, &destination, &destination_left);
+        int error = errno;
+#ifdef _WIN32
+        if (result == (size_t)-1 && error == 0)
+            error = source_left ? EILSEQ : E2BIG;
+#endif
+        if (result == (size_t)-1 || source_left != 0) {
+            if (error == EILSEQ) {
+                if (capacity - written < 1)
+                    break;
+                output[written++] = '?';
+                cursor += scalar_len;
+                consumed += scalar_len;
+                continue;
+            }
+            if (error != EINVAL) *error_out = error ? error : EIO;
+            break;
+        }
+
+        size_t encoded_len = sizeof encoded - destination_left;
+        if (capacity - written < encoded_len)
+            break;
+        memcpy(output + written, encoded, encoded_len);
+        written += encoded_len;
+        cursor += scalar_len;
+        consumed += scalar_len;
+    }
+
+    if (read_units)
+        *read_units = utf8_prefix_utf16_units(input, consumed);
+    return written;
+}
+
+static size_t encode_builtin(encoder_kind_t kind, const char *input, size_t length,
+                             uint8_t *output, size_t capacity, size_t *read_units) {
     const uint8_t *cursor = (const uint8_t *)input;
     size_t written = 0, units = 0;
     while (length && written < capacity) {
         const uint8_t *next;
         uint32_t scalar = utf8_decode_len(cursor, length, &next);
-        output[written++] = scalar < 0x80 ? (uint8_t)scalar : '?';
+        uint8_t byte = scalar < 0x80 ? (uint8_t)scalar : '?';
+        if (kind == ENCODE_GBK && scalar >= 0x80 && scalar <= UINT16_MAX) {
+            gbk_bytes_t pair = gbk_output[scalar];
+            if (pair.lead) {
+                if (capacity - written < 2)
+                    break;
+                output[written++] = pair.lead;
+            }
+            if (pair.trail)
+                byte = pair.trail;
+        }
+        output[written++] = byte;
         units += scalar > 0xffff ? 2 : 1;
         length -= next - cursor;
         cursor = next;
@@ -661,8 +849,6 @@ static JSValue tjs_text_encoder_constructor(JSContext *ctx, JSValueConst new_tar
         JS_FreeValue(ctx, obj);
         return JS_ThrowOutOfMemory(ctx);
     }
-    enc->cd = (iconv_t)-1;
-
     const char *label = NULL;
     if (argc > 0 && !JS_IsUndefined(argv[0])) {
         label = JS_ToCString(ctx, argv[0]);
@@ -670,14 +856,9 @@ static JSValue tjs_text_encoder_constructor(JSContext *ctx, JSValueConst new_tar
             goto fail;
     }
     const char *encoding = normalize_encoding_name(label);
-    enc->is_utf8 = encoding_is_utf8(encoding);
-    enc->is_ascii = strcmp(encoding, "ASCII") == 0;
-    if (!enc->is_ascii) {
-        enc->cd = iconv_open(encoding, "UTF-8");
-        if (enc->cd == (iconv_t)-1) {
-            JS_ThrowTypeError(ctx, "Unsupported encoding for TextEncoder: %s", encoding);
-            goto fail;
-        }
+    if (!init_encoder(enc, encoding, NULL)) {
+        JS_ThrowTypeError(ctx, "Unsupported encoding for TextEncoder: %s", encoding);
+        goto fail;
     }
     JS_FreeCString(ctx, label);
     JS_SetOpaque(obj, enc);
@@ -706,13 +887,13 @@ static JSValue tjs_text_encoder_encode(JSContext *ctx, JSValueConst this_val,
     if (!str)
         return JS_EXCEPTION;
 
-    if (enc->is_ascii) {
+    if (enc->cd == (iconv_t)-1) {
         uint8_t *output = js_malloc(ctx, str_len ? str_len : 1);
         if (!output) {
             JS_FreeCString(ctx, str);
             return JS_ThrowOutOfMemory(ctx);
         }
-        size_t written = encode_ascii(str, str_len, output, str_len, NULL);
+        size_t written = encode_builtin(enc->kind, str, str_len, output, str_len, NULL);
         JS_FreeCString(ctx, str);
         return TJS_NewUint8Array(ctx, output, written);
     }
@@ -723,7 +904,7 @@ static JSValue tjs_text_encoder_encode(JSContext *ctx, JSValueConst this_val,
     /* Never throws: unrepresentable chars in a custom target become '?'. The
      * source is always the UTF-8 C-string from JS, so resyncs are by byte. */
     int rc = iconv_drive(ctx, enc->cd, str, str_len,
-                         /*fatal=*/false, /*to_utf8=*/enc->is_utf8,
+                         /*fatal=*/false, /*to_utf8=*/enc->kind == ENCODE_UTF8,
                          /*source_is_utf8=*/true, /*unit=*/1,
                          /*whole_surrogate=*/true, &gb, NULL);
     JS_FreeCString(ctx, str);
@@ -771,10 +952,21 @@ static JSValue tjs_text_encoder_encode_into(JSContext *ctx, JSValueConst this_va
         return JS_ThrowTypeError(ctx, "Second argument must be an ArrayBufferView");
     }
 
-    if (enc->is_ascii) {
+    if (enc->cd == (iconv_t)-1) {
         size_t read_units;
-        size_t written = encode_ascii(str, str_len, buf, buf_len, &read_units);
+        size_t written = encode_builtin(enc->kind, str, str_len, buf, buf_len, &read_units);
         JS_FreeCString(ctx, str);
+        return encode_into_result(ctx, read_units, written);
+    }
+
+    if (enc->kind == ENCODE_ICONV_GBK) {
+        size_t read_units;
+        int error;
+        size_t written = encode_iconv_gbk_into(enc, str, str_len, buf, buf_len,
+                                               &read_units, &error);
+        JS_FreeCString(ctx, str);
+        if (error)
+            return JS_ThrowTypeError(ctx, "Encoding conversion failed: %s", strerror(error));
         return encode_into_result(ctx, read_units, written);
     }
 
@@ -810,10 +1002,10 @@ static JSValue tjs_text_encoder_encode_into(JSContext *ctx, JSValueConst this_va
         if (e == EILSEQ) {
             /* Lone surrogate (UTF-8 target: U+FFFD) or a char the custom
              * target encoding cannot represent ('?'). */
-            size_t rlen = enc->is_utf8 ? sizeof kUtf8Replacement : 1;
+            size_t rlen = enc->kind == ENCODE_UTF8 ? sizeof kUtf8Replacement : 1;
             if (outleft < rlen)
                 break;
-            if (enc->is_utf8) {
+            if (enc->kind == ENCODE_UTF8) {
                 memcpy(outptr, kUtf8Replacement, rlen);
                 outptr += rlen;
             } else {
@@ -879,10 +1071,8 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     const char *from_n = normalize_encoding_name(from);
     const char *to_n = normalize_encoding_name(to);
 
-    bool is_to_utf8 = encoding_is_utf8(to_n);
-    bool is_to_ascii = strcmp(to_n, "ASCII") == 0;
-    iconv_t cd = iconv_open(is_to_ascii ? "UTF-8" : to_n, from_n);
-    if (cd == (iconv_t)-1) {
+    encoder_t enc;
+    if (!init_encoder(&enc, to_n, from_n)) {
         JSValue err = JS_ThrowTypeError(ctx, "Conversion from %s to %s not supported", from, to);
         JS_FreeCString(ctx, from);
         JS_FreeCString(ctx, to);
@@ -902,19 +1092,20 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     size_t inlen = 0;
     uint8_t *inbuf = JS_GetAnyBuffer(ctx, &inlen, argv[2]);
     if (!inbuf) {
-        iconv_close(cd);
+        iconv_close(enc.cd);
         return JS_ThrowTypeError(ctx, "Third argument must be an ArrayBuffer or ArrayBufferView");
     }
 
     growbuf_t gb = {0};
     size_t trailing = 0;
-    int rc = iconv_drive(ctx, cd, (const char *)inbuf, inlen,
-                         /*fatal=*/false, is_to_utf8 || is_to_ascii, from_is_utf8, from_unit,
+    int rc = iconv_drive(ctx, enc.cd, (const char *)inbuf, inlen,
+                         /*fatal=*/false, enc.kind == ENCODE_UTF8 || enc.kind == ENCODE_ASCII || enc.kind == ENCODE_GBK,
+                         from_is_utf8, from_unit,
                          /*whole_surrogate=*/false, &gb, &trailing);
 
     if (rc == 0 && trailing > 0) {
         /* Best-effort: stand in one replacement for the incomplete tail. */
-        if (is_to_utf8)
+        if (enc.kind == ENCODE_UTF8)
             rc = gb_put(ctx, &gb, kUtf8Replacement, sizeof kUtf8Replacement);
         else {
             static const uint8_t q = (uint8_t)'?';
@@ -924,7 +1115,7 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
             JS_ThrowOutOfMemory(ctx);
     }
 
-    iconv_close(cd);
+    iconv_close(enc.cd);
 
     if (rc != 0) {
         gb_free(ctx, &gb);
@@ -932,11 +1123,11 @@ static JSValue tjs_text_convert(JSContext *ctx, JSValueConst this_val,
     }
 
     JSValue result;
-    if (is_to_utf8)
+    if (enc.kind == ENCODE_UTF8)
         result = JS_NewStringLen(ctx, gb.buf ? gb.buf : "", gb.len);
     else {
-        if (is_to_ascii)
-            gb.len = encode_ascii(gb.buf, gb.len, (uint8_t *)gb.buf, gb.len, NULL);
+        if (enc.kind == ENCODE_ASCII || enc.kind == ENCODE_GBK)
+            gb.len = encode_builtin(enc.kind, gb.buf, gb.len, (uint8_t *)gb.buf, gb.len, NULL);
         result = JS_NewUint8ArrayCopy(ctx, (const uint8_t *)(gb.buf ? gb.buf : ""), gb.len);
     }
     gb_free(ctx, &gb);

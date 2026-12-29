@@ -108,7 +108,7 @@ declare namespace CModuleText {
      * text.Encoder Result
      */
     export interface TextEncodeIntoResult {
-        /** Number of UTF-8 code units read */
+        /** Number of UTF-16 code units read */
         read: number;
         /** Number of bytes written */
         written: number;
