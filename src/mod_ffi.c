@@ -46,6 +46,7 @@ typedef struct FfiType FfiType;
 typedef struct FfiLibrary FfiLibrary;
 typedef struct FfiLibraryState FfiLibraryState;
 typedef struct FfiCallback FfiCallback;
+typedef struct FfiCallbackThunk FfiCallbackThunk;
 typedef struct FfiBound FfiBound;
 typedef struct FfiBindCache FfiBindCache;
 typedef struct FfiCleanupNode FfiCleanupNode;
@@ -131,17 +132,23 @@ struct FfiBindCache {
     JSValue bound;
 };
 
+struct FfiCallbackThunk {
+    ffi_closure *closure;
+    void *code;
+    uv_thread_t thread;
+    size_t result_size;
+    _Atomic(FfiCallback *) callback;
+    atomic_uint_fast64_t foreign_calls;
+    atomic_bool foreign_reported;
+};
+
 struct FfiCallback {
     FfiCleanupNode cleanup;
     FfiSignature sig;
-    ffi_closure *closure;
-    void *code;
+    FfiCallbackThunk *thunk;
     JSValue function, self;
     JSContext *ctx;
-    uv_thread_t thread;
-    atomic_uint_fast64_t foreign_calls;
-    atomic_bool foreign_reported;
-    bool closed, pinned;
+    bool closed, pinned, pointer_exposed;
 };
 
 typedef struct {
@@ -1111,7 +1118,7 @@ static int prepare_call_values(JSContext *ctx,
             callbacks[i] = pointer ? pointer->callback : NULL;
             if (callbacks[i]) {
                 callback_counts[i] = atomic_load_explicit(
-                    &callbacks[i]->foreign_calls, memory_order_acquire);
+                    &callbacks[i]->thunk->foreign_calls, memory_order_acquire);
             }
         }
     }
@@ -1239,7 +1246,7 @@ static JSValue call_bound(JSContext *ctx, JSValueConst func, FfiBound *bound,
     for (unsigned i = 0; i < signature->nargs; i++) {
         if (callbacks[i] &&
             callback_counts[i] != atomic_load_explicit(
-                &callbacks[i]->foreign_calls, memory_order_acquire)) {
+                &callbacks[i]->thunk->foreign_calls, memory_order_acquire)) {
             bad_thread = true;
             break;
         }
@@ -1657,9 +1664,8 @@ static JSClassDef library_def = {
 };
 
 /* Callbacks */
-static void callback_zero(FfiCallback *callback, void *result) {
-    size_t size = type_size(callback->sig.types[0]);
-    if (result && size) memset(result, 0, size);
+static void callback_zero(FfiCallbackThunk *thunk, void *result) {
+    if (result && thunk->result_size) memset(result, 0, thunk->result_size);
 }
 static int callback_result(JSContext *ctx, FfiType *type, JSValueConst value,
                            void *out) {
@@ -1703,14 +1709,14 @@ static void latch_exception(FfiCallback *callback) {
 static void callback_invoke(ffi_cif *cif, void *result, void **args,
                             void *opaque) {
     (void)cif;
-    FfiCallback *callback = opaque;
+    FfiCallbackThunk *thunk = opaque;
     uv_thread_t current = uv_thread_self();
-    if (!uv_thread_equal(&current, &callback->thread)) {
-        callback_zero(callback, result);
+    if (!uv_thread_equal(&current, &thunk->thread)) {
+        callback_zero(thunk, result);
         atomic_fetch_add_explicit(
-            &callback->foreign_calls, 1, memory_order_release);
+            &thunk->foreign_calls, 1, memory_order_release);
         if (!atomic_exchange_explicit(
-                &callback->foreign_reported, true, memory_order_relaxed)) {
+                &thunk->foreign_reported, true, memory_order_relaxed)) {
             fputs("circu.js FFI: callback invoked from an unsupported native "
                   "thread; returned ABI zero without entering JavaScript\n",
                   stderr);
@@ -1718,8 +1724,10 @@ static void callback_invoke(ffi_cif *cif, void *result, void **args,
         }
         return;
     }
-    if (callback->closed) {
-        callback_zero(callback, result);
+    FfiCallback *callback = atomic_load_explicit(
+        &thunk->callback, memory_order_acquire);
+    if (!callback || callback->closed) {
+        callback_zero(thunk, result);
         return;
     }
     JSContext *ctx = callback->ctx;
@@ -1735,13 +1743,13 @@ static void callback_invoke(ffi_cif *cif, void *result, void **args,
     size_t values_size;
     if (!size_mul((size_t)nargs, sizeof(JSValue), &values_size)) {
         JS_ThrowRangeError(ctx, "callback argument array is too large");
-        callback_zero(callback, result);
+        callback_zero(thunk, result);
         latch_exception(callback);
         goto done;
     }
     JSValue *values = nargs ? js_malloc(ctx, values_size) : NULL;
     if (nargs && !values) {
-        callback_zero(callback, result);
+        callback_zero(thunk, result);
         latch_exception(callback);
         goto done;
     }
@@ -1759,12 +1767,12 @@ static void callback_invoke(ffi_cif *cif, void *result, void **args,
     for (unsigned i = 0; i < made; i++) JS_FreeValue(ctx, values[i]);
     js_free(ctx, values);
     if (JS_IsException(return_value)) {
-        callback_zero(callback, result);
+        callback_zero(thunk, result);
         latch_exception(callback);
     } else {
         if (callback_result(
                 ctx, callback->sig.types[0], return_value, result) < 0) {
-            callback_zero(callback, result);
+            callback_zero(thunk, result);
             latch_exception(callback);
         }
         JS_FreeValue(ctx, return_value);
@@ -1785,27 +1793,39 @@ static JSValue callback_create(JSContext *ctx, JSValueConst self, int argc,
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
-    atomic_init(&callback->foreign_calls, 0);
-    atomic_init(&callback->foreign_reported, false);
     if (signature_prepare(
             ctx, argv[0], 0, JS_UNDEFINED, &callback->sig) < 0) {
         js_free(ctx, callback);
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
-    callback->closure = ffi_closure_alloc(
-        sizeof(ffi_closure), &callback->code);
-    if (!callback->closure) {
+    FfiCallbackThunk *thunk = tjs__mallocz(sizeof(*thunk));
+    if (!thunk) {
+        signature_clear(JS_GetRuntime(ctx), &callback->sig);
+        js_free(ctx, callback);
+        JS_FreeValue(ctx, obj);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    thunk->thread = uv_thread_self();
+    thunk->result_size = type_size(callback->sig.types[0]);
+    atomic_init(&thunk->callback, callback);
+    atomic_init(&thunk->foreign_calls, 0);
+    atomic_init(&thunk->foreign_reported, false);
+    callback->thunk = thunk;
+    thunk->closure = ffi_closure_alloc(sizeof(ffi_closure), &thunk->code);
+    if (!thunk->closure) {
+        tjs__free(thunk);
         signature_clear(JS_GetRuntime(ctx), &callback->sig);
         js_free(ctx, callback);
         JS_FreeValue(ctx, obj);
         return JS_ThrowOutOfMemory(ctx);
     }
     ffi_status status = ffi_prep_closure_loc(
-        callback->closure, &callback->sig.cif, callback_invoke,
-        callback, callback->code);
+        thunk->closure, &callback->sig.cif, callback_invoke,
+        thunk, thunk->code);
     if (status != FFI_OK) {
-        ffi_closure_free(callback->closure);
+        ffi_closure_free(thunk->closure);
+        tjs__free(thunk);
         signature_clear(JS_GetRuntime(ctx), &callback->sig);
         js_free(ctx, callback);
         JS_FreeValue(ctx, obj);
@@ -1816,7 +1836,6 @@ static JSValue callback_create(JSContext *ctx, JSValueConst self, int argc,
     callback->self = obj;
     callback->cleanup.kind = CLEANUP_CALLBACK_RELEASE;
     callback->ctx = ctx;
-    callback->thread = uv_thread_self();
     JS_SetOpaque(obj, callback);
     return obj;
 }
@@ -1825,7 +1844,9 @@ static JSValue callback_pointer(JSContext *ctx, JSValueConst self) {
     if (!callback) return JS_EXCEPTION;
     if (callback->closed)
         return JS_ThrowTypeError(ctx, "FFI callback is closed");
-    return new_pointer(ctx, callback->code, self, NULL, callback);
+    JSValue pointer = new_pointer(ctx, callback->thunk->code, self, NULL, callback);
+    if (!JS_IsException(pointer)) callback->pointer_exposed = true;
+    return pointer;
 }
 static JSValue callback_close(JSContext *ctx, JSValueConst self, int argc,
                               JSValueConst *argv) {
@@ -1846,9 +1867,15 @@ static void callback_mark(JSRuntime *rt, JSValueConst value, JS_MarkFunc *mark) 
 static void callback_finalizer(JSRuntime *rt, JSValueConst value) {
     FfiCallback *callback = JS_GetOpaque(value, callback_class);
     if (!callback) return;
-    if (callback->closure) ffi_closure_free(callback->closure);
+    FfiCallbackThunk *thunk = callback->thunk;
+    atomic_store_explicit(&thunk->callback, NULL, memory_order_release);
     signature_clear(rt, &callback->sig);
     JS_FreeValueRT(rt, callback->function);
+    /* Exposed raw pointers have no native release signal. */
+    if (!callback->pointer_exposed) {
+        ffi_closure_free(thunk->closure);
+        tjs__free(thunk);
+    }
     js_free_rt(rt, callback);
 }
 static JSClassDef callback_def = {
