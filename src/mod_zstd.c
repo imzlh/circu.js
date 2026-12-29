@@ -25,6 +25,7 @@ typedef struct {
     uint64_t frame_bytes;
     ZSTD_inBuffer pending;
     ZSTD_EndDirective pending_directive;
+    size_t pending_limit;
     ZstdTrailing trailing;
     bool boundary;
     bool has_frame;
@@ -68,6 +69,7 @@ typedef struct {
 static void zstd_clear_pending(ZstdCodec *codec) {
     tjs__free((void *)codec->pending.src);
     codec->pending = (ZSTD_inBuffer){0};
+    codec->pending_limit = 0;
 }
 
 static void zstd_release(ZstdCodec *codec) {
@@ -229,6 +231,8 @@ static ZstdResult zstd_run(ZstdOperation *operation) {
     bool finishing = operation->directive == ZSTD_e_end;
     if (codec->stopped) return ZSTD_RESULT_OK;
     if (codec->decoder && !input->size) return finishing ? zstd_check_end(codec) : ZSTD_RESULT_OK;
+    if (codec->encoder && codec->boundary && input->pos == input->size) return ZSTD_RESULT_OK;
+    if (codec->encoder) codec->boundary = false;
     if (codec->pledged != ZSTD_CONTENTSIZE_UNKNOWN) {
         uint64_t remaining = codec->pledged - codec->frame_bytes;
         size_t available = input->size - input->pos;
@@ -275,10 +279,12 @@ static ZstdResult zstd_run(ZstdOperation *operation) {
                 if (finishing && !codec->boundary) return zstd_check_end(codec);
                 break;
             }
-        } else if (input->pos == input->size && (operation->directive == ZSTD_e_continue || status == 0)) {
+        } else if (input->pos == input->size &&
+                   (status == 0 || (operation->directive == ZSTD_e_continue && output->pos < output->size))) {
             if (finishing) {
                 codec->frame_bytes = 0;
                 codec->pledged = ZSTD_CONTENTSIZE_UNKNOWN;
+                codec->boundary = true;
             }
             break;
         }
@@ -300,6 +306,7 @@ static void zstd_finish_operation(ZstdOperation *operation, ZstdResult result) {
     if (result == ZSTD_RESULT_MORE) {
         codec->pending = operation->input;
         codec->pending_directive = operation->directive;
+        codec->pending_limit = operation->limit - operation->output.pos;
     } else {
         zstd_clear_pending(codec);
     }
@@ -380,6 +387,7 @@ static JSValue zstd_process(JSContext *ctx, JSValue owner, int argc, JSValue *ar
         if (!JS_IsUndefined(argv[0]) || operation.directive != codec->pending_directive)
             return JS_ThrowTypeError(ctx, "Drain pending Zstd output before writing more data");
         operation.input = codec->pending;
+        operation.limit = codec->pending_limit;
     } else {
         operation.input.src = JS_GetUint8Array(ctx, &operation.input.size, argv[0]);
         if (!operation.input.src) return JS_EXCEPTION;

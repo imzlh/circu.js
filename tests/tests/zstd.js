@@ -63,4 +63,74 @@ if (zstd) {
         decoder.close();
         assert(!decoder.hasPending);
     });
+
+    await test('Zstd drains full streaming output and preserves completed frame boundaries', async () => {
+        const input = new Uint8Array(131072);
+        let state = 42;
+        for (let index = 0; index < input.length; index++) {
+            state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+            input[index] = state >>> 24;
+        }
+        for (const asynchronous of [false, true]) {
+            const encoder = zstd.createCompress();
+            const pieces = [];
+            let data = input;
+            do {
+                const piece = asynchronous
+                    ? await encoder.processAsync(data, 0, undefined, 64)
+                    : encoder.process(data, 0, undefined, 64);
+                assert(piece.length <= 64);
+                pieces.push(piece);
+                data = undefined;
+            } while (encoder.hasPending);
+            assert(algorithm.bytesConcat(pieces).length > input.length);
+            pieces.push(encoder.process(new Uint8Array(), 2));
+            for (const directive of [0, 1, 2, 2]) {
+                assertEquals(encoder.process(new Uint8Array(), directive).length, 0);
+            }
+            const decoder = zstd.createDecompress();
+            assert(algorithm.bytesEqual(decoder.process(algorithm.bytesConcat(pieces), 2), input));
+            assert(encoder.process(Uint8Array.of(42), 2).length > 0);
+            encoder.close();
+            decoder.close();
+        }
+    });
+
+    await test('Zstd output limits cover all continuation chunks without rejecting exact limits', async () => {
+        const input = engine.encodeString('bounded output '.repeat(4096));
+        const encoder = zstd.createCompress();
+        const packed = encoder.process(input, 2);
+        encoder.close();
+        for (const asynchronous of [false, true]) {
+            const decoder = zstd.createDecompress();
+            const limit = 20000;
+            let data = packed;
+            let emitted = 0;
+            let failure;
+            try {
+                do {
+                    const piece = asynchronous
+                        ? await decoder.processAsync(data, 2, limit, 4096)
+                        : decoder.process(data, 2, limit, 4096);
+                    emitted += piece.length;
+                    assert(emitted <= limit);
+                    data = undefined;
+                } while (decoder.hasPending);
+            } catch (error) {
+                failure = error;
+            }
+            assertEquals(failure?.code, 'ERR_ZSTD_OUTPUT_LIMIT');
+            decoder.reset();
+            const pieces = [];
+            data = packed;
+            do {
+                pieces.push(asynchronous
+                    ? await decoder.processAsync(data, 2, input.length, 4096)
+                    : decoder.process(data, 2, input.length, 4096));
+                data = undefined;
+            } while (decoder.hasPending);
+            assert(algorithm.bytesEqual(algorithm.bytesConcat(pieces), input));
+            decoder.close();
+        }
+    });
 }
