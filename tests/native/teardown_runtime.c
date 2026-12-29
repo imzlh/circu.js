@@ -123,6 +123,29 @@ static JSValue call_method(JSContext *ctx, JSValue obj, const char *name,
     return result;
 }
 
+#ifdef CJS_HAVE_BROTLI
+static void test_brotli_async_teardown(void) {
+    TJSRuntime *runtime = TJS_NewRuntime();
+    CHECK(runtime);
+    JSContext *ctx = runtime->main_ctx;
+    JSValue module = JS_NewObject(ctx);
+    tjs__mod_brotli_init(ctx, module);
+    CHECK(!JS_HasException(ctx));
+    JSValue global = JS_GetGlobalObject(ctx);
+    CHECK_GE(JS_SetPropertyStr(ctx, global, "brotli", module), 0);
+    JS_FreeValue(ctx, global);
+    eval(ctx,
+         "const input = new Uint8Array(65536).fill(42);"
+         "for (let index = 0; index < 8; index++) {"
+         "  const encoder = brotli.createCompress({quality: 6});"
+         "  encoder.processAsync(input, 2);"
+         "  if (index % 2 === 0) encoder.close();"
+         "}");
+    CHECK(!list_empty(&runtime->brotli_requests));
+    TJS_FreeRuntime(runtime);
+}
+#endif
+
 typedef struct {
     TJSRuntime *runtime;
     TJSRuntimeCleanup *token;
@@ -1103,6 +1126,9 @@ static void test_timer_callback_reentry(bool immediate, bool clear_timer) {
 }
 
 int main(void) {
+#ifdef CJS_HAVE_BROTLI
+    test_brotli_async_teardown();
+#endif
     test_runtime_cleanup_cancellation();
     test_network_classes_across_runtimes();
     test_rejection_deferral_per_runtime();

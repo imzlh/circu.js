@@ -484,6 +484,7 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
     init_list_head(&qrt->dns_getnameinfo);
     init_list_head(&qrt->asyncfs_requests);
     init_list_head(&qrt->zstd_requests);
+    init_list_head(&qrt->brotli_requests);
     init_list_head(&qrt->processes);
     init_list_head(&qrt->sockets);
     init_list_head(&qrt->udps);
@@ -634,6 +635,9 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
      * they have either completed or entered their RT-only freeing branch. */
     tjs__destroy_timers(qrt);
     tjs__mod_asyncfs_cleanup_runtime(qrt);
+#ifdef CJS_HAVE_BROTLI
+    tjs__mod_brotli_cleanup_runtime(qrt);
+#endif
 #ifdef CJS_HAVE_ZSTD
     tjs__mod_zstd_cleanup_runtime(qrt);
 #endif
@@ -678,6 +682,9 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
      * callback. Drain requests only after that invariant holds; UV_RUN_ONCE in
      * one module can dispatch callbacks owned by every other module. */
     tjs__mod_asyncfs_drain_runtime(qrt);
+#ifdef CJS_HAVE_BROTLI
+    tjs__mod_brotli_drain_runtime(qrt);
+#endif
 #ifdef CJS_HAVE_ZSTD
     tjs__mod_zstd_drain_runtime(qrt);
 #endif

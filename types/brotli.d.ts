@@ -56,6 +56,10 @@ declare namespace CModuleBrotli {
     }
 
     interface BrotliStream {
+        readonly hasPending: boolean;
+        readonly finished: boolean;
+        process(data: BufferSource | undefined, operation: BrotliOperation, maxOutputLength?: number, chunkSize?: number): Uint8Array;
+        processAsync(data: BufferSource | undefined, operation: BrotliOperation, maxOutputLength?: number, chunkSize?: number): Promise<Uint8Array>;
         close(): void;
         getTotalIn(): number;
         getTotalOut(): number;
@@ -125,4 +129,5 @@ declare namespace CModuleBrotli {
     export const OPERATION_PROCESS: BrotliOperation;
     export const OPERATION_FLUSH: BrotliOperation;
     export const OPERATION_FINISH: BrotliOperation;
+    export const OPERATION_EMIT_METADATA: BrotliOperation;
 }

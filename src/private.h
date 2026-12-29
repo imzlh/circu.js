@@ -197,6 +197,7 @@ struct TJSRuntime {
         DebugControlBlock *channel;  // owned ref (decref on stop)
     } debug;
     struct list_head zstd_requests;
+    struct list_head brotli_requests;
 };
 
 struct TJSApp {
@@ -338,6 +339,8 @@ void tjs__mod_wasm_init(JSContext *ctx, JSValue ns);
 
 #ifdef CJS_HAVE_BROTLI
 void tjs__mod_brotli_init(JSContext* ctx, JSValue ns);
+void tjs__mod_brotli_cleanup_runtime(TJSRuntime *runtime);
+void tjs__mod_brotli_drain_runtime(TJSRuntime *runtime);
 #endif
 
 #ifdef CJS_HAVE_ZSTD

@@ -22,6 +22,7 @@
  * THE SOFTWARE.
  */
 #include "private.h"
+#include "mem.h"
 #include "utils.h"
 
 #ifdef CJS_HAVE_BROTLI
@@ -39,15 +40,10 @@ static JSValue tjs_brotli_empty_buffer(JSContext *ctx) {
 
 static JSValue tjs_brotli_output(JSContext *ctx, uint8_t *data, size_t length) {
     if (!length) {
-        js_free(ctx, data);
+        tjs__free(data);
         return tjs_brotli_empty_buffer(ctx);
     }
-    uint8_t *result = js_realloc(ctx, data, length);
-    if (!result) {
-        js_free(ctx, data);
-        return JS_EXCEPTION;
-    }
-    return TJS_NewUint8Array(ctx, result, length);
+    return TJS_NewUntrackedUint8Array(ctx, data, length);
 }
 
 static JSValue tjs_brotli_decode_error(JSContext *ctx, BrotliDecoderErrorCode code) {
@@ -219,10 +215,60 @@ typedef struct {
 #endif
     uint64_t total_in;
     uint64_t total_out;
+    uint8_t *pending_data;
+    size_t pending_length;
+    size_t pending_offset;
+    size_t pending_limit;
+    size_t pending_output;
+    BrotliEncoderOperation pending_operation;
+    bool has_pending;
     bool finished;
+    bool busy;
+    bool closed;
 } TJSBrotliStream;
 
+typedef enum {
+    BROTLI_RESULT_OK,
+    BROTLI_RESULT_MORE,
+    BROTLI_RESULT_ENCODE,
+    BROTLI_RESULT_DECODE,
+    BROTLI_RESULT_INCOMPLETE,
+    BROTLI_RESULT_LIMIT,
+    BROTLI_RESULT_OOM,
+    BROTLI_RESULT_STALLED,
+} TJSBrotliResult;
+
+typedef struct {
+    TJSBrotliStream *stream;
+    const uint8_t *input;
+    size_t chunk_size;
+    uint8_t *output;
+    size_t length;
+    BrotliDecoderErrorCode error;
+} TJSBrotliOperation;
+
+typedef struct {
+    struct list_head link;
+    uv_work_t work;
+    TJSRuntime *runtime;
+    JSContext *ctx;
+    JSValue owner;
+    TJSPromise promise;
+    TJSBrotliOperation operation;
+    TJSBrotliResult result;
+} TJSBrotliRequest;
+
+static void tjs_brotli_clear_pending(JSRuntime *runtime, TJSBrotliStream *stream) {
+    tjs__free(stream->pending_data);
+    stream->pending_data = NULL;
+    stream->pending_length = 0;
+    stream->pending_offset = 0;
+    stream->pending_output = 0;
+    stream->has_pending = false;
+}
+
 static void tjs_brotli_release(JSRuntime *runtime, TJSBrotliStream *stream) {
+    tjs_brotli_clear_pending(runtime, stream);
     if (stream->encoder) {
         BrotliEncoderDestroyInstance(stream->encoder);
         stream->encoder = NULL;
@@ -348,80 +394,246 @@ static JSValue tjs_brotli_create(JSContext *ctx, JSValueConst this_val, int argc
     return owner;
 }
 
-static JSValue tjs_brotli_run(JSContext *ctx, TJSBrotliStream *stream, BrotliEncoderOperation operation,
-                               const uint8_t *data, size_t length) {
-    size_t capacity;
-    size_t limit;
-    if (stream->encoder) {
-        capacity = BrotliEncoderMaxCompressedSize(length);
-        if (capacity < 1024) capacity = 1024;
-        limit = SIZE_MAX;
-    } else {
-        capacity = length > BROTLI_MAX_OUTPUT / 4 ? BROTLI_MAX_OUTPUT : length * 4;
-        if (capacity < 4096) capacity = 4096;
-        limit = BROTLI_MAX_OUTPUT;
-    }
-    uint8_t *output = js_malloc(ctx, capacity);
-    if (!output) goto failed;
-    const uint8_t *next_in = data ? data : (const uint8_t *)"";
-    size_t available_in = length;
-    size_t produced = 0;
+static TJSBrotliResult tjs_brotli_run(TJSBrotliOperation *operation) {
+    TJSBrotliStream *stream = operation->stream;
+    size_t remaining = stream->pending_limit - stream->pending_output;
+    size_t capacity = remaining == SIZE_MAX ? SIZE_MAX : remaining + 1;
+    if (operation->chunk_size && operation->chunk_size < capacity) capacity = operation->chunk_size;
+    if (capacity > 16384) capacity = 16384;
+    operation->output = tjs__malloc(capacity);
+    if (!operation->output) return BROTLI_RESULT_OOM;
+    const uint8_t *next_in = stream->pending_data ? stream->pending_data + stream->pending_offset
+                                               : operation->input ? operation->input : (const uint8_t *)"";
+    size_t available_in = stream->pending_length - stream->pending_offset;
+    bool complete = false;
     for (;;) {
-        uint8_t *next_out = output + produced;
-        size_t available_out = capacity - produced;
+        uint8_t *next_out = operation->output + operation->length;
+        size_t available_out = capacity - operation->length;
+        size_t previous_input = available_in;
+        size_t previous_output = available_out;
         if (stream->encoder) {
-            if (!BrotliEncoderCompressStream(stream->encoder, operation, &available_in, &next_in,
-                                             &available_out, &next_out, NULL)) {
-                tjs_throw_plain_error(ctx, "Brotli compression failed");
-                goto failed;
-            }
-            produced = capacity - available_out;
-            if (operation == BROTLI_OPERATION_FINISH) {
-                if (BrotliEncoderIsFinished(stream->encoder)) {
-                    stream->finished = true;
-                    break;
-                }
-            } else if (!available_in && !BrotliEncoderHasMoreOutput(stream->encoder)) {
-                break;
-            }
+            if (!BrotliEncoderCompressStream(stream->encoder, stream->pending_operation, &available_in, &next_in,
+                                             &available_out, &next_out, NULL)) return BROTLI_RESULT_ENCODE;
+            stream->finished = BrotliEncoderIsFinished(stream->encoder);
+            complete = stream->pending_operation == BROTLI_OPERATION_FINISH ? stream->finished
+                : !available_in && !BrotliEncoderHasMoreOutput(stream->encoder);
         } else {
             BrotliDecoderResult result = BrotliDecoderDecompressStream(stream->decoder, &available_in, &next_in,
                                                                        &available_out, &next_out, NULL);
-            produced = capacity - available_out;
-            if (result == BROTLI_DECODER_RESULT_SUCCESS) {
-                stream->finished = true;
-                break;
-            }
-            if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT) {
-                if (operation != BROTLI_OPERATION_FINISH) break;
-                JS_ThrowTypeError(ctx, "Brotli decompression incomplete input");
-                goto failed;
-            }
             if (result == BROTLI_DECODER_RESULT_ERROR) {
-                tjs_brotli_decode_error(ctx, BrotliDecoderGetErrorCode(stream->decoder));
-                goto failed;
+                operation->error = BrotliDecoderGetErrorCode(stream->decoder);
+                return BROTLI_RESULT_DECODE;
             }
+            stream->finished = result == BROTLI_DECODER_RESULT_SUCCESS;
+            complete = stream->finished || result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT;
+            if (result == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && stream->pending_operation == BROTLI_OPERATION_FINISH)
+                return BROTLI_RESULT_INCOMPLETE;
         }
-        if (produced < capacity) continue;
-        if (capacity == limit) {
-            if (stream->encoder) tjs_throw_plain_error(ctx, "Brotli compressed output too large");
-            else JS_ThrowRangeError(ctx, "Brotli decompressed output exceeds maximum size (256MB)");
-            goto failed;
+        size_t consumed = previous_input - available_in;
+        size_t written = previous_output - available_out;
+        stream->pending_offset += consumed;
+        stream->total_in += consumed;
+        operation->length += written;
+        if (operation->length > remaining) return BROTLI_RESULT_LIMIT;
+        if (complete) break;
+        if (operation->length == capacity) {
+            if (operation->chunk_size && capacity == operation->chunk_size) break;
+            size_t maximum = remaining == SIZE_MAX ? SIZE_MAX : remaining + 1;
+            size_t next_capacity = capacity > maximum / 2 ? maximum : capacity * 2;
+            if (operation->chunk_size && next_capacity > operation->chunk_size) next_capacity = operation->chunk_size;
+            uint8_t *grown = tjs__realloc(operation->output, next_capacity);
+            if (!grown) return BROTLI_RESULT_OOM;
+            operation->output = grown;
+            capacity = next_capacity;
+        } else if (!consumed && !written) {
+            return BROTLI_RESULT_STALLED;
         }
-        capacity = capacity > limit / 2 ? limit : capacity * 2;
-        uint8_t *grown = js_realloc(ctx, output, capacity);
-        if (!grown) goto failed;
-        output = grown;
     }
-    stream->total_in += length - available_in;
-    stream->total_out += produced;
-    JSValue result = tjs_brotli_output(ctx, output, produced);
-    if (stream->finished || JS_IsException(result)) tjs_brotli_release(JS_GetRuntime(ctx), stream);
-    return result;
-failed:
-    js_free(ctx, output);
-    tjs_brotli_release(JS_GetRuntime(ctx), stream);
+    stream->pending_output += operation->length;
+    stream->total_out += operation->length;
+    return complete ? BROTLI_RESULT_OK : BROTLI_RESULT_MORE;
+}
+
+static int tjs_brotli_prepare(JSContext *ctx, TJSBrotliStream *stream, const uint8_t *bytes, size_t length,
+                             BrotliEncoderOperation directive, size_t limit, bool own_input) {
+    if (own_input) {
+        stream->pending_data = tjs__malloc(length ? length : 1);
+        if (!stream->pending_data) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        if (length) memcpy(stream->pending_data, bytes, length);
+    }
+    stream->pending_length = length;
+    stream->pending_operation = directive;
+    stream->pending_limit = stream->decoder && limit > BROTLI_MAX_OUTPUT ? BROTLI_MAX_OUTPUT : limit;
+    stream->has_pending = true;
+    return 0;
+}
+
+static void tjs_brotli_finish_operation(JSRuntime *runtime, TJSBrotliOperation *operation, TJSBrotliResult result) {
+    TJSBrotliStream *stream = operation->stream;
+    if (result != BROTLI_RESULT_MORE) tjs_brotli_clear_pending(runtime, stream);
+    if (result != BROTLI_RESULT_OK && result != BROTLI_RESULT_MORE) stream->finished = false;
+    if (stream->closed || stream->finished || (result != BROTLI_RESULT_OK && result != BROTLI_RESULT_MORE))
+        tjs_brotli_release(runtime, stream);
+}
+
+static JSValue tjs_brotli_operation_output(JSContext *ctx, TJSBrotliOperation *operation, TJSBrotliResult result) {
+    if (result == BROTLI_RESULT_OK || result == BROTLI_RESULT_MORE)
+        return tjs_brotli_output(ctx, operation->output, operation->length);
+    tjs__free(operation->output);
+    switch (result) {
+        case BROTLI_RESULT_ENCODE: return JS_ThrowTypeError(ctx, "Brotli compression failed");
+        case BROTLI_RESULT_DECODE: return tjs_brotli_decode_error(ctx, operation->error);
+        case BROTLI_RESULT_INCOMPLETE: return JS_ThrowTypeError(ctx, "Brotli decompression incomplete input");
+        case BROTLI_RESULT_LIMIT:
+            return tjs_throw_coded_error(ctx, "RangeError", JS_NewString(ctx, "ERR_BROTLI_OUTPUT_LIMIT"),
+                                         JS_NewString(ctx, "Brotli output exceeds the configured limit"));
+        case BROTLI_RESULT_OOM: return JS_ThrowOutOfMemory(ctx);
+        case BROTLI_RESULT_STALLED: return JS_ThrowTypeError(ctx, "Brotli stream made no progress");
+        case BROTLI_RESULT_OK:
+        case BROTLI_RESULT_MORE: break;
+    }
     return JS_EXCEPTION;
+}
+
+static JSValue tjs_brotli_process_sync(JSContext *ctx, TJSBrotliOperation *operation) {
+    TJSBrotliResult result = tjs_brotli_run(operation);
+    tjs_brotli_finish_operation(JS_GetRuntime(ctx), operation, result);
+    JSValue output = tjs_brotli_operation_output(ctx, operation, result);
+    if (JS_IsException(output)) tjs_brotli_release(JS_GetRuntime(ctx), operation->stream);
+    return output;
+}
+
+static JSValue tjs_brotli_process_bytes(JSContext *ctx, TJSBrotliStream *stream, const uint8_t *bytes,
+                                       size_t length, BrotliEncoderOperation directive) {
+    if (tjs_brotli_prepare(ctx, stream, bytes, length, directive, SIZE_MAX, false) < 0) return JS_EXCEPTION;
+    TJSBrotliOperation operation = { .stream = stream, .input = bytes };
+    return tjs_brotli_process_sync(ctx, &operation);
+}
+
+static void tjs_brotli_work(uv_work_t *work) {
+    TJSBrotliRequest *request = work->data;
+    request->result = tjs_brotli_run(&request->operation);
+}
+
+static void tjs_brotli_complete(uv_work_t *work, int status) {
+    TJSBrotliRequest *request = work->data;
+    list_del(&request->link);
+    JSRuntime *runtime = request->runtime->rt;
+    TJSBrotliStream *stream = request->operation.stream;
+    stream->busy = false;
+    tjs_brotli_finish_operation(runtime, &request->operation, status < 0 ? BROTLI_RESULT_STALLED : request->result);
+    if (request->runtime->freeing) {
+        tjs__free(request->operation.output);
+        TJS_FreePromiseRT(runtime, &request->promise);
+    } else {
+        JSContext *ctx = request->ctx;
+        JSValue output;
+        if (status < 0) {
+            tjs__free(request->operation.output);
+            output = tjs_new_error(ctx, status);
+        } else {
+            output = tjs_brotli_operation_output(ctx, &request->operation, request->result);
+        }
+        bool reject = status < 0 || JS_IsException(output);
+        if (JS_IsException(output)) {
+            tjs_brotli_release(runtime, stream);
+            output = JS_GetException(ctx);
+        }
+        TJS_SettlePromise(ctx, &request->promise, reject, 1, &output);
+    }
+    JS_FreeValueRT(runtime, request->owner);
+    js_free_rt(runtime, request);
+}
+
+static JSValue tjs_brotli_process(JSContext *ctx, JSValueConst owner, int argc, JSValueConst *argv, int async) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "Expected input bytes and a Brotli operation");
+    int32_t directive;
+    if (JS_ToInt32(ctx, &directive, argv[1]) < 0) return JS_EXCEPTION;
+    if (directive < BROTLI_OPERATION_PROCESS || directive > BROTLI_OPERATION_EMIT_METADATA)
+        return JS_ThrowRangeError(ctx, "Invalid Brotli stream operation");
+    uint64_t limit = UINT64_MAX;
+    if (argc > 2 && !JS_IsUndefined(argv[2]) && JS_ToIndex(ctx, &limit, argv[2]) < 0) return JS_EXCEPTION;
+    uint64_t chunk_size = 0;
+    if (argc > 3 && !JS_IsUndefined(argv[3])) {
+        if (JS_ToIndex(ctx, &chunk_size, argv[3]) < 0) return JS_EXCEPTION;
+        if (!chunk_size) return JS_ThrowRangeError(ctx, "Brotli chunk size must be positive");
+    }
+    JSClassID class_id = JS_GetClassID(owner);
+    if (class_id != tjs_brotli_compress_class_id && class_id != tjs_brotli_decompress_class_id)
+        return JS_ThrowTypeError(ctx, "Expected a Brotli stream");
+    TJSBrotliStream *stream = JS_GetOpaque2(ctx, owner, class_id);
+    if (!stream) return JS_EXCEPTION;
+    if (stream->closed || stream->busy) return JS_ThrowTypeError(ctx, "Brotli stream is closed or busy");
+    size_t length = 0;
+    const uint8_t *bytes = NULL;
+    bool resume = stream->has_pending;
+    if (resume) {
+        if (!JS_IsUndefined(argv[0]) || directive != stream->pending_operation)
+            return JS_ThrowTypeError(ctx, "Drain pending Brotli output before writing more data");
+    } else {
+        if (!JS_IsUndefined(argv[0])) {
+            bytes = JS_GetAnyBuffer(ctx, &length, argv[0]);
+            if (!bytes) return JS_EXCEPTION;
+        }
+        if (stream->finished) {
+            if (class_id == tjs_brotli_compress_class_id && length)
+                return JS_ThrowTypeError(ctx, "Brotli compress stream already finished");
+            JSValue empty = tjs_brotli_empty_buffer(ctx);
+            return async && !JS_IsException(empty) ? TJS_NewResolvedPromise(ctx, 1, &empty) : empty;
+        }
+        if (!stream->encoder && !stream->decoder) return JS_ThrowTypeError(ctx, "Brotli stream is closed");
+        if (tjs_brotli_prepare(ctx, stream, bytes, length, (BrotliEncoderOperation)directive,
+                               limit > SIZE_MAX ? SIZE_MAX : (size_t)limit, async || chunk_size) < 0) return JS_EXCEPTION;
+    }
+    TJSBrotliOperation operation = {
+        .stream = stream,
+        .input = bytes,
+        .chunk_size = chunk_size > SIZE_MAX ? SIZE_MAX : (size_t)chunk_size,
+    };
+    if (!async) return tjs_brotli_process_sync(ctx, &operation);
+    TJSBrotliRequest *request = js_mallocz(ctx, sizeof(*request));
+    if (!request) {
+        if (!resume) tjs_brotli_clear_pending(JS_GetRuntime(ctx), stream);
+        return JS_EXCEPTION;
+    }
+    request->runtime = TJS_GetRuntime(ctx);
+    request->ctx = ctx;
+    request->owner = JS_DupValue(ctx, owner);
+    request->operation = operation;
+    request->work.data = request;
+    stream->busy = true;
+    JSValue promise = TJS_InitPromise(ctx, &request->promise);
+    if (!JS_IsException(promise)) {
+        int status = uv_queue_work(tjs_get_loop(ctx), &request->work, tjs_brotli_work, tjs_brotli_complete);
+        if (status == 0) {
+            list_add_tail(&request->link, &request->runtime->brotli_requests);
+            return promise;
+        }
+        JS_FreeValue(ctx, promise);
+        TJS_FreePromise(ctx, &request->promise);
+        tjs_throw_errno(ctx, status);
+    }
+    stream->busy = false;
+    if (stream->closed) tjs_brotli_release(JS_GetRuntime(ctx), stream);
+    else if (!resume) tjs_brotli_clear_pending(JS_GetRuntime(ctx), stream);
+    JS_FreeValue(ctx, request->owner);
+    js_free(ctx, request);
+    return JS_EXCEPTION;
+}
+
+void tjs__mod_brotli_cleanup_runtime(TJSRuntime *runtime) {
+    struct list_head *link;
+    list_for_each(link, &runtime->brotli_requests) {
+        TJSBrotliRequest *request = list_entry(link, TJSBrotliRequest, link);
+        uv_cancel((uv_req_t *)&request->work);
+    }
+}
+
+void tjs__mod_brotli_drain_runtime(TJSRuntime *runtime) {
+    while (!list_empty(&runtime->brotli_requests)) uv_run(&runtime->loop, UV_RUN_ONCE);
 }
 
 static JSValue tjs_brotli_one_shot(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int decompress) {
@@ -434,12 +646,16 @@ static JSValue tjs_brotli_one_shot(JSContext *ctx, JSValueConst this_val, int ar
     if (!bytes) return JS_EXCEPTION;
     TJSBrotliStream stream = { 0 };
     if (tjs_brotli_init_stream(ctx, &stream, decompress, &settings, length) < 0) return JS_EXCEPTION;
-    return tjs_brotli_run(ctx, &stream, BROTLI_OPERATION_FINISH, bytes, length);
+    JSValue output = tjs_brotli_process_bytes(ctx, &stream, bytes, length, BROTLI_OPERATION_FINISH);
+    tjs_brotli_release(JS_GetRuntime(ctx), &stream);
+    return output;
 }
 
 static JSValue tjs_brotli_compress_process(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic) {
     TJSBrotliStream *stream = JS_GetOpaque2(ctx, this_val, tjs_brotli_compress_class_id);
     if (!stream) return JS_EXCEPTION;
+    if (stream->closed || stream->busy) return JS_ThrowTypeError(ctx, "Brotli stream is closed or busy");
+    if (stream->has_pending) return JS_ThrowTypeError(ctx, "Drain pending Brotli output before writing more data");
     if (stream->finished) return JS_ThrowTypeError(ctx, "Brotli compress stream already finished");
     if (!stream->encoder) return JS_ThrowTypeError(ctx, "Brotli compress stream is closed");
     size_t length = 0;
@@ -448,12 +664,14 @@ static JSValue tjs_brotli_compress_process(JSContext *ctx, JSValueConst this_val
         bytes = JS_GetAnyBuffer(ctx, &length, argv[0]);
         if (!bytes) return JS_EXCEPTION;
     }
-    return tjs_brotli_run(ctx, stream, (BrotliEncoderOperation)magic, bytes, length);
+    return tjs_brotli_process_bytes(ctx, stream, bytes, length, (BrotliEncoderOperation)magic);
 }
 
 static JSValue tjs_brotli_decompress_process(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic) {
     TJSBrotliStream *stream = JS_GetOpaque2(ctx, this_val, tjs_brotli_decompress_class_id);
     if (!stream) return JS_EXCEPTION;
+    if (stream->closed || stream->busy) return JS_ThrowTypeError(ctx, "Brotli stream is closed or busy");
+    if (stream->has_pending) return JS_ThrowTypeError(ctx, "Drain pending Brotli output before writing more data");
     if (stream->finished) {
         if (magic == BROTLI_OPERATION_FINISH) return tjs_brotli_empty_buffer(ctx);
         return JS_ThrowTypeError(ctx, "Brotli decompress stream already finished");
@@ -466,7 +684,7 @@ static JSValue tjs_brotli_decompress_process(JSContext *ctx, JSValueConst this_v
         bytes = JS_GetAnyBuffer(ctx, &length, argv[0]);
         if (!bytes) return JS_EXCEPTION;
     }
-    return tjs_brotli_run(ctx, stream, (BrotliEncoderOperation)magic, bytes, length);
+    return tjs_brotli_process_bytes(ctx, stream, bytes, length, (BrotliEncoderOperation)magic);
 }
 
 static JSValue tjs_brotli_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -475,8 +693,8 @@ static JSValue tjs_brotli_close(JSContext *ctx, JSValueConst this_val, int argc,
         return JS_ThrowTypeError(ctx, "Expected a Brotli stream");
     TJSBrotliStream *stream = JS_GetOpaque2(ctx, this_val, class_id);
     if (!stream) return JS_EXCEPTION;
-    tjs_brotli_release(JS_GetRuntime(ctx), stream);
-    stream->finished = false;
+    stream->closed = true;
+    if (!stream->busy) tjs_brotli_release(JS_GetRuntime(ctx), stream);
     return JS_UNDEFINED;
 }
 
@@ -486,7 +704,19 @@ static JSValue tjs_brotli_total(JSContext *ctx, JSValueConst this_val, int argc,
         return JS_ThrowTypeError(ctx, "Expected a Brotli stream");
     TJSBrotliStream *stream = JS_GetOpaque2(ctx, this_val, class_id);
     if (!stream) return JS_EXCEPTION;
+    if (stream->busy) return JS_ThrowTypeError(ctx, "Brotli stream is busy");
     return JS_NewInt64(ctx, (int64_t)(output ? stream->total_out : stream->total_in));
+}
+
+static JSValue tjs_brotli_status(JSContext *ctx, JSValueConst owner, int pending) {
+    JSClassID class_id = JS_GetClassID(owner);
+    if (class_id != tjs_brotli_compress_class_id && class_id != tjs_brotli_decompress_class_id)
+        return JS_ThrowTypeError(ctx, "Expected a Brotli stream");
+    TJSBrotliStream *stream = JS_GetOpaque2(ctx, owner, class_id);
+    if (!stream) return JS_EXCEPTION;
+    if (stream->busy) return JS_ThrowTypeError(ctx, "Brotli stream is busy");
+    if (stream->closed) return JS_FALSE;
+    return JS_NewBool(ctx, pending ? stream->has_pending : stream->finished);
 }
 
 static JSValue tjs_brotli_max_compressed_size(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -498,6 +728,10 @@ static JSValue tjs_brotli_max_compressed_size(JSContext *ctx, JSValueConst this_
 }
 
 static const JSCFunctionListEntry tjs_brotli_compress_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("process", 4, tjs_brotli_process, 0),
+    JS_CFUNC_MAGIC_DEF("processAsync", 4, tjs_brotli_process, 1),
+    JS_CGETSET_MAGIC_DEF("hasPending", tjs_brotli_status, NULL, 1),
+    JS_CGETSET_MAGIC_DEF("finished", tjs_brotli_status, NULL, 0),
     JS_CFUNC_MAGIC_DEF("compress", 1, tjs_brotli_compress_process, BROTLI_OPERATION_PROCESS),
     JS_CFUNC_MAGIC_DEF("flush", 0, tjs_brotli_compress_process, BROTLI_OPERATION_FLUSH),
     JS_CFUNC_MAGIC_DEF("finish", 1, tjs_brotli_compress_process, BROTLI_OPERATION_FINISH),
@@ -507,6 +741,10 @@ static const JSCFunctionListEntry tjs_brotli_compress_proto_funcs[] = {
 };
 
 static const JSCFunctionListEntry tjs_brotli_decompress_proto_funcs[] = {
+    JS_CFUNC_MAGIC_DEF("process", 4, tjs_brotli_process, 0),
+    JS_CFUNC_MAGIC_DEF("processAsync", 4, tjs_brotli_process, 1),
+    JS_CGETSET_MAGIC_DEF("hasPending", tjs_brotli_status, NULL, 1),
+    JS_CGETSET_MAGIC_DEF("finished", tjs_brotli_status, NULL, 0),
     JS_CFUNC_MAGIC_DEF("decompress", 1, tjs_brotli_decompress_process, BROTLI_OPERATION_PROCESS),
     JS_CFUNC_MAGIC_DEF("finish", 0, tjs_brotli_decompress_process, BROTLI_OPERATION_FINISH),
     JS_CFUNC_MAGIC_DEF("getTotalIn", 0, tjs_brotli_total, 0),
@@ -555,6 +793,7 @@ static const JSCFunctionListEntry tjs_brotli_funcs[] = {
     JS_PROP_INT32_DEF("OPERATION_PROCESS", BROTLI_OPERATION_PROCESS, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("OPERATION_FLUSH", BROTLI_OPERATION_FLUSH, JS_PROP_CONFIGURABLE),
     JS_PROP_INT32_DEF("OPERATION_FINISH", BROTLI_OPERATION_FINISH, JS_PROP_CONFIGURABLE),
+    JS_PROP_INT32_DEF("OPERATION_EMIT_METADATA", BROTLI_OPERATION_EMIT_METADATA, JS_PROP_CONFIGURABLE),
 };
 
 void tjs__mod_brotli_init(JSContext *ctx, JSValue ns) {
