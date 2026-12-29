@@ -32,6 +32,13 @@
 #include <uv.h>
 
 #ifndef _WIN32
+#ifdef container_of
+#undef container_of
+#endif
+#include "../deps/libuv/src/uv-common.h"
+#endif
+
+#ifndef _WIN32
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -248,6 +255,7 @@ typedef struct TJSAsyncFsReq {
 
 static void tjs_file_io_cancel(TJSAsyncFsReq *base);
 static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base);
+static bool tjs_asyncfs_interrupt_open(TJSAsyncFsReq *base);
 
 static void tjs_asyncfs_register(TJSAsyncFsReq *base, TJSRuntime *trt, uv_req_t *req) {
     base->trt = trt;
@@ -270,15 +278,20 @@ static void tjs_asyncfs_cancel(TJSRuntime *trt) {
         atomic_store_explicit(&base->canceled, true, memory_order_release);
         if (base->req) {
             int cancel_status = uv_cancel(base->req);
-            if (cancel_status == UV_EBUSY)
+            if (cancel_status == UV_EBUSY) {
+#ifndef _WIN32
+                if (tjs_asyncfs_interrupt_open(base))
+                    continue;
+#endif
                 tjs_asyncfs_wake_fifo_open(base);
+            }
         } else {
             tjs_file_io_cancel(base);
         }
     }
 }
 
-typedef struct {
+typedef struct TJSFsReq {
     TJSAsyncFsReq base;
     uv_fs_t req;
     JSContext *ctx;
@@ -295,6 +308,18 @@ typedef struct {
         bool is_write;
     } rw;
 } TJSFsReq;
+
+static bool tjs_asyncfs_interrupt_open(TJSAsyncFsReq *base) {
+#ifndef _WIN32
+    if (!base->req || base->req->type != UV_FS) return false;
+    TJSFsReq *fr = container_of(base, TJSFsReq, base);
+    return fr->req.fs_type == UV_FS_OPEN && fr->req.work_req.done != NULL &&
+        uv__work_interrupt(&fr->req.work_req) == 0;
+#else
+    (void)base;
+    return false;
+#endif
+}
 
 static void tjs_fsreq_close_cancel_wake(TJSFsReq *fr) {
 #ifndef _WIN32
