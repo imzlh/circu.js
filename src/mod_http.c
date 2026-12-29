@@ -502,6 +502,9 @@ static JSValue tjs_llhttp_get_state(JSContext* ctx, JSValueConst this_val) {
 	JS_SetPropertyStr(ctx, st, "httpMinor", JS_NewInt32(ctx, p->parser.http_minor));
 	JS_SetPropertyStr(ctx, st, "status", JS_NewInt32(ctx, p->parser.status_code));
 	JS_SetPropertyStr(ctx, st, "method", JS_NewInt32(ctx, p->parser.method));
+	if (p->parser.type == HTTP_REQUEST) {
+		JS_SetPropertyStr(ctx, st, "methodName", JS_NewString(ctx, llhttp_method_name(p->parser.method)));
+	}
 	JS_SetPropertyStr(ctx, st, "upgrade", JS_NewBool(ctx, p->parser.upgrade));
 	JS_SetPropertyStr(ctx, st, "keepAlive", JS_NewBool(ctx, llhttp_should_keep_alive(&p->parser)));
 

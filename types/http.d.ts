@@ -108,6 +108,7 @@ declare namespace CModuleHTTP {
         status: number;
         /** HTTP method enum (requests only) */
         method: number;
+        methodName?: string;
         /** Whether this is an upgrade request (e.g., WebSocket) */
         upgrade: boolean;
         /** Whether connection should be kept alive */
