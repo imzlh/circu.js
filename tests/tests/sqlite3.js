@@ -144,6 +144,86 @@ await test('sqlite3.backupTo - lock failures release resources and allow retry',
     }
 });
 
+await test('sqlite3.createBackup - incremental ownership survives source closure and cancellation', () => {
+    const directory = `${os.tmpDir}/cno-sqlite-incremental-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const flags = sqlite3.O_CREATE | sqlite3.O_READWRITE;
+    let source;
+    let target;
+    let backup;
+    fs.mkdir(directory, 0o700);
+    try {
+        source = sqlite3.open(':memory:', flags);
+        source.exec('PRAGMA page_size=512; CREATE TABLE item(value); INSERT INTO item VALUES (randomblob(6000)); BEGIN; INSERT INTO item VALUES (1)');
+        backup = source.createBackup(`${directory}/complete.db`);
+        assertEquals(backup.step(1).busy, true);
+        source.exec('ROLLBACK');
+        let progress = backup.step(1);
+        assertEquals(progress.done, false);
+        assertEquals(progress.busy, false);
+        assert(progress.remainingPages > 0);
+        source.close();
+        assertThrows(() => source.exec('SELECT 1'), 'database closed');
+        const total = progress.totalPages;
+        for (let count = 0; !progress.done && count <= total; count++) {
+            progress = backup.step(1);
+        }
+        assertEquals(progress.done, true);
+        assertEquals(progress.remainingPages, 0);
+        backup.finish();
+        backup.finish();
+        assertThrows(() => backup.step(), 'finished');
+        target = sqlite3.open(`${directory}/complete.db`, flags);
+        const statement = target.prepare('SELECT count(*) AS total FROM item');
+        try {
+            assertEquals(statement.get().total, 1);
+        } finally {
+            statement.finalize();
+        }
+        target.close();
+
+        source = sqlite3.open(':memory:', flags);
+        source.exec('PRAGMA page_size=512; CREATE TABLE item(value); INSERT INTO item VALUES (randomblob(6000))');
+        backup = source.createBackup(`${directory}/cancelled.db`);
+        assertEquals(backup.step(1).done, false);
+        assertThrows(() => backup.step({ valueOf() { backup.finish(); return 1; } }), 'finished');
+        target = sqlite3.open(`${directory}/cancelled.db`, flags);
+        target.exec('CREATE TABLE after_cancel(value)');
+        target.close();
+
+        const closed = sqlite3.open(':memory:', flags);
+        try {
+            assertThrows(() => closed.createBackup({
+                toString() { closed.close(); return `${directory}/coercion.db`; },
+            }), 'database closed');
+        } finally {
+            closed.close();
+        }
+
+        for (let index = 0; index < 8; index++) {
+            const filename = `${directory}/collected-${index}.db`;
+            (() => {
+                const owner = sqlite3.open(':memory:', flags);
+                owner.exec('PRAGMA page_size=512; CREATE TABLE item(value); INSERT INTO item VALUES (randomblob(6000))');
+                const abandoned = owner.createBackup(filename);
+                assertEquals(abandoned.step(1).done, false);
+                owner.backup = abandoned;
+                abandoned.self = abandoned;
+                if (index % 2 === 0) owner.close();
+            })();
+            import.meta.use('engine').gc.run();
+            target = sqlite3.open(filename, flags);
+            target.exec('CREATE TABLE after_collection(value)');
+            target.close();
+        }
+    } finally {
+        backup?.finish();
+        target?.close();
+        source?.close();
+        for (const name of fs.readdir(directory)) fs.unlink(`${directory}/${name}`);
+        fs.rmdir(directory);
+    }
+});
+
 // ========== SQL Execution ==========
 await test('sqlite3.exec - basic SQL execution', () => {
     const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);

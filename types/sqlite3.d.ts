@@ -120,6 +120,12 @@ declare namespace CModuleSQLite3 {
          * @returns Total page count copied (Node backup() resolve value)
          */
         backupTo(destPath: string, sourceName?: string, destName?: string): number;
+        createBackup(destPath: string, sourceName?: string, destName?: string): Sqlite3Backup;
+    }
+
+    export interface Sqlite3Backup {
+        step(pages?: number): { done: boolean; busy: boolean; totalPages: number; remainingPages: number };
+        finish(): void;
     }
 
     /**

@@ -37,17 +37,26 @@ static JSClassID tjs_sqlite3_class_id;
 
 typedef struct {
     sqlite3 *handle;
+    unsigned references;
+    unsigned backups;
+    bool closed;
 } TJSSqlite3Handle;
+
+static void tjs_sqlite3_release_handle(JSRuntime *rt, TJSSqlite3Handle *h) {
+    if (--h->references != 0)
+        return;
+    if (h->handle)
+        sqlite3_close_v2(h->handle);
+    js_free_rt(rt, h);
+}
 
 static void tjs_sqlite3_finalizer(JSRuntime *rt, JSValue val) {
     TJSSqlite3Handle *h = JS_GetOpaque(val, tjs_sqlite3_class_id);
     if (!h) {
         return;
     }
-    if (h->handle) {
-        sqlite3_close_v2(h->handle);
-    }
-    js_free_rt(rt, h);
+    h->closed = true;
+    tjs_sqlite3_release_handle(rt, h);
 }
 
 static JSClassDef tjs_sqlite3_class = {
@@ -71,6 +80,7 @@ static JSValue tjs_new_sqlite3(JSContext *ctx, sqlite3 *handle) {
     }
 
     h->handle = handle;
+    h->references = 1;
 
     JS_SetOpaque(obj, h);
     return obj;
@@ -85,7 +95,7 @@ static TJSSqlite3Handle *tjs_sqlite3_get_open(JSContext *ctx, JSValue obj) {
     if (!h) {
         return NULL;
     }
-    if (!h->handle) {
+    if (!h->handle || h->closed) {
         tjs_throw_errno_msg(ctx, UV_EBADF, "database closed");
         return NULL;
     }
@@ -93,6 +103,61 @@ static TJSSqlite3Handle *tjs_sqlite3_get_open(JSContext *ctx, JSValue obj) {
 }
 
 static JSClassID tjs_sqlite3_stmt_class_id;
+static JSClassID tjs_sqlite3_backup_class_id;
+
+typedef struct {
+    sqlite3_backup *handle;
+    sqlite3 *destination;
+    TJSSqlite3Handle *source;
+    JSValue owner;
+    bool done;
+} TJSSqlite3Backup;
+
+static int tjs_sqlite3_backup_release(JSRuntime *rt, TJSSqlite3Backup *backup) {
+    int result = SQLITE_OK;
+    if (backup->handle) {
+        result = sqlite3_backup_finish(backup->handle);
+        backup->handle = NULL;
+    }
+    if (backup->destination) {
+        sqlite3_close_v2(backup->destination);
+        backup->destination = NULL;
+    }
+    if (backup->source) {
+        TJSSqlite3Handle *source = backup->source;
+        backup->source = NULL;
+        source->backups--;
+        if (source->closed && source->backups == 0 && source->handle) {
+            sqlite3_close_v2(source->handle);
+            source->handle = NULL;
+        }
+        tjs_sqlite3_release_handle(rt, source);
+    }
+    JSValue owner = backup->owner;
+    backup->owner = JS_UNDEFINED;
+    JS_FreeValueRT(rt, owner);
+    return result;
+}
+
+static void tjs_sqlite3_backup_finalizer(JSRuntime *rt, JSValue value) {
+    TJSSqlite3Backup *backup = JS_GetOpaque(value, tjs_sqlite3_backup_class_id);
+    if (!backup)
+        return;
+    tjs_sqlite3_backup_release(rt, backup);
+    js_free_rt(rt, backup);
+}
+
+static void tjs_sqlite3_backup_mark(JSRuntime *rt, JSValue value, JS_MarkFunc *mark) {
+    TJSSqlite3Backup *backup = JS_GetOpaque(value, tjs_sqlite3_backup_class_id);
+    if (backup)
+        JS_MarkValue(rt, backup->owner, mark);
+}
+
+static JSClassDef tjs_sqlite3_backup_class = {
+    "SQLiteBackup",
+    .finalizer = tjs_sqlite3_backup_finalizer,
+    .gc_mark = tjs_sqlite3_backup_mark,
+};
 
 typedef struct {
     sqlite3_stmt *stmt;
@@ -288,7 +353,11 @@ static JSValue tjs_sqlite3_close(JSContext *ctx, JSValue this_val, int argc, JSV
     if (!h) {
         return JS_EXCEPTION;
     }
-    if (!h->handle) {
+    if (!h->handle || h->closed) {
+        return JS_UNDEFINED;
+    }
+    if (h->backups != 0) {
+        h->closed = true;
         return JS_UNDEFINED;
     }
 
@@ -298,6 +367,7 @@ static JSValue tjs_sqlite3_close(JSContext *ctx, JSValue this_val, int argc, JSV
     }
 
     h->handle = NULL;
+    h->closed = true;
 
     return JS_UNDEFINED;
 }
@@ -1191,7 +1261,7 @@ static JSValue tjs_sqlite3_create_aggregate(JSContext *ctx, JSValue this_val, in
 /* backupTo(destPath [, sourceName [, destName]]) — online copy via sqlite3_backup_*
  * Returns total page count of the completed backup (Node backup() result shape).
  */
-static JSValue tjs_sqlite3_backup_to(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+static JSValue tjs_sqlite3_backup_start(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int incremental) {
     TJSSqlite3Handle *h = tjs_sqlite3_get_open(ctx, this_val);
     if (!h)
         return JS_EXCEPTION;
@@ -1239,16 +1309,49 @@ static JSValue tjs_sqlite3_backup_to(JSContext *ctx, JSValue this_val, int argc,
 
     sqlite3 *dest = NULL;
     int pages = 0;
+    JSValue failure = JS_UNDEFINED;
     int result = sqlite3_open_v2(dest_path, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
-    if (result != SQLITE_OK)
+    if (result != SQLITE_OK) {
+        if (incremental)
+            failure = tjs__sqlite3_error(ctx, dest, result, -1);
         goto cleanup;
+    }
 
     sqlite3_backup *bak = sqlite3_backup_init(dest, dst_name, h->handle, src_name);
     if (!bak) {
         result = sqlite3_errcode(dest);
         if (result == SQLITE_OK)
             result = SQLITE_ERROR;
+        if (incremental)
+            failure = tjs__sqlite3_error(ctx, dest, result, -1);
         goto cleanup;
+    }
+
+    if (incremental) {
+        JSValue object = JS_NewObjectClass(ctx, tjs_sqlite3_backup_class_id);
+        TJSSqlite3Backup *backup = NULL;
+        if (!JS_IsException(object))
+            backup = js_mallocz(ctx, sizeof(*backup));
+        if (!backup) {
+            JS_FreeValue(ctx, object);
+            sqlite3_backup_finish(bak);
+            sqlite3_close_v2(dest);
+            JS_FreeCString(ctx, dest_path);
+            if (src_owned) JS_FreeCString(ctx, src_owned);
+            if (dst_owned) JS_FreeCString(ctx, dst_owned);
+            return JS_EXCEPTION;
+        }
+        backup->handle = bak;
+        backup->destination = dest;
+        backup->source = h;
+        backup->owner = JS_DupValue(ctx, this_val);
+        h->references++;
+        h->backups++;
+        JS_SetOpaque(object, backup);
+        JS_FreeCString(ctx, dest_path);
+        if (src_owned) JS_FreeCString(ctx, src_owned);
+        if (dst_owned) JS_FreeCString(ctx, dst_owned);
+        return object;
     }
 
     const int step_result = sqlite3_backup_step(bak, -1);
@@ -1266,8 +1369,53 @@ cleanup:
         JS_FreeCString(ctx, dst_owned);
 
     if (result != SQLITE_OK)
-        return tjs_throw_sqlite3_errno(ctx, result);
+        return JS_IsException(failure) ? failure : tjs_throw_sqlite3_errno(ctx, result);
     return JS_NewInt32(ctx, pages);
+}
+
+static JSValue tjs_sqlite3_backup_step(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    int pages = -1;
+    if (argc > 0 && !JS_IsUndefined(argv[0]) && JS_ToInt32(ctx, &pages, argv[0]))
+        return JS_EXCEPTION;
+    if (pages == 0)
+        return JS_ThrowRangeError(ctx, "backup pages must not be zero");
+    TJSSqlite3Backup *backup = JS_GetOpaque2(ctx, this_val, tjs_sqlite3_backup_class_id);
+    if (!backup)
+        return JS_EXCEPTION;
+    if (!backup->handle)
+        return JS_ThrowTypeError(ctx, "backup has been finished");
+
+    int result = backup->done ? SQLITE_DONE : sqlite3_backup_step(backup->handle, pages);
+    if (result != SQLITE_OK && result != SQLITE_DONE && result != SQLITE_BUSY && result != SQLITE_LOCKED) {
+        JSValue error = tjs__sqlite3_error(ctx, backup->destination, result, -1);
+        tjs_sqlite3_backup_release(JS_GetRuntime(ctx), backup);
+        return error;
+    }
+    backup->done = result == SQLITE_DONE;
+    JSValue progress = JS_NewObject(ctx);
+    if (JS_IsException(progress)) {
+        tjs_sqlite3_backup_release(JS_GetRuntime(ctx), backup);
+        return progress;
+    }
+    if (JS_DefinePropertyValueStr(ctx, progress, "done", JS_NewBool(ctx, backup->done), JS_PROP_C_W_E) < 0
+        || JS_DefinePropertyValueStr(ctx, progress, "busy", JS_NewBool(ctx, result == SQLITE_BUSY || result == SQLITE_LOCKED), JS_PROP_C_W_E) < 0
+        || JS_DefinePropertyValueStr(ctx, progress, "totalPages", JS_NewInt32(ctx, sqlite3_backup_pagecount(backup->handle)), JS_PROP_C_W_E) < 0
+        || JS_DefinePropertyValueStr(ctx, progress, "remainingPages", JS_NewInt32(ctx, sqlite3_backup_remaining(backup->handle)), JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, progress);
+        tjs_sqlite3_backup_release(JS_GetRuntime(ctx), backup);
+        return JS_EXCEPTION;
+    }
+    return progress;
+}
+
+static JSValue tjs_sqlite3_backup_finish(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSSqlite3Backup *backup = JS_GetOpaque2(ctx, this_val, tjs_sqlite3_backup_class_id);
+    if (!backup)
+        return JS_EXCEPTION;
+    int result = tjs_sqlite3_backup_release(JS_GetRuntime(ctx), backup);
+    if (result != SQLITE_OK)
+        return tjs_throw_sqlite3_errno(ctx, result);
+    return JS_UNDEFINED;
 }
 
 /* createFunction(name, nArg, func [, options])
@@ -2110,7 +2258,13 @@ static const JSCFunctionListEntry tjs_sqlite3_proto_funcs[] = {
     TJS_CFUNC_DEF("busyTimeout", 1, tjs_sqlite3_busy_timeout),
     TJS_CFUNC_DEF("createFunction", 4, tjs_sqlite3_create_function),
     TJS_CFUNC_DEF("createAggregate", 4, tjs_sqlite3_create_aggregate),
-    TJS_CFUNC_DEF("backupTo", 3, tjs_sqlite3_backup_to),
+    TJS_CFUNC_MAGIC_DEF("backupTo", 3, tjs_sqlite3_backup_start, 0),
+    TJS_CFUNC_MAGIC_DEF("createBackup", 3, tjs_sqlite3_backup_start, 1),
+};
+
+static const JSCFunctionListEntry tjs_sqlite3_backup_proto_funcs[] = {
+    TJS_CFUNC_DEF("step", 1, tjs_sqlite3_backup_step),
+    TJS_CFUNC_DEF("finish", 0, tjs_sqlite3_backup_finish),
 };
 
 static const JSCFunctionListEntry tjs_sqlite3_stmt_proto_funcs[] = {
@@ -2165,6 +2319,19 @@ void tjs__mod_sqlite3_init(JSContext *ctx, JSValue ns) {
     JSValue handle_proto = JS_NewObject(ctx);
     JS_SetPropertyFunctionList(ctx, handle_proto, tjs_sqlite3_proto_funcs, countof(tjs_sqlite3_proto_funcs));
     JS_SetClassProto(ctx, tjs_sqlite3_class_id, handle_proto);
+
+    if (JS_NewClassID(rt, &tjs_sqlite3_backup_class_id) == JS_INVALID_CLASS_ID) {
+        JS_ThrowInternalError(ctx, "failed to allocate SQLite backup class ID");
+        return;
+    }
+    if (!JS_IsRegisteredClass(rt, tjs_sqlite3_backup_class_id) &&
+        JS_NewClass(rt, tjs_sqlite3_backup_class_id, &tjs_sqlite3_backup_class) < 0) {
+        JS_ThrowInternalError(ctx, "failed to register SQLite backup class");
+        return;
+    }
+    JSValue backup_proto = JS_NewObject(ctx);
+    JS_SetPropertyFunctionList(ctx, backup_proto, tjs_sqlite3_backup_proto_funcs, countof(tjs_sqlite3_backup_proto_funcs));
+    JS_SetClassProto(ctx, tjs_sqlite3_backup_class_id, backup_proto);
 
     /* Statement object */
     if (JS_NewClassID(rt, &tjs_sqlite3_stmt_class_id) == JS_INVALID_CLASS_ID) {
