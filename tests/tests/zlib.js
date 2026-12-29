@@ -278,6 +278,76 @@ await test('zlib.Inflate - getTotalIn/Out', () => {
     assert(typeof totalOut === 'number', 'getTotalOut should return number');
 });
 
+await test('zlib streams retain preset dictionaries across split headers and resets', () => {
+    const phrase = 'the quick brown cat sleeps all day ';
+    const dictionary = encode('!' + phrase + '?').subarray(1, -1);
+    const input = encode(phrase.repeat(12));
+    const frame = Uint8Array.of(40, 176, 233, 46, 12, 162, 43, 25, 85, 50, 232, 149, 0, 0, 234, 50, 151, 141);
+    const encoder = new zlib.Deflate(6, 0, 8, 10, dictionary);
+    const decoder = new zlib.Unzip(0, dictionary);
+    const rawEncoder = new zlib.DeflateRaw(6, 0, 8, 10, dictionary);
+    const rawDecoder = new zlib.InflateRaw(10, dictionary);
+    dictionary.fill(0);
+    for (let pass = 0; pass < 2; pass++) {
+        const compressed = encoder.finish(input);
+        assertEquals(compressed[0], frame[0]);
+        assertEquals(compressed[1] & 0x20, 0x20);
+        assertEquals(encoder.getTotalIn(), input.length);
+        const encoded = pass === 0 ? frame : compressed;
+        assertEquals(decoder.inflate(encoded.subarray(0, 3)).length, 0);
+        assertEquals(decoder.inflate(encoded.subarray(3, 6)).length, 0);
+        assertEquals(decoder.getTotalIn(), 6);
+        assert(arraysEqual(decoder.inflate(encoded.subarray(6)), input));
+        assertEquals(decoder.getTotalIn(), encoded.length);
+        const raw = rawEncoder.finish(input);
+        assert(arraysEqual(rawDecoder.inflate(pass === 0 ? frame.subarray(6, -4) : raw), input));
+        for (const stream of [encoder, decoder, rawEncoder, rawDecoder]) stream.reset();
+    }
+});
+
+await test('zlib.Inflate distinguishes dictionary failures from invalid windows and recovers on reset', () => {
+    const input = encode('preset dictionary '.repeat(16));
+    const packed = new zlib.Deflate(4, 0, 8, 12, input).finish(input);
+    for (const [dictionary, message] of [[undefined, 'Missing dictionary'], [encode('other'), 'Bad dictionary']]) {
+        const decoder = new zlib.Inflate(12, dictionary);
+        let failure;
+        try {
+            decoder.inflate(packed);
+        } catch (error) {
+            failure = error;
+        }
+        assertEquals(failure?.code, 'Z_NEED_DICT');
+        assertEquals(failure.errno, 2);
+        assertEquals(failure.message, message);
+        decoder.reset();
+        assert(arraysEqual(decoder.inflate(new zlib.Deflate(4, 0, 8, 12).finish(input)), input));
+    }
+    let failure;
+    try {
+        new zlib.Inflate(10, input).inflate(packed);
+    } catch (error) {
+        failure = error;
+    }
+    assert(failure instanceof TypeError && failure.message.includes('invalid window size'));
+});
+
+await test('zlib streams tolerate reentrant close during argument conversion', () => {
+    const bytes = encode('dictionary');
+    for (const action of ['deflate', 'inflate', 'params']) {
+        const stream = action === 'inflate' ? new zlib.Inflate(12, bytes) : new zlib.Deflate(4, 0, 8, 12, bytes);
+        const argument = { valueOf() { stream.close(); return 0; } };
+        let failure;
+        try {
+            if (action === 'params') stream.params(4, argument);
+            else stream[action](bytes, argument);
+        } catch (error) {
+            failure = error;
+        }
+        assert(failure instanceof TypeError, action + ' must not continue with released state');
+        stream.close();
+    }
+});
+
 
 // ========== Error Handling ==========
 await test('zlib - invalid data throws', () => {

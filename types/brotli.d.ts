@@ -2,11 +2,12 @@
  * Brotli compression/decompression module for circu.js
  *
  * Available when the runtime is built against system libbrotli
- * (`CJS_HAVE_BROTLI`). Check `available` at runtime.
+ * (`CJS_HAVE_BROTLI`). Module lookup returns null in other builds.
  *
  * @example  One-shot round trip
  * ```typescript
  * const brotli = import.meta.use('brotli')
+ * if (!brotli) throw new Error('Brotli is unavailable');
  *
  * const data = import.meta.use('engine').encodeString('Hello, World!'.repeat(100));
  * const compressed = brotli.compress(data, { quality: 11, mode: brotli.MODE_TEXT });
@@ -15,6 +16,7 @@
  * @example  Streaming
  * ```typescript
  * const brotli = import.meta.use('brotli')
+ * if (!brotli) throw new Error('Brotli is unavailable');
  *
  * const enc = brotli.createCompress({ quality: 9 });
  * const head = enc.compress(chunk1);
@@ -23,6 +25,8 @@
  */
 declare namespace CModuleBrotli {
     type BufferSource = ArrayBuffer | ArrayBufferView;
+
+    export const sharedDictionary: boolean;
 
     /** Encoder mode: matches BROTLI_MODE_* */
     type BrotliMode = number;
@@ -51,30 +55,28 @@ declare namespace CModuleBrotli {
         largeWindow?: boolean;
     }
 
+    interface BrotliStream {
+        close(): void;
+        getTotalIn(): number;
+        getTotalOut(): number;
+    }
+
     /** Streaming Brotli encoder */
-    interface BrotliCompress {
+    interface BrotliCompress extends BrotliStream {
         /** Feed data, returning any compressed bytes produced so far */
         compress(data?: BufferSource): Uint8Array;
         /** Flush buffered output; the result is a decodable prefix */
         flush(): Uint8Array;
         /** Finish the stream, emitting the final bytes */
         finish(data?: BufferSource): Uint8Array;
-        /** Total bytes fed in */
-        getTotalIn(): number;
-        /** Total compressed bytes produced */
-        getTotalOut(): number;
     }
 
     /** Streaming Brotli decoder */
-    interface BrotliDecompress {
+    interface BrotliDecompress extends BrotliStream {
         /** Feed compressed data, returning any decoded bytes produced so far */
         decompress(data: BufferSource): Uint8Array;
         /** Finish and reject a truncated compressed stream. */
         finish(): Uint8Array;
-        /** Total compressed bytes consumed */
-        getTotalIn(): number;
-        /** Total decoded bytes produced */
-        getTotalOut(): number;
     }
 
     /**
@@ -91,10 +93,10 @@ declare namespace CModuleBrotli {
     export function decompress(data: BufferSource, options?: DecompressOptions): Uint8Array;
 
     /** Create a streaming encoder */
-    export function createCompress(options?: number | CompressOptions): BrotliCompress;
+    export function createCompress(options?: number | CompressOptions | Uint32Array, dictionary?: BufferSource): BrotliCompress;
 
     /** Create a streaming decoder */
-    export function createDecompress(options?: DecompressOptions): BrotliDecompress;
+    export function createDecompress(options?: DecompressOptions | Uint32Array, dictionary?: BufferSource): BrotliDecompress;
 
     /** Upper bound on the compressed size of `length` input bytes */
     export function maxCompressedSize(length: number): number;

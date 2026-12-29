@@ -337,7 +337,7 @@ declare namespace CModuleZLib {
          * @param strategy - Compression strategy (default: DEFAULT_STRATEGY)
          * @param memLevel - Memory level 1-9 (default: 8)
          */
-        constructor(level?: number, strategy?: number, memLevel?: number);
+        constructor(level?: number, strategy?: number, memLevel?: number, windowBits?: number, dictionary?: Uint8Array);
 
         /**
          * Process input data (incremental compression)
@@ -365,6 +365,7 @@ declare namespace CModuleZLib {
          * Reset compression state for reuse
          */
         reset(): void;
+        close(): void;
 
         /**
          * Change compression parameters on the fly
@@ -390,12 +391,12 @@ declare namespace CModuleZLib {
 
     /** GZIP compression stream. */
     export class Gzip extends Deflate {
-        constructor(level?: number, strategy?: number, memLevel?: number);
+        constructor(level?: number, strategy?: number, memLevel?: number, windowBits?: number, dictionary?: Uint8Array);
     }
 
     /** Raw DEFLATE compression stream without a zlib header. */
     export class DeflateRaw extends Deflate {
-        constructor(level?: number, strategy?: number, memLevel?: number);
+        constructor(level?: number, strategy?: number, memLevel?: number, windowBits?: number, dictionary?: Uint8Array);
     }
 
     // ============================================================================
@@ -407,7 +408,7 @@ declare namespace CModuleZLib {
      */
     export class Inflate {
         /** Create a DEFLATE decompression stream. */
-        constructor();
+        constructor(windowBits?: number, dictionary?: Uint8Array);
 
         /**
          * Process compressed input data (incremental decompression)
@@ -443,6 +444,7 @@ declare namespace CModuleZLib {
          * Reset decompression state for reuse
          */
         reset(): void;
+        close(): void;
 
         /**
          * Get total bytes processed (input)
@@ -459,17 +461,17 @@ declare namespace CModuleZLib {
 
     /** GZIP decompression stream. */
     export class Gunzip extends Inflate {
-        constructor();
+        constructor(windowBits?: number, dictionary?: Uint8Array);
     }
 
     /** Raw DEFLATE decompression stream without a zlib header. */
     export class InflateRaw extends Inflate {
-        constructor();
+        constructor(windowBits?: number, dictionary?: Uint8Array);
     }
 
     /** Decompression stream that auto-detects zlib or gzip wrappers. */
     export class Unzip extends Inflate {
-        constructor();
+        constructor(windowBits?: number, dictionary?: Uint8Array);
     }
 
     // ============================================================================
