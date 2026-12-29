@@ -32,8 +32,6 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "sqlite-error-names.h"
-
 #define TJS_SQLITE3_MAX_SAFE_INTEGER INT64_C(9007199254740991)
 
 static JSClassID tjs_sqlite3_class_id;
@@ -247,8 +245,11 @@ static JSValue tjs_sqlite3_error_code_name(JSContext *ctx, JSValue this_val, int
         return JS_EXCEPTION;
     if (!(code >= 0 && code <= INT_MAX) || code != (int)code)
         return JS_UNDEFINED;
-    const char *name = tjs_sqlite3_error_name((int)code);
-    return name ? JS_NewString(ctx, name) : JS_UNDEFINED;
+    switch ((int)code) {
+#include "sqlite3-error-names.inc"
+        default:
+            return JS_UNDEFINED;
+    }
 }
 
 JSValue tjs_throw_sqlite3_errno(JSContext *ctx, int err) {
@@ -264,21 +265,6 @@ JSValue tjs_throw_sqlite3_errno(JSContext *ctx, int err) {
         obj = JS_NULL;
     }
     return JS_Throw(ctx, obj);
-}
-
-static JSValue tjs_sqlite3_error_code_name(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
-    if (argc < 1) {
-        return JS_ThrowTypeError(ctx, "errorCodeName(errno) requires a result code");
-    }
-    int result_code;
-    if (JS_ToInt32(ctx, &result_code, argv[0])) {
-        return JS_EXCEPTION;
-    }
-    switch (result_code) {
-#include "sqlite3-error-names.inc"
-        default:
-            return JS_UNDEFINED;
-    }
 }
 
 /**
@@ -2568,7 +2554,6 @@ static const JSCFunctionListEntry tjs_sqlite3_stmt_proto_funcs[] = {
 
 static const JSCFunctionListEntry tjs_sqlite3_funcs[] = {
     TJS_CFUNC_DEF("open", 2, tjs_sqlite3_open),
-    TJS_CFUNC_DEF("errorCodeName", 1, tjs_sqlite3_error_code_name),
     TJS_CFUNC_DEF("errorCodeName", 1, tjs_sqlite3_error_code_name),
     TJS_CONST2("O_CREATE", SQLITE_OPEN_CREATE),
     TJS_CONST2("O_READONLY", SQLITE_OPEN_READONLY),

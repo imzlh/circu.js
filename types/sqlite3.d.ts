@@ -235,7 +235,6 @@ declare namespace CModuleSQLite3 {
      * @returns A database connection handle
      */
     export function open(filename: string, flags: number): Sqlite3Handle;
-    export function errorCodeName(errno: number): string | undefined;
     export function errorCodeName(code: number): string | undefined;
 
     /**
