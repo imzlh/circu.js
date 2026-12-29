@@ -351,6 +351,7 @@ endif()
 
 add_library(libcjs STATIC
     src/binary.c
+    src/blake2b.c
     src/capability.c
     src/mod_error.c
     src/mem.c

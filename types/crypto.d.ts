@@ -158,7 +158,11 @@ declare namespace CModuleCrypto {
      */
     export function sha3_512(data: BufferSource): ArrayBuffer;
 
+    export function md4(data: BufferSource): ArrayBuffer;
+
     export function blake2b512(data: BufferSource): ArrayBuffer;
+
+    export function blake2b(digestLength: number, data: BufferSource, key?: BufferSource): ArrayBuffer;
 
     export function blake2s256(data: BufferSource): ArrayBuffer;
 
@@ -352,9 +356,17 @@ declare namespace CModuleCrypto {
     /** Create SHA3-512 hash object for streaming. */
     export function createSha3_512(): Hash;
 
+    export function createMd4(): Hash;
+
     export function createBlake2b512(): Hash;
 
+    export function createBlake2b(digestLength: number, key?: BufferSource): Hash;
+
     export function createBlake2s256(): Hash;
+
+    export function createShake128(outputLength?: number): Hash;
+
+    export function createShake256(outputLength?: number): Hash;
 
     // ============================================================================
     // Streaming HMAC
