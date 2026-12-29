@@ -92,6 +92,58 @@ await test('sqlite3.filename - schema conversion can close the database', () => 
     }
 });
 
+await test('sqlite3.backupTo - lock failures release resources and allow retry', () => {
+    const directory = `${os.tmpDir}/cno-sqlite-backup-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const destinationPath = `${directory}/destination.db`;
+    let source;
+    let destination;
+    fs.mkdir(directory, 0o700);
+    try {
+        source = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+        source.exec('CREATE TABLE item(value); INSERT INTO item VALUES (7); BEGIN IMMEDIATE; INSERT INTO item VALUES (8)');
+        let lockedError;
+        try {
+            source.backupTo(destinationPath);
+        } catch (error) {
+            lockedError = error;
+        }
+        assert(lockedError?.errno === 5 || lockedError?.errno === 6);
+        assertEquals(source.inTransaction(), true);
+        source.exec('ROLLBACK');
+        assert(source.backupTo(destinationPath) > 0);
+
+        destination = sqlite3.open(destinationPath, sqlite3.O_READWRITE);
+        destination.exec('BEGIN IMMEDIATE; INSERT INTO item VALUES (9)');
+        let busyError;
+        try {
+            source.backupTo(destinationPath);
+        } catch (error) {
+            busyError = error;
+        }
+        assertEquals(busyError?.errno, 5);
+        assertEquals(destination.inTransaction(), true);
+        destination.exec('ROLLBACK');
+        source.exec('INSERT INTO item VALUES (10)');
+        assert(source.backupTo(destinationPath) > 0);
+        const statement = destination.prepare('SELECT value FROM item ORDER BY value');
+        try {
+            const rows = statement.all();
+            assertEquals(rows.length, 2);
+            assertEquals(rows[0].value, 7);
+            assertEquals(rows[1].value, 10);
+        } finally {
+            statement.finalize();
+        }
+    } finally {
+        destination?.close();
+        source?.close();
+        for (const name of fs.readdir(directory)) {
+            fs.unlink(`${directory}/${name}`);
+        }
+        fs.rmdir(directory);
+    }
+});
+
 // ========== SQL Execution ==========
 await test('sqlite3.exec - basic SQL execution', () => {
     const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);

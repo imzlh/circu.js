@@ -1238,63 +1238,35 @@ static JSValue tjs_sqlite3_backup_to(JSContext *ctx, JSValue this_val, int argc,
     TJS_CAPABILITY_REVALIDATE(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_READ | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "sqlite3.backupTo", dest_path), (dst_owned ? JS_FreeCString(ctx, dst_owned) : (void)0, src_owned ? JS_FreeCString(ctx, src_owned) : (void)0, JS_FreeCString(ctx, dest_path)), do { h = tjs_sqlite3_get_open(ctx, this_val); if (!h) { JS_FreeCString(ctx, dest_path); if (src_owned) JS_FreeCString(ctx, src_owned); if (dst_owned) JS_FreeCString(ctx, dst_owned); return JS_EXCEPTION; } } while (0));
 
     sqlite3 *dest = NULL;
-    int r = sqlite3_open_v2(dest_path, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
-    if (r != SQLITE_OK) {
-        JS_FreeCString(ctx, dest_path);
-        if (src_owned)
-            JS_FreeCString(ctx, src_owned);
-        if (dst_owned)
-            JS_FreeCString(ctx, dst_owned);
-        if (dest)
-            sqlite3_close_v2(dest);
-        return tjs_throw_sqlite3_errno(ctx, r);
-    }
+    int pages = 0;
+    int result = sqlite3_open_v2(dest_path, &dest, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (result != SQLITE_OK)
+        goto cleanup;
 
     sqlite3_backup *bak = sqlite3_backup_init(dest, dst_name, h->handle, src_name);
     if (!bak) {
-        int err = sqlite3_errcode(dest);
-        sqlite3_close_v2(dest);
-        JS_FreeCString(ctx, dest_path);
-        if (src_owned)
-            JS_FreeCString(ctx, src_owned);
-        if (dst_owned)
-            JS_FreeCString(ctx, dst_owned);
-        return tjs_throw_sqlite3_errno(ctx, err != SQLITE_OK ? err : SQLITE_ERROR);
+        result = sqlite3_errcode(dest);
+        if (result == SQLITE_OK)
+            result = SQLITE_ERROR;
+        goto cleanup;
     }
 
-    do {
-        r = sqlite3_backup_step(bak, -1);
-    } while (r == SQLITE_OK || r == SQLITE_BUSY || r == SQLITE_LOCKED);
+    const int step_result = sqlite3_backup_step(bak, -1);
+    pages = sqlite3_backup_pagecount(bak);
+    const int finish_result = sqlite3_backup_finish(bak);
+    result = step_result == SQLITE_DONE ? finish_result : step_result;
 
-    int pages = sqlite3_backup_pagecount(bak);
-    int fin = sqlite3_backup_finish(bak);
-    if (r != SQLITE_DONE) {
-        int err = r != SQLITE_OK ? r : fin;
+cleanup:
+    if (dest)
         sqlite3_close_v2(dest);
-        JS_FreeCString(ctx, dest_path);
-        if (src_owned)
-            JS_FreeCString(ctx, src_owned);
-        if (dst_owned)
-            JS_FreeCString(ctx, dst_owned);
-        return tjs_throw_sqlite3_errno(ctx, err);
-    }
-    if (fin != SQLITE_OK) {
-        sqlite3_close_v2(dest);
-        JS_FreeCString(ctx, dest_path);
-        if (src_owned)
-            JS_FreeCString(ctx, src_owned);
-        if (dst_owned)
-            JS_FreeCString(ctx, dst_owned);
-        return tjs_throw_sqlite3_errno(ctx, fin);
-    }
-
-    sqlite3_close_v2(dest);
     JS_FreeCString(ctx, dest_path);
     if (src_owned)
         JS_FreeCString(ctx, src_owned);
     if (dst_owned)
         JS_FreeCString(ctx, dst_owned);
 
+    if (result != SQLITE_OK)
+        return tjs_throw_sqlite3_errno(ctx, result);
     return JS_NewInt32(ctx, pages);
 }
 
