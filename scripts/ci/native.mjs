@@ -76,6 +76,7 @@ function configure(blob = '') {
         const vcpkgRoot = process.env.VCPKG_ROOT;
         if (!vcpkgRoot) throw new Error('VCPKG_ROOT is required; initialize vcpkg first');
         args.push('-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl',
+            '-DVCPKG_MANIFEST_FEATURES=brotli;zstd',
             `-DCMAKE_TOOLCHAIN_FILE=${requiredFile(join(vcpkgRoot, 'scripts/buildsystems/vcpkg.cmake'))}`,
             `-DVCPKG_TARGET_TRIPLET=${triplet}`,
             `-DVCPKG_HOST_TRIPLET=${process.arch === 'arm64' ? 'arm64' : 'x64'}-windows`,
@@ -203,7 +204,7 @@ function build() {
             ? 'macOS: compiled bytecode must be embedded through CMake CJS_BLOB_C before code signing. Runtime dylibs are bundled in lib/.'
             : windows
                 ? 'Keep all bundled DLLs beside both executables.'
-                : 'Linux binaries use the Ubuntu 24.04 system libraries (curl, OpenSSL, SQLite, ffi, zlib, expat and brotli).',
+                : 'Linux binaries use the Ubuntu 24.04 system libraries (curl, OpenSSL, SQLite, ffi, zlib, expat, Brotli and Zstandard).',
         asan ? 'This Debug build also requires the AddressSanitizer runtime.' : '',
         '',
     ].filter((line, index, lines) => line || index === lines.length - 1).join('\n'));

@@ -10,7 +10,7 @@ case "$libc" in
         apt-get install -y --no-install-recommends \
             ca-certificates build-essential cmake git ninja-build pkg-config \
             binutils coreutils file libcurl4-openssl-dev libltdl-dev \
-            libffi-dev libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev libbrotli-dev
+            libffi-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev libexpat1-dev libbrotli-dev
         archive="cjs-linux-$target"
         ;;
     musl)
@@ -20,7 +20,7 @@ case "$libc" in
             binutils coreutils file \
             sqlite-dev sqlite-static openssl-dev openssl-libs-static \
             zlib-dev zlib-static expat-dev expat-static libffi-dev libtool \
-            curl-dev curl-static brotli-dev brotli-static \
+            curl-dev curl-static brotli-dev brotli-static zstd-dev \
             nghttp2-static zstd-static libpsl-static libidn2-static libunistring-static
         archive="cjs-linux-musl-$target"
         ;;

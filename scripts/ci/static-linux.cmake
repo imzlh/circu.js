@@ -9,8 +9,7 @@ set(CURL_NO_CURL_CMAKE TRUE)
 function(_cjs_link_static_dependency_closure)
     find_package(PkgConfig REQUIRED)
     execute_process(
-        COMMAND "${PKG_CONFIG_EXECUTABLE}" --static --libs
-            libcurl openssl sqlite3 expat libffi libbrotlidec libbrotlienc
+        COMMAND "${PKG_CONFIG_EXECUTABLE}" --static --libs libcurl openssl sqlite3 expat libffi
         RESULT_VARIABLE _result
         OUTPUT_VARIABLE _libraries
         ERROR_VARIABLE _error
