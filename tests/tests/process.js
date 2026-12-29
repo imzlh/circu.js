@@ -455,6 +455,47 @@ await test('proc.spawnSync - input', () => {
     assertEquals(stdout, 'sync input', 'Should write input to stdin');
 });
 
+await test('proc.spawnSync - terminates at the pipe limit without losing captured bytes', () => {
+    const result = proc.spawnSync(['sh', '-c', 'printf %s "$0"; exec sleep 2'], {
+        argv0: 'sh', maxBuffer: 1, killSignal: signals.signals.SIGKILL,
+    });
+    assertEquals(engine.decodeString(result.stdout), 'sh');
+    assertEquals(result.signal, signals.signals.SIGKILL);
+    assertEquals(result.status, null);
+    assert(!proc.isAlive(result.pid), 'Synchronous child must be reaped before returning');
+});
+
+await test('proc.spawnSync - enforces a timeout when all stdio is ignored', () => {
+    const result = proc.spawnSync(['sleep', '2'], {
+        timeout: 40, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+    });
+    assertEquals(result.signal, signals.signals.SIGTERM);
+    assertEquals(result.status, null);
+    assert(!proc.isAlive(result.pid), 'Timed out child must be reaped before returning');
+});
+
+await test('proc.spawn - sync and async redirections share the borrowed offset', async () => {
+    const files = import.meta.use('asyncfs');
+    const log = await files.mkstemp(os.tmpDir + '/cjs-child-XXXXXX');
+    const path = log.path;
+    try {
+        const output = log.fileno();
+        const command = ['sh', '-c', 'printf A; printf B >&2'];
+        const options = { stdout: output, stderr: output };
+        const sync = proc.spawnSync(command, options);
+        assertEquals(sync.status, 0);
+        assertEquals(sync.stdout, null);
+        assertEquals(sync.stderr, null);
+        const child = proc.spawn(command, options);
+        assertEquals((await child.wait()).exit_status, 0);
+        await log.write(engine.encodeString('!'));
+        assertEquals(engine.decodeString(await files.readFile(path)), 'ABAB!');
+    } finally {
+        await log.close();
+        await files.unlink(path);
+    }
+});
+
 // ========== Process Kill ==========
 await test('proc.kill - kill process with signal', async () => {
     const child = proc.spawn(['sleep', '10']);

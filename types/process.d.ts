@@ -29,8 +29,10 @@ declare namespace CModuleProcess {
         stdioExtra?: Array<StdioOption | null | undefined>;
         /** Working directory */
         cwd?: string;
-        /** Override argv[0] for an asynchronously spawned child */
         argv0?: string;
+        timeout?: number;
+        maxBuffer?: number;
+        killSignal?: CModuleSignals.Signal;
         /** Environment variables */
         env?: Record<string, string>;
         /** Clear inherited environment before applying env */
@@ -161,6 +163,8 @@ declare namespace CModuleProcess {
          * @param signal Signal number from `signals.signals` (default SIGTERM)
          */
         kill(signal?: CModuleSignals.Signal): void;
+        ref(): void;
+        unref(): void;
 
         /**
          * Resize PTY window (PTY mode only)
@@ -196,6 +200,8 @@ declare namespace CModuleProcess {
         waitSync(): ExitInfo;
         /** Send a signal to the forked child. */
         kill(signal?: CModuleSignals.Signal): void;
+        ref(): void;
+        unref(): void;
     }
 
     /**

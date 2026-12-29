@@ -154,6 +154,43 @@ static void test_environment_atfork_handlers_unlock_both_processes(void) {
     TJS_FreeRuntime(runtime);
 }
 
+static void test_spawn_sync_inherits_cloexec_stdio(void) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    int original = dup(STDOUT_FILENO);
+    CHECK_GE(original, 0);
+    int original_flags = fcntl(STDOUT_FILENO, F_GETFD);
+    CHECK_GE(original_flags, 0);
+    char output_path[] = "/tmp/cno-spawn-sync-output-XXXXXX";
+    int output = mkstemp(output_path);
+    CHECK_GE(output, 0);
+    CHECK_EQ(unlink(output_path), 0);
+    CHECK_EQ(dup2(output, STDOUT_FILENO), STDOUT_FILENO);
+    CHECK_EQ(fcntl(STDOUT_FILENO, F_SETFD, FD_CLOEXEC), 0);
+
+    const char *source =
+        "process.spawnSync(['/bin/sh', '-c', 'printf retained'],"
+        " { stdout: 1, stderr: 'ignore' }).status";
+    JSValue result = JS_Eval(ctx, source, strlen(source),
+                             "<process-stdio>", JS_EVAL_TYPE_GLOBAL);
+    CHECK_EQ(dup2(original, STDOUT_FILENO), STDOUT_FILENO);
+    CHECK_EQ(fcntl(STDOUT_FILENO, F_SETFD, original_flags), 0);
+    close(original);
+    CHECK_EQ(lseek(output, 0, SEEK_SET), 0);
+    char bytes[16];
+    ssize_t length = read(output, bytes, sizeof(bytes));
+    close(output);
+    if (JS_IsException(result)) TJS_DumpException(ctx);
+    CHECK(!JS_IsException(result));
+    int32_t status;
+    CHECK_EQ(JS_ToInt32(ctx, &status, result), 0);
+    JS_FreeValue(ctx, result);
+    TJS_FreeRuntime(runtime);
+    CHECK_EQ(status, 0);
+    CHECK_EQ(length, strlen("retained"));
+    CHECK_EQ(memcmp(bytes, "retained", length), 0);
+}
+
 static void test_spawn_sync_reaps_after_poll_error(void) {
     TJSRuntime *runtime = new_runtime();
     JSContext *ctx = runtime->main_ctx;
@@ -589,14 +626,14 @@ static void test_teardown_reaps_children(void) {
     }
 }
 
-static void test_teardown_does_not_wait_after_kill_failure(void) {
+static void test_teardown_transfers_wait_ownership(bool unreferenced) {
     TJSRuntime *runtime = new_runtime();
     JSContext *ctx = runtime->main_ctx;
     JSValue children = eval(ctx,
         "globalThis.children = ["
-        " process.spawn(['/bin/sleep', '60']).pid,"
-        " process.spawn(['/bin/sleep', '60']).pid"
-        "]; children");
+        " process.spawn(['/bin/sleep', '60']),"
+        " process.spawn(['/bin/sleep', '60'])"
+        "]; children.map(child => child.pid)");
     int32_t pids[2];
     for (unsigned i = 0; i < countof(pids); i++) {
         JSValue child_pid = JS_GetPropertyUint32(ctx, children, i);
@@ -605,6 +642,13 @@ static void test_teardown_does_not_wait_after_kill_failure(void) {
         JS_FreeValue(ctx, child_pid);
     }
     JS_FreeValue(ctx, children);
+    CHECK(uv_loop_alive(&runtime->loop));
+    JS_FreeValue(ctx, eval(ctx, "children.forEach(child => {child.unref(); child.unref()})"));
+    CHECK(!uv_loop_alive(&runtime->loop));
+    if (!unreferenced) {
+        JS_FreeValue(ctx, eval(ctx, "children.forEach(child => {child.ref(); child.ref()})"));
+        CHECK(uv_loop_alive(&runtime->loop));
+    }
 
     struct sigaction timeout_action = { 0 };
     struct sigaction previous_action;
@@ -615,6 +659,7 @@ static void test_teardown_does_not_wait_after_kill_failure(void) {
     alarm(5);
     fail_kill_pids[0] = (pid_t)pids[0];
     fail_kill_pids[1] = (pid_t)pids[1];
+    injected_kill_failures = 0;
     fail_kill_pid_count = countof(fail_kill_pids);
     TJS_FreeRuntime(runtime);
     alarm(0);
@@ -623,7 +668,7 @@ static void test_teardown_does_not_wait_after_kill_failure(void) {
     fail_kill_pids[1] = 0;
     teardown_watchdog_pid = 0;
     CHECK_EQ(sigaction(SIGALRM, &previous_action, NULL), 0);
-    CHECK_EQ(injected_kill_failures, countof(pids));
+    CHECK_EQ(injected_kill_failures, unreferenced ? 0 : countof(pids));
 
     for (unsigned i = 0; i < countof(pids); i++)
         CHECK_EQ(syscall(SYS_kill, (pid_t)pids[i], SIGKILL), 0);
@@ -670,6 +715,7 @@ int main(void) {
     test_wait_init_reentry(true);
     test_wait_init_reentry(false);
     test_environment_atfork_handlers_unlock_both_processes();
+    test_spawn_sync_inherits_cloexec_stdio();
     test_spawn_sync_reaps_after_poll_error();
     test_spawn_sync_resets_child_signal_mask();
     test_process_classes_across_runtimes();
@@ -677,6 +723,7 @@ int main(void) {
     test_fork_last_job();
     test_fork_rejects_unref_timer();
     test_teardown_reaps_children();
-    test_teardown_does_not_wait_after_kill_failure();
+    test_teardown_transfers_wait_ownership(false);
+    test_teardown_transfers_wait_ownership(true);
     return 0;
 }
