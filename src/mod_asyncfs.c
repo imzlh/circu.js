@@ -347,14 +347,6 @@ static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base) {
     if (fr->req.fs_type != UV_FS_OPEN || fr->cancel_wake_fd >= 0 ||
         !fr->req.path || (fr->open_flags & O_NONBLOCK)) return;
 
-    /* The thread pool clears work under wq_mutex on completion; io_uring has no done callback. */
-    if (fr->req.work_req.done != NULL) {
-        uv_mutex_lock(&base->trt->loop.wq_mutex);
-        bool running = fr->req.work_req.work != NULL;
-        uv_mutex_unlock(&base->trt->loop.wq_mutex);
-        if (!running) return;
-    }
-
     int access = fr->open_flags & O_ACCMODE;
     if (access == O_RDWR) return;
 
@@ -363,6 +355,12 @@ static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base) {
 
     int wake_flags = (access == O_WRONLY ? O_RDONLY : O_WRONLY) | O_NONBLOCK | O_CLOEXEC;
     for (int attempt = 0; attempt < 2000; attempt++) {
+        if (fr->req.work_req.done != NULL) {
+            uv_mutex_lock(&base->trt->loop.wq_mutex);
+            bool running = fr->req.work_req.work != NULL;
+            uv_mutex_unlock(&base->trt->loop.wq_mutex);
+            if (!running) return;
+        }
         int wake_fd = open(fr->req.path, wake_flags);
         if (wake_fd >= 0) {
             struct stat wake_stat;
