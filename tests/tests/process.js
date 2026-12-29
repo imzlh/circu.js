@@ -2,6 +2,7 @@
 
 const proc = import.meta.use('process');
 const signals = import.meta.use('signals');
+const errors = import.meta.use('error');
 const engine = import.meta.use('engine');
 const streams = import.meta.use('streams');
 const os = import.meta.use('os');
@@ -462,7 +463,27 @@ await test('proc.spawnSync - terminates at the pipe limit without losing capture
     assertEquals(engine.decodeString(result.stdout), 'sh');
     assertEquals(result.signal, signals.signals.SIGKILL);
     assertEquals(result.status, null);
+    assertEquals(result.terminationError?.code, errors.errno.ENOBUFS);
+    assertEquals(result.error, undefined);
     assert(!proc.isAlive(result.pid), 'Synchronous child must be reaped before returning');
+
+    const command = ['sh', '-c', 'printf A; printf B >&2'];
+    const independent = proc.spawnSync(command, { maxBuffer: 1 });
+    assertEquals(independent.status, 0);
+    assertEquals(independent.terminationError, undefined);
+    const combined = proc.spawnSync(command, { maxOutputLength: 1 });
+    assertEquals(engine.decodeString(combined.stdout), 'A');
+    assertEquals(engine.decodeString(combined.stderr), 'B');
+    assertEquals(combined.terminationError?.code, errors.errno.ENOBUFS);
+    assertEquals(combined.error, undefined);
+    assert(!proc.isAlive(combined.pid));
+
+    const empty = proc.spawnSync(['sh', '-c', 'printf Z'], { maxOutputLength: 0 });
+    assertEquals(empty.terminationError?.code, errors.errno.ENOBUFS);
+    assertEquals(engine.decodeString(empty.stdout), 'Z');
+    const unlimited = proc.spawnSync(['sh', '-c', 'printf zero-is-unlimited'], { maxBuffer: 0 });
+    assertEquals(engine.decodeString(unlimited.stdout), 'zero-is-unlimited');
+    assertEquals(unlimited.terminationError, undefined);
 });
 
 await test('proc.spawnSync - enforces a timeout when all stdio is ignored', () => {
@@ -471,7 +492,14 @@ await test('proc.spawnSync - enforces a timeout when all stdio is ignored', () =
     });
     assertEquals(result.signal, signals.signals.SIGTERM);
     assertEquals(result.status, null);
+    assertEquals(result.terminationError?.code, errors.errno.ETIMEDOUT);
+    assertEquals(result.error, undefined);
     assert(!proc.isAlive(result.pid), 'Timed out child must be reaped before returning');
+
+    const retained = proc.spawnSync(['sh', '-c', 'printf ready; exec sleep 2'], { timeout: 40 });
+    assertEquals(engine.decodeString(retained.stdout), 'ready');
+    assertEquals(retained.terminationError?.code, errors.errno.ETIMEDOUT);
+    assertEquals(typeof retained.resourceUsage.cpuTime.total, 'bigint');
 });
 
 await test('proc.spawn - sync and async redirections share the borrowed offset', async () => {

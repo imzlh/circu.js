@@ -26,6 +26,7 @@ static size_t fail_kill_pid_count;
 static unsigned injected_kill_failures;
 static volatile sig_atomic_t teardown_watchdog_pid;
 static unsigned fail_poll_after_ready;
+static bool await_spawn_sync_exit_before_poll;
 
 static int process_runtime_poll_syscall(struct pollfd *fds, nfds_t count,
                                         int timeout) {
@@ -45,6 +46,14 @@ static int process_runtime_poll_syscall(struct pollfd *fds, nfds_t count,
 }
 
 int poll(struct pollfd *fds, nfds_t count, int timeout) {
+    if (await_spawn_sync_exit_before_poll) {
+        await_spawn_sync_exit_before_poll = false;
+        siginfo_t info;
+        int waited;
+        do { waited = waitid(P_ALL, 0, &info, WEXITED | WNOWAIT); }
+        while (waited < 0 && errno == EINTR);
+        CHECK_EQ(waited, 0);
+    }
     int result = process_runtime_poll_syscall(fds, count, timeout);
     if (result > 0 && fail_poll_after_ready != 0) {
         fail_poll_after_ready--;
@@ -292,6 +301,47 @@ static void test_spawn_sync_resets_child_signal_mask(void) {
     CHECK(JS_IsNull(status));
     JS_FreeValue(ctx, status);
     JS_FreeValue(ctx, signal);
+    JS_FreeValue(ctx, result);
+    TJS_FreeRuntime(runtime);
+}
+
+static void test_spawn_sync_reports_budget_after_exit(void) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    await_spawn_sync_exit_before_poll = true;
+    JSValue result = eval(ctx,
+        "process.spawnSync('/bin/sh', ['-c', 'printf A; printf B >&2'],"
+        " {maxOutputLength: 1})");
+    CHECK(!await_spawn_sync_exit_before_poll);
+    JSValue status = JS_GetPropertyStr(ctx, result, "status");
+    int32_t exit_status;
+    CHECK_EQ(JS_ToInt32(ctx, &exit_status, status), 0);
+    CHECK_EQ(exit_status, 0);
+    JS_FreeValue(ctx, status);
+    JSValue signal = JS_GetPropertyStr(ctx, result, "signal");
+    CHECK(JS_IsNull(signal));
+    JS_FreeValue(ctx, signal);
+    JSValue error = JS_GetPropertyStr(ctx, result, "error");
+    CHECK(JS_IsUndefined(error));
+    JS_FreeValue(ctx, error);
+    JSValue termination = JS_GetPropertyStr(ctx, result, "terminationError");
+    JSValue code = JS_GetPropertyStr(ctx, termination, "code");
+    int32_t reason;
+    CHECK_EQ(JS_ToInt32(ctx, &reason, code), 0);
+    CHECK_EQ(reason, UV_ENOBUFS);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, termination);
+    JSValue output = JS_GetPropertyStr(ctx, result, "stdout");
+    size_t length;
+    uint8_t *bytes = JS_GetArrayBuffer(ctx, &length, output);
+    CHECK_EQ(length, 1);
+    CHECK_EQ(bytes[0], 'A');
+    JS_FreeValue(ctx, output);
+    output = JS_GetPropertyStr(ctx, result, "stderr");
+    bytes = JS_GetArrayBuffer(ctx, &length, output);
+    CHECK_EQ(length, 1);
+    CHECK_EQ(bytes[0], 'B');
+    JS_FreeValue(ctx, output);
     JS_FreeValue(ctx, result);
     TJS_FreeRuntime(runtime);
 }
@@ -718,6 +768,7 @@ int main(void) {
     test_spawn_sync_inherits_cloexec_stdio();
     test_spawn_sync_reaps_after_poll_error();
     test_spawn_sync_resets_child_signal_mask();
+    test_spawn_sync_reports_budget_after_exit();
     test_process_classes_across_runtimes();
     test_process_probe_preserves_permission_errors();
     test_fork_last_job();

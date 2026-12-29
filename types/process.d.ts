@@ -32,6 +32,7 @@ declare namespace CModuleProcess {
         argv0?: string;
         timeout?: number;
         maxBuffer?: number;
+        maxOutputLength?: number;
         killSignal?: CModuleSignals.Signal;
         /** Environment variables */
         env?: Record<string, string>;
@@ -79,6 +80,7 @@ declare namespace CModuleProcess {
         signal: CModuleSignals.Signal | null;
         resourceUsage: ResourceUsage;
         error?: Error;
+        terminationError?: CModuleError.Error;
     }
 
     export interface ResourceUsage {
