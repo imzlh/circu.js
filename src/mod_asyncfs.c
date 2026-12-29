@@ -280,7 +280,8 @@ static void tjs_asyncfs_cancel(TJSRuntime *trt) {
             int cancel_status = uv_cancel(base->req);
             if (cancel_status == UV_EBUSY) {
 #ifndef _WIN32
-                (void)tjs_asyncfs_interrupt_open(base);
+                if (tjs_asyncfs_interrupt_open(base))
+                    continue;
 #endif
                 tjs_asyncfs_wake_fifo_open(base);
             }
@@ -337,11 +338,7 @@ static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base) {
     (void)base;
     return;
 #else
-    /* A running FIFO open cannot be interrupted by uv_cancel(). During
-     * runtime teardown, briefly provide the opposite nonblocking endpoint so
-     * the worker's original open returns normally; the existing teardown path
-     * then closes that descriptor before releasing the request. Normal opens
-     * never take this path, so their rendezvous semantics stay unchanged. */
+    /* Use the opposite endpoint only when libuv could not confirm interruption. */
     if (!base->req || base->req->type != UV_FS) return;
     TJSFsReq *fr = container_of(base, TJSFsReq, base);
     if (fr->req.fs_type != UV_FS_OPEN || fr->cancel_wake_fd >= 0 ||

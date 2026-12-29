@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +19,18 @@ typedef struct {
     int queued_done;
     int regular_done;
 } state_t;
+
+typedef struct {
+    uv_work_t request;
+    const char* fifo;
+    _Atomic int entered;
+    _Atomic int allow_open;
+    _Atomic int after_done;
+    uv_mutex_t gate_mutex;
+    uv_cond_t gate_cond;
+    int result;
+    int interrupt_result;
+} preopen_state_t;
 
 static void on_active(uv_fs_t* request) {
     state_t* state = request->data;
@@ -37,6 +50,33 @@ static void on_regular(uv_fs_t* request) {
 static void on_reserved_signal(uv_signal_t* handle, int signum) {
     (void)handle;
     (void)signum;
+}
+
+static void before_fifo_open(uv_work_t* request) {
+    preopen_state_t* state = request->data;
+    if (uv__work_interrupt_requested(&request->work_req)) {
+        state->result = UV_ECANCELED;
+        return;
+    }
+    atomic_store_explicit(&state->entered, 1, memory_order_release);
+    uv_mutex_lock(&state->gate_mutex);
+    while (!atomic_load_explicit(&state->allow_open, memory_order_acquire))
+        uv_cond_wait(&state->gate_cond, &state->gate_mutex);
+    uv_mutex_unlock(&state->gate_mutex);
+    int fd = open(state->fifo, O_RDONLY);
+    state->result = fd < 0 ? UV__ERR(errno) : 0;
+    if (fd >= 0) close(fd);
+}
+
+static void after_fifo_open(uv_work_t* request, int status) {
+    preopen_state_t* state = request->data;
+    if (status < 0) state->result = status;
+    atomic_store_explicit(&state->after_done, 1, memory_order_release);
+}
+
+static void interrupt_before_fifo_open(void* opaque) {
+    preopen_state_t* state = opaque;
+    state->interrupt_result = uv__work_interrupt(&state->request.work_req);
 }
 
 static int running(struct uv__work* work) {
@@ -129,6 +169,44 @@ int main(void) {
     uv_fs_req_cleanup(&state.queued);
     uv_fs_close(NULL, &state.regular, state.regular_done, NULL);
     uv_fs_req_cleanup(&state.regular);
+
+    preopen_state_t preopen = {0};
+    preopen.fifo = fifo;
+    preopen.request.data = &preopen;
+    assert(uv_mutex_init(&preopen.gate_mutex) == 0);
+    assert(uv_cond_init(&preopen.gate_cond) == 0);
+    assert(uv_queue_work(&state.loop, &preopen.request,
+                         before_fifo_open, after_fifo_open) == 0);
+    for (int attempt = 0; attempt < 2000 &&
+         !atomic_load_explicit(&preopen.entered, memory_order_acquire); attempt++)
+        usleep(1000);
+    assert(atomic_load_explicit(&preopen.entered, memory_order_acquire));
+
+    uv_thread_t interrupt_thread;
+    assert(uv_thread_create(&interrupt_thread, interrupt_before_fifo_open, &preopen) == 0);
+    for (int attempt = 0; attempt < 2000 &&
+         atomic_load_explicit(&preopen.request.work_req.interrupt_ack_count,
+                              memory_order_acquire) == 0; attempt++)
+        usleep(1000);
+    assert(atomic_load_explicit(&preopen.request.work_req.interrupt_ack_count,
+                                memory_order_acquire) > 0);
+    uv_mutex_lock(&preopen.gate_mutex);
+    atomic_store_explicit(&preopen.allow_open, 1, memory_order_release);
+    uv_cond_signal(&preopen.gate_cond);
+    uv_mutex_unlock(&preopen.gate_mutex);
+    uv_thread_join(&interrupt_thread);
+    assert(preopen.interrupt_result == 0);
+    for (int attempt = 0; attempt < 2000 &&
+         !atomic_load_explicit(&preopen.after_done, memory_order_acquire); attempt++) {
+        uv_run(&state.loop, UV_RUN_NOWAIT);
+        usleep(1000);
+    }
+    assert(atomic_load_explicit(&preopen.after_done, memory_order_acquire));
+    assert(preopen.result == UV__ERR(EINTR));
+    assert(atomic_load_explicit(&preopen.request.work_req.work_completed,
+                                memory_order_acquire));
+    uv_cond_destroy(&preopen.gate_cond);
+    uv_mutex_destroy(&preopen.gate_mutex);
     assert(uv_loop_close(&state.loop) == 0);
     unlink(fifo);
     unlink(regular_path);
