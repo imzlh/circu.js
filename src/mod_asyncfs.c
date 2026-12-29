@@ -280,8 +280,7 @@ static void tjs_asyncfs_cancel(TJSRuntime *trt) {
             int cancel_status = uv_cancel(base->req);
             if (cancel_status == UV_EBUSY) {
 #ifndef _WIN32
-                if (tjs_asyncfs_interrupt_open(base))
-                    continue;
+                (void)tjs_asyncfs_interrupt_open(base);
 #endif
                 tjs_asyncfs_wake_fifo_open(base);
             }
