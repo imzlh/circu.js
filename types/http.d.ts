@@ -160,14 +160,14 @@ declare namespace CModuleHTTP {
         buffer: BufferSource,
         offset: number,
         length: number
-    ) => void | Promise<void>;
+    ) => void;
 
     /** Return 1 synchronously to complete the message without a body. */
     export type HeadersCompleteCallback = (
         buffer: BufferSource,
         offset: number,
         length: number
-    ) => void | 1 | Promise<void>;
+    ) => void | 1;
 
     /**
      * HTTP Parser for requests and responses

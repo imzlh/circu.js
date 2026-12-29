@@ -568,8 +568,33 @@ static JSValue tjs_llhttp_static_status_text(JSContext* ctx, JSValueConst this_v
 	return name ? JS_NewString(ctx, name) : JS_NULL;
 }
 
-static bool http_invalid_line(const char* text, size_t length) {
+static bool http_invalid_start_line(const char* text, size_t length) {
 	return memchr(text, '\r', length) || memchr(text, '\n', length) || memchr(text, 0, length);
+}
+
+static bool http_invalid_field_name(const char* text, size_t length) {
+	for (size_t i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)text[i];
+		if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z')) continue;
+		switch (c) {
+		case '!': case '#': case '$': case '%': case '&': case '\'':
+		case '*': case '+': case '-': case '.': case '^': case '_':
+		case '`': case '|': case '~':
+			continue;
+		default:
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool http_invalid_field_value(const char* text, size_t length) {
+	for (size_t i = 0; i < length; i++) {
+		unsigned char c = (unsigned char)text[i];
+		if ((c < 0x20 && c != '\t') || c == 0x7f) return true;
+	}
+	return false;
 }
 
 static void http_invalid_char(JSContext* ctx, DynBuf* out, const char* prefix, JSValueConst label) {
@@ -599,7 +624,9 @@ static int http_put_line(JSContext* ctx, DynBuf* out, JSValueConst name, JSValue
 	const char* text = JS_ToCStringLen(ctx, &value_len, value);
 	int result = -1;
 	if (!text) goto done;
-	if ((field && http_invalid_line(field, name_len)) || http_invalid_line(text, value_len)) {
+	if ((field && name_len && http_invalid_field_name(field, name_len)) ||
+		(field ? http_invalid_field_value(text, value_len)
+			: http_invalid_start_line(text, value_len))) {
 		if (field) http_invalid_char(ctx, out, "invalid header: ", name);
 		else http_invalid_char(ctx, out, "Invalid character in HTTP start line: ", value);
 		goto done;
@@ -742,9 +769,11 @@ static JSValue tjs_http_accept_encoding(JSContext* ctx, JSValueConst this_val, i
 		const char* limit = comma ? comma : end;
 		const char* name = skip_ows(cursor, limit);
 		const char* tail = name;
-		while (tail < limit && *tail != ';' && *tail != ' ' && *tail != '\t') tail++;
+		while (tail < limit && *tail != ';') tail++;
+		const char* coding_end = tail;
+		while (coding_end > name && (coding_end[-1] == ' ' || coding_end[-1] == '\t')) coding_end--;
 		for (int code = 0; code < CODING_COUNT; code++) {
-			if (!matches_coding(name, tail, coding_names[code])) continue;
+			if (!matches_coding(name, coding_end, coding_names[code])) continue;
 			int weight = coding_quality(tail, limit);
 			if (weight > quality[code]) quality[code] = weight;
 			break;

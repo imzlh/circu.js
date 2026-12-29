@@ -26,6 +26,11 @@ await test('HTTP head preserves ordered fields, snapshots accessors and rejects 
         try { encodeHead(line, headers); } catch (error) { failure = error; }
         assertEquals(failure?.code, 'ERR_INVALID_CHAR');
     }
+    for (const [name, value] of [['X Name', 'x'], ['X:Name', 'x'], ['X-Field', 'x\x01'], ['X-Field', 'x\x7f']]) {
+        let failure;
+        try { encodeHead(start, [[name, value]]); } catch (error) { failure = error; }
+        assertEquals(failure?.code, 'ERR_INVALID_CHAR');
+    }
 });
 
 await test('HTTP chunk framing owns offset input and handles hex boundaries', () => {
