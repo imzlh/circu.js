@@ -164,7 +164,7 @@ static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at
 	if (JS_IsException(ret)) {
 		JS_FreeValue(ctx, ret);
 
-		if (critical) {
+		if (critical || ev == EV_MESSAGE_COMPLETE) {
 			/* capture & store exception, and stop parsing */
 			JSValue exc = JS_GetException(ctx);
 			tjs_llhttp_set_ref(ctx, &p->pending_exc, exc);
@@ -321,7 +321,7 @@ static JSValue tjs_llhttp_parser_ctor(JSContext* ctx, JSValueConst new_target,
 	for (int i = 0; i < EV_MAX; i++)
 		tjs_llhttp_init_ref(&p->events[i]);
 	tjs_llhttp_init_ref(&p->current_buf);
-	tjs_llhttp_init_ref(&p->pending_exc);
+	p->pending_exc = JS_UNINITIALIZED;
 	p->cur_base = NULL;
 	p->cur_len = 0;
 	p->running = false;
@@ -363,6 +363,12 @@ static JSValue tjs_llhttp_get_on_event(JSContext* ctx, JSValueConst this_val, in
 	return JS_DupValue(ctx, p->events[magic]);
 }
 
+static JSValue tjs_llhttp_rethrow(JSContext* ctx, TJSLlhttpParser* parser) {
+	JSValue exception = parser->pending_exc;
+	parser->pending_exc = JS_UNINITIALIZED;
+	return JS_Throw(ctx, exception);
+}
+
 static JSValue tjs_llhttp_execute(JSContext* ctx, JSValueConst this_val,
 	int argc, JSValueConst* argv) {
 	TJSLlhttpParser* p = tjs_llhttp_parser_get(ctx, this_val);
@@ -381,12 +387,6 @@ static JSValue tjs_llhttp_execute(JSContext* ctx, JSValueConst this_val,
 	if (!parse_data) return JS_ThrowOutOfMemory(ctx);
 	memcpy(parse_data, data, len);
 
-	/* clear pending exception before running */
-	if (!JS_IsUndefined(p->pending_exc)) {
-		JS_FreeValue(ctx, p->pending_exc);
-		p->pending_exc = JS_UNDEFINED;
-	}
-
 	tjs_llhttp_set_ref(ctx, &p->current_buf, JS_DupValue(ctx, argv[0]));
 
 	p->cur_base = (const uint8_t*) parse_data;
@@ -403,11 +403,9 @@ static JSValue tjs_llhttp_execute(JSContext* ctx, JSValueConst this_val,
 	p->cur_len = 0;
 
 	/* If callback threw, rethrow that exception */
-	if (!JS_IsUndefined(p->pending_exc)) {
-		JSValue exc = p->pending_exc;
-		p->pending_exc = JS_UNDEFINED;
+	if (!JS_IsUninitialized(p->pending_exc)) {
 		js_free(ctx, parse_data);
-		return JS_Throw(ctx, exc);
+		return tjs_llhttp_rethrow(ctx, p);
 	}
 
 	/* Return result object (even on error) so JS can decide */
@@ -481,7 +479,11 @@ static JSValue tjs_llhttp_finish(JSContext* ctx, JSValueConst this_val,
 	if (!p) return JS_EXCEPTION;
 	if (p->running) return tjs_throw_errno_msg(ctx, UV_EBUSY, "parser is executing");
 
+	p->running = true;
+	p->pause_requested = false;
 	llhttp_errno_t err = llhttp_finish(&p->parser);
+	p->running = false;
+	if (!JS_IsUninitialized(p->pending_exc)) return tjs_llhttp_rethrow(ctx, p);
 
 	JSValue res = JS_NewObject(ctx);
 	JS_SetPropertyStr(ctx, res, "errno", JS_NewInt32(ctx, (int32_t) err));
@@ -504,9 +506,14 @@ static JSValue tjs_llhttp_get_state(JSContext* ctx, JSValueConst this_val) {
 	JS_SetPropertyStr(ctx, st, "method", JS_NewInt32(ctx, p->parser.method));
 	if (p->parser.type == HTTP_REQUEST) {
 		JS_SetPropertyStr(ctx, st, "methodName", JS_NewString(ctx, llhttp_method_name(p->parser.method)));
+		JS_SetPropertyStr(ctx, st, "contentLength", (p->parser.flags & F_CONTENT_LENGTH)
+			? JS_NewFloat64(ctx, (double) p->parser.content_length) : JS_NULL);
+		JS_SetPropertyStr(ctx, st, "chunked", JS_NewBool(ctx, p->parser.flags & F_CHUNKED));
+		JS_SetPropertyStr(ctx, st, "transferEncoding", JS_NewBool(ctx, p->parser.flags & F_TRANSFER_ENCODING));
 	}
 	JS_SetPropertyStr(ctx, st, "upgrade", JS_NewBool(ctx, p->parser.upgrade));
-	JS_SetPropertyStr(ctx, st, "keepAlive", JS_NewBool(ctx, llhttp_should_keep_alive(&p->parser)));
+	JS_SetPropertyStr(ctx, st, "keepAlive", JS_NewBool(ctx,
+		!(p->parser.flags & F_CONNECTION_CLOSE) && llhttp_should_keep_alive(&p->parser)));
 
 	JS_SetPropertyStr(ctx, st, "errno", JS_NewInt32(ctx, (int32_t) llhttp_get_errno(&p->parser)));
 	JS_SetPropertyStr(ctx, st, "eof", JS_NewBool(ctx, llhttp_message_needs_eof(&p->parser)));
@@ -561,6 +568,217 @@ static JSValue tjs_llhttp_static_status_text(JSContext* ctx, JSValueConst this_v
 	return name ? JS_NewString(ctx, name) : JS_NULL;
 }
 
+static bool http_invalid_line(const char* text, size_t length) {
+	return memchr(text, '\r', length) || memchr(text, '\n', length) || memchr(text, 0, length);
+}
+
+static void http_invalid_char(JSContext* ctx, DynBuf* out, const char* prefix, JSValueConst label) {
+	JSValue quoted = JS_JSONStringify(ctx, label, JS_UNDEFINED, JS_UNDEFINED);
+	if (JS_IsException(quoted)) return;
+	const char* detail = JS_ToCString(ctx, quoted);
+	JS_FreeValue(ctx, quoted);
+	if (!detail) return;
+	out->size = 0;
+	int failed = dbuf_putstr(out, prefix) || dbuf_putstr(out, detail);
+	JS_FreeCString(ctx, detail);
+	if (failed) {
+		JS_ThrowOutOfMemory(ctx);
+		return;
+	}
+	tjs_throw_coded_error(ctx, "Error", JS_NewString(ctx, "ERR_INVALID_CHAR"),
+		JS_NewStringLen(ctx, (const char*)out->buf, out->size));
+}
+
+static int http_put_line(JSContext* ctx, DynBuf* out, JSValueConst name, JSValueConst value) {
+	size_t name_len = 0, value_len;
+	const char* field = NULL;
+	if (!JS_IsUndefined(name)) {
+		field = JS_ToCStringLen(ctx, &name_len, name);
+		if (!field) return -1;
+	}
+	const char* text = JS_ToCStringLen(ctx, &value_len, value);
+	int result = -1;
+	if (!text) goto done;
+	if ((field && http_invalid_line(field, name_len)) || http_invalid_line(text, value_len)) {
+		if (field) http_invalid_char(ctx, out, "invalid header: ", name);
+		else http_invalid_char(ctx, out, "Invalid character in HTTP start line: ", value);
+		goto done;
+	}
+	if (!field || name_len) {
+		if ((uint64_t)out->size + name_len + value_len + 6 > INT32_MAX) {
+			JS_ThrowRangeError(ctx, "HTTP head too large");
+			goto done;
+		}
+		if ((field && (dbuf_put(out, field, name_len) || dbuf_putstr(out, ": "))) ||
+			dbuf_put(out, text, value_len) || dbuf_putstr(out, "\r\n")) {
+			JS_ThrowOutOfMemory(ctx);
+			goto done;
+		}
+	}
+	result = 0;
+done:
+	JS_FreeCString(ctx, text);
+	JS_FreeCString(ctx, field);
+	return result;
+}
+
+static JSValue tjs_http_encode_head(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+	(void) this_val;
+	if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsArray(argv[1])) {
+		return JS_ThrowTypeError(ctx, "encodeHead expects a start line and header pairs");
+	}
+	int64_t count;
+	if (JS_GetLength(ctx, argv[1], &count) < 0) return JS_EXCEPTION;
+	if (count < 0 || count > UINT32_MAX) return JS_ThrowRangeError(ctx, "Too many HTTP header pairs");
+	DynBuf out;
+	tjs_dbuf_init(ctx, &out);
+	if (dbuf_claim(&out, 128)) return JS_ThrowOutOfMemory(ctx);
+	if (http_put_line(ctx, &out, JS_UNDEFINED, argv[0])) goto fail;
+	for (uint32_t index = 0; index < count; index++) {
+		JSValue pair = JS_GetPropertyUint32(ctx, argv[1], index);
+		if (JS_IsException(pair)) goto fail;
+		JSValue name = JS_GetPropertyUint32(ctx, pair, 0);
+		JSValue value = JS_IsException(name) ? JS_EXCEPTION : JS_GetPropertyUint32(ctx, pair, 1);
+		JS_FreeValue(ctx, pair);
+		int result = -1;
+		if (!JS_IsException(value)) {
+			if (JS_IsString(name) && JS_IsString(value)) result = http_put_line(ctx, &out, name, value);
+			else JS_ThrowTypeError(ctx, "HTTP headers must be string pairs");
+		}
+		JS_FreeValue(ctx, name);
+		JS_FreeValue(ctx, value);
+		if (result) goto fail;
+	}
+	if (dbuf_putstr(&out, "\r\n")) {
+		JS_ThrowOutOfMemory(ctx);
+		goto fail;
+	}
+	return TJS_NewUint8Array(ctx, out.buf, out.size);
+fail:
+	dbuf_free(&out);
+	return JS_EXCEPTION;
+}
+
+static JSValue tjs_http_chunk_frame(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+	(void) this_val;
+	if (argc < 1 || JS_GetTypedArrayType(argv[0]) != JS_TYPED_ARRAY_UINT8) {
+		return JS_ThrowTypeError(ctx, "encodeChunkedFrame expects a Uint8Array");
+	}
+	size_t length;
+	const uint8_t* bytes = JS_GetUint8Array(ctx, &length, argv[0]);
+	if (!bytes && JS_HasException(ctx)) return JS_EXCEPTION;
+
+	char hex[sizeof(size_t) * 2];
+	size_t start = sizeof(hex);
+	size_t value = length;
+	do {
+		hex[--start] = "0123456789abcdef"[value & 15];
+		value >>= 4;
+	} while (value);
+	size_t digits = sizeof(hex) - start;
+	if (length > SIZE_MAX - digits - 4) return JS_ThrowRangeError(ctx, "HTTP chunk too large");
+	size_t total = digits + 4 + length;
+	uint8_t* frame = js_malloc(ctx, total);
+	if (!frame) return JS_EXCEPTION;
+	memcpy(frame, hex + start, digits);
+	memcpy(frame + digits, "\r\n", 2);
+	if (length) memcpy(frame + digits + 2, bytes, length);
+	memcpy(frame + total - 2, "\r\n", 2);
+	return TJS_NewUint8Array(ctx, frame, total);
+}
+
+enum { CODING_GZIP, CODING_DEFLATE, CODING_BR, CODING_ZSTD, CODING_IDENTITY, CODING_ANY, CODING_COUNT };
+static const char* const coding_names[CODING_COUNT] = { "gzip", "deflate", "br", "zstd", "identity", "*" };
+
+static const char* skip_ows(const char* cursor, const char* end) {
+	while (cursor < end && (*cursor == ' ' || *cursor == '\t')) cursor++;
+	return cursor;
+}
+
+static bool matches_coding(const char* cursor, const char* end, const char* name) {
+	while (cursor < end && *name) {
+		char letter = *cursor++;
+		if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+		if (letter != *name++) return false;
+	}
+	return cursor == end && !*name;
+}
+
+static int coding_quality(const char* cursor, const char* end) {
+	cursor = skip_ows(cursor, end);
+	if (cursor == end) return 1000;
+	if (*cursor != ';') return 0;
+	cursor = skip_ows(cursor + 1, end);
+	if (cursor == end || (*cursor != 'q' && *cursor != 'Q')) return 0;
+	cursor = skip_ows(cursor + 1, end);
+	if (cursor == end || *cursor != '=') return 0;
+	cursor = skip_ows(cursor + 1, end);
+	if (cursor == end || (*cursor != '0' && *cursor != '1')) return 0;
+	int quality = (*cursor++ - '0') * 1000;
+	if (cursor < end && *cursor == '.') {
+		cursor++;
+		for (int place = 100; place && cursor < end && *cursor >= '0' && *cursor <= '9'; place /= 10) {
+			quality += (*cursor++ - '0') * place;
+		}
+	}
+	return quality <= 1000 && skip_ows(cursor, end) == end ? quality : 0;
+}
+
+static JSValue tjs_http_accept_encoding(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+	(void) this_val;
+	if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsNumber(argv[1])) {
+		return JS_ThrowTypeError(ctx, "parseAcceptEncoding expects a string and a codec mask");
+	}
+	uint32_t available;
+	if (JS_ToUint32(ctx, &available, argv[1]) < 0) return JS_EXCEPTION;
+	size_t length;
+	const char* header = JS_ToCStringLen(ctx, &length, argv[0]);
+	if (!header) return JS_EXCEPTION;
+	int quality[CODING_COUNT];
+	for (int code = 0; code < CODING_COUNT; code++) quality[code] = -1;
+	const char* end = header + length;
+	for (const char* cursor = header; cursor < end;) {
+		const char* comma = memchr(cursor, ',', end - cursor);
+		const char* limit = comma ? comma : end;
+		const char* name = skip_ows(cursor, limit);
+		const char* tail = name;
+		while (tail < limit && *tail != ';' && *tail != ' ' && *tail != '\t') tail++;
+		for (int code = 0; code < CODING_COUNT; code++) {
+			if (!matches_coding(name, tail, coding_names[code])) continue;
+			int weight = coding_quality(tail, limit);
+			if (weight > quality[code]) quality[code] = weight;
+			break;
+		}
+		cursor = comma ? comma + 1 : end;
+	}
+	JS_FreeCString(ctx, header);
+
+	static const int preference[] = { CODING_ZSTD, CODING_BR, CODING_GZIP, CODING_DEFLATE };
+	int order[countof(preference)];
+	int count = 0;
+	for (size_t index = 0; index < countof(preference); index++) {
+		int code = preference[index];
+		if (!(available & (1u << code))) continue;
+		if (quality[code] < 0) quality[code] = quality[CODING_ANY];
+		if (quality[code] <= 0 || quality[code] < quality[CODING_IDENTITY]) continue;
+		int position = count++;
+		while (position && quality[order[position - 1]] < quality[code]) {
+			order[position] = order[position - 1];
+			position--;
+		}
+		order[position] = code;
+	}
+	JSValue values[countof(preference)];
+	for (int index = 0; index < count; index++) {
+		values[index] = JS_NewString(ctx, coding_names[order[index]]);
+		if (JS_IsException(values[index])) {
+			while (index) JS_FreeValue(ctx, values[--index]);
+			return JS_EXCEPTION;
+		}
+	}
+	return JS_NewArrayFrom(ctx, count, values);
+}
+
 static const JSCFunctionListEntry tjs_module_consts[] = {
 	TJS_CONST2("BOTH", HTTP_BOTH),
 	TJS_CONST2("REQUEST", HTTP_REQUEST),
@@ -568,6 +786,9 @@ static const JSCFunctionListEntry tjs_module_consts[] = {
 
 	TJS_CFUNC_DEF("strerr", 1, tjs_llhttp_static_strerr),
 	TJS_CFUNC_DEF("strstatus", 1, tjs_llhttp_static_status_text),
+	TJS_CFUNC_DEF("encodeHead", 2, tjs_http_encode_head),
+	TJS_CFUNC_DEF("encodeChunkedFrame", 1, tjs_http_chunk_frame),
+	TJS_CFUNC_DEF("parseAcceptEncoding", 2, tjs_http_accept_encoding),
 };
 
 /* ------------------------ module init -------------------------------- */

@@ -14,7 +14,9 @@
 declare namespace CModuleSQLite3 {
     export type SqliteValue = null | number | bigint | string | boolean | Uint8Array;
     export type SqliteParams = SqliteValue[] | Record<string, SqliteValue>;
-    export type SqliteRow = Record<string, null | number | bigint | string | Uint8Array>;
+    export type SqliteCell = null | number | bigint | string | Uint8Array;
+    export type SqliteRow = Record<string, SqliteCell>;
+    export type SqliteColumnType = 'INTEGER' | 'FLOAT' | 'TEXT' | 'BLOB' | 'NULL' | null;
 
     /**
      * SQLite3 database connection handle
@@ -37,6 +39,7 @@ declare namespace CModuleSQLite3 {
          * @param sql The SQL statement to execute
          */
         exec(sql: string): void;
+        executeScript(sql: string, bindFirst?: (parameters: (string | null)[]) => SqliteParams): number | null;
 
         /**
          * Prepare a SQL statement
@@ -157,6 +160,10 @@ declare namespace CModuleSQLite3 {
          * an empty array.
          */
         columnNames(): string[];
+        parameterNames(): (string | null)[];
+
+        isReadOnly(): boolean;
+        columnTypes(): SqliteColumnType[] | null;
 
         /**
          * Read full per-column metadata without stepping or executing the
@@ -184,6 +191,16 @@ declare namespace CModuleSQLite3 {
          * @returns Array of rows with a null prototype
          */
         all(params?: SqliteParams): SqliteRow[];
+
+        values(params?: SqliteParams): SqliteCell[][];
+        raw(params?: SqliteParams): (Uint8Array | null)[][];
+        get(params?: SqliteParams, asArray?: false): SqliteRow | undefined;
+        get(params: SqliteParams | undefined, asArray: true): SqliteCell[] | undefined;
+        get(params: SqliteParams | undefined, asArray: boolean): SqliteCell[] | SqliteRow | undefined;
+        step(asArray?: false): SqliteRow | undefined;
+        step(asArray: true): SqliteCell[] | undefined;
+        step(asArray: boolean): SqliteCell[] | SqliteRow | undefined;
+        execute(params?: SqliteParams): number;
 
         /**
          * Execute one step of the prepared statement.

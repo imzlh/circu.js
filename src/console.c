@@ -140,6 +140,8 @@ typedef struct {
     int break_length;
     bool colors;
     bool show_hidden;
+    bool getters;
+    bool error_cause_chain;
     int max_array_length;
     int max_string_length;
     bool compact;
@@ -150,6 +152,8 @@ static void parse_inspect_options(JSContext* ctx, JSValue opts_val, InspectOptio
     opts->break_length = DEFAULT_BREAK_LENGTH;
     opts->colors = isatty(STDOUT_FILENO);
     opts->show_hidden = false;
+    opts->getters = false;
+    opts->error_cause_chain = false;
     opts->max_array_length = MAX_ARRAY_LENGTH;
     opts->max_string_length = MAX_STRING_LENGTH;
     opts->compact = true;
@@ -177,6 +181,8 @@ static void parse_inspect_options(JSContext* ctx, JSValue opts_val, InspectOptio
     IF_LIMIT("breakLength", &opts->break_length);
     IF_BOOL("colors", opts->colors);
     IF_BOOL("showHidden", opts->show_hidden);
+    IF_BOOL("getters", opts->getters);
+    IF_BOOL("errorCauseChain", opts->error_cause_chain);
     IF_LIMIT("maxArrayLength", &opts->max_array_length);
     IF_INT("maxStringLength", &opts->max_string_length);
     IF_BOOL("compact", opts->compact);
@@ -193,35 +199,126 @@ static void parse_inspect_options(JSContext* ctx, JSValue opts_val, InspectOptio
 /* Forward declaration */
 static void format_value(JSContext* ctx, JSValue val, int depth, VisitStack* stack, 
                         DynBuf* buf, bool quoted, const InspectOptions* opts);
+static int estimate_width(JSContext* ctx, JSValue val, int depth);
+
+static void free_property_descriptor(JSContext* ctx, JSPropertyDescriptor* desc) {
+    JS_FreeValue(ctx, desc->value);
+    JS_FreeValue(ctx, desc->getter);
+    JS_FreeValue(ctx, desc->setter);
+}
+
+static JSValue get_data_property(JSContext* ctx, JSValueConst obj, JSAtom atom, bool inherited) {
+    JSValue current = JS_DupValue(ctx, obj);
+    while (JS_IsObject(current) && !JS_IsProxy(current)) {
+        JSPropertyDescriptor desc;
+        int found = JS_GetOwnProperty(ctx, &desc, current, atom);
+        if (found > 0) {
+            JS_FreeValue(ctx, current);
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+            return desc.value;
+        }
+        if (found < 0) {
+            JS_FreeValue(ctx, JS_GetException(ctx));
+            break;
+        }
+        if (!inherited) break;
+        JSValue parent = JS_GetPrototype(ctx, current);
+        JS_FreeValue(ctx, current);
+        current = parent;
+    }
+    JS_FreeValue(ctx, current);
+    return JS_UNDEFINED;
+}
+
+static void format_getter_exception(JSContext* ctx, JSValue exception, DynBuf* buf) {
+    JSValue message = get_data_property(ctx, exception, JS_ATOM_message, false);
+    const char* message_str = JS_IsString(message) ? JS_ToCString(ctx, message) : NULL;
+    dbuf_printf(buf, "<Inspection threw (%s)>", message_str ? message_str : "");
+    if (message_str) JS_FreeCString(ctx, message_str);
+    JS_FreeValue(ctx, message);
+}
+
+static void format_property_descriptor(JSContext* ctx, const JSPropertyDescriptor* desc,
+                                       JSValueConst receiver, int depth, VisitStack* stack,
+                                       DynBuf* buf, const InspectOptions* opts) {
+    if (!(desc->flags & JS_PROP_GETSET)) {
+        format_value(ctx, desc->value, depth, stack, buf, true, opts);
+        return;
+    }
+    bool has_getter = !JS_IsUndefined(desc->getter);
+    bool has_setter = !JS_IsUndefined(desc->setter);
+    if (!has_getter) {
+        dbuf_putstr(buf, "[Setter]");
+    } else if (!opts->getters) {
+        dbuf_putstr(buf, has_setter ? "[Getter/Setter]" : "[Getter]");
+    } else {
+        dbuf_putstr(buf, has_setter ? "[Getter/Setter: " : "[Getter: ");
+        JSValue result = JS_Call(ctx, desc->getter, receiver, 0, NULL);
+        if (JS_IsException(result)) {
+            JSValue exception = JS_GetException(ctx);
+            format_getter_exception(ctx, exception, buf);
+            JS_FreeValue(ctx, exception);
+        } else {
+            format_value(ctx, result, depth, stack, buf, true, opts);
+            JS_FreeValue(ctx, result);
+        }
+        dbuf_putc(buf, ']');
+    }
+}
+
+static void format_property_value(JSContext* ctx, JSValueConst receiver, JSAtom atom,
+                                  int depth, VisitStack* stack, DynBuf* buf,
+                                  const InspectOptions* opts) {
+    JSPropertyDescriptor desc;
+    int found = JS_GetOwnProperty(ctx, &desc, receiver, atom);
+    if (found < 0) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        dbuf_putstr(buf, "[Exception]");
+        return;
+    }
+    if (found == 0) {
+        format_value(ctx, JS_UNDEFINED, depth, stack, buf, true, opts);
+        return;
+    }
+    format_property_descriptor(ctx, &desc, receiver, depth, stack, buf, opts);
+    free_property_descriptor(ctx, &desc);
+}
+
+static int estimate_property_width(JSContext* ctx, JSValueConst receiver, JSAtom atom, int depth) {
+    JSPropertyDescriptor desc;
+    int found = JS_GetOwnProperty(ctx, &desc, receiver, atom);
+    if (found < 0) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 12;
+    }
+    if (found == 0) return estimate_width(ctx, JS_UNDEFINED, depth);
+    if (desc.flags & JS_PROP_GETSET) {
+        int width = 9 + (!JS_IsUndefined(desc.getter) && !JS_IsUndefined(desc.setter) ? 6 : 0);
+        free_property_descriptor(ctx, &desc);
+        return width;
+    }
+    int width = estimate_width(ctx, desc.value, depth);
+    free_property_descriptor(ctx, &desc);
+    return width;
+}
 
 /* Utility: Get class name including Symbol.toStringTag */
 static char* get_class_name(JSContext* ctx, JSValue obj) {
-    // Try Symbol.toStringTag first (for fs.Stats, etc.)
-    JSValue tag = JS_GetProperty(ctx, obj, JS_ATOM_Symbol_toStringTag);
-    if (!JS_IsException(tag) && JS_IsString(tag)) {
-        const char* str = JS_ToCString(ctx, tag);
-        JS_FreeValue(ctx, tag);
-        tag = JS_UNDEFINED;
-        if (str && str[0]) {
-            char* dup = js_strdup(ctx, str);
-            JS_FreeCString(ctx, str);
-            return dup;
-        }
-        if (str) JS_FreeCString(ctx, str);
-    }
+    JSValue tag = get_data_property(ctx, obj, JS_ATOM_Symbol_toStringTag, true);
+    const char* tag_name = JS_IsString(tag) ? JS_ToCString(ctx, tag) : NULL;
     JS_FreeValue(ctx, tag);
-
-    // Fallback to constructor.name
-    JSValue ctor = JS_GetProperty(ctx, obj, JS_ATOM_constructor);
-    if (JS_IsException(ctor) || JS_IsUndefined(ctor) || JS_IsNull(ctor)) {
-        JS_FreeValue(ctx, ctor);
-        return NULL;
+    if (tag_name) {
+        char* class_name = tag_name[0] ? js_strdup(ctx, tag_name) : NULL;
+        JS_FreeCString(ctx, tag_name);
+        if (class_name) return class_name;
     }
 
-    JSValue name = JS_GetProperty(ctx, ctor, JS_ATOM_name);
+    JSValue ctor = get_data_property(ctx, obj, JS_ATOM_constructor, true);
+    JSValue name = get_data_property(ctx, ctor, JS_ATOM_name, false);
     JS_FreeValue(ctx, ctor);
-    
-    if (JS_IsException(name) || !JS_IsString(name)) {
+
+    if (!JS_IsString(name)) {
         JS_FreeValue(ctx, name);
         return NULL;
     }
@@ -572,7 +669,7 @@ static const char* function_kind(JSContext* ctx, JSValue val) {
     /* Not a class: distinguish the async/generator kinds via Symbol.toStringTag,
      * which the spec installs on %AsyncFunction.prototype% et al. */
     // QuickJS exposes function kinds through Symbol.toStringTag.
-    JSValue tag = JS_GetProperty(ctx, val, JS_ATOM_Symbol_toStringTag);
+    JSValue tag = get_data_property(ctx, val, JS_ATOM_Symbol_toStringTag, true);
     const char* tag_str = JS_IsString(tag) ? JS_ToCString(ctx, tag) : NULL;
     const char* kind = "Function";
     if (tag_str) {
@@ -580,8 +677,6 @@ static const char* function_kind(JSContext* ctx, JSValue val) {
         else if (strcmp(tag_str, "GeneratorFunction") == 0) kind = "GeneratorFunction";
         else if (strcmp(tag_str, "AsyncGeneratorFunction") == 0) kind = "AsyncGeneratorFunction";
         JS_FreeCString(ctx, tag_str);
-    } else {
-        JS_FreeValue(ctx, JS_GetException(ctx));
     }
     JS_FreeValue(ctx, tag);
     return kind;
@@ -594,7 +689,7 @@ static void format_function(JSContext* ctx, JSValue val, int depth, VisitStack* 
         put_reset(buf, opts);
         return;
     }
-    JSValue name = JS_GetProperty(ctx, val, JS_ATOM_name);
+    JSValue name = get_data_property(ctx, val, JS_ATOM_name, false);
     const char* name_str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
     bool has_name = name_str && name_str[0];
     const char* kind = function_kind(ctx, val);
@@ -607,7 +702,7 @@ static void format_function(JSContext* ctx, JSValue val, int depth, VisitStack* 
         else dbuf_putstr(buf, "(anonymous)");
         JSValue super = JS_GetPrototype(ctx, val);
         if (JS_IsFunction(ctx, super)) {
-            JSValue sname = JS_GetProperty(ctx, super, JS_ATOM_name);
+            JSValue sname = get_data_property(ctx, super, JS_ATOM_name, false);
             const char* s = JS_IsString(sname) ? JS_ToCString(ctx, sname) : NULL;
             if (s && s[0]) dbuf_printf(buf, " extends %s", s);
             if (s) JS_FreeCString(ctx, s);
@@ -655,15 +750,7 @@ static void format_function(JSContext* ctx, JSValue val, int depth, VisitStack* 
                 put_reset(buf, opts);
                 dbuf_putstr(buf, ": ");
                 if (k) JS_FreeCString(ctx, k);
-                JSValue v = JS_GetProperty(ctx, val, props[i].atom);
-                if (JS_IsException(v)) {
-                    JSValue exc = JS_GetException(ctx); JS_FreeValue(ctx, exc);
-                    shown++;
-                    dbuf_putstr(buf, "[Exception]");
-                    continue;
-                }
-                format_value(ctx, v, depth + 1, stack, buf, true, opts);
-                JS_FreeValue(ctx, v);
+                format_property_value(ctx, val, props[i].atom, depth + 1, stack, buf, opts);
                 shown++;
             }
             visit_pop(stack);
@@ -745,43 +832,17 @@ static void format_regexp(JSContext* ctx, JSValue val, DynBuf* buf, const Inspec
     JS_FreeValue(ctx, flags);
 }
 
-static void format_error_property(JSContext* ctx, const JSPropertyDescriptor* desc,
-                                  int depth, VisitStack* stack, DynBuf* buf,
-                                  const InspectOptions* opts) {
-    if (desc->flags & JS_PROP_GETSET) {
-        bool getter = !JS_IsUndefined(desc->getter);
-        bool setter = !JS_IsUndefined(desc->setter);
-        dbuf_putstr(buf, getter ? (setter ? "[Getter/Setter]" : "[Getter]") : "[Setter]");
-    } else {
-        format_value(ctx, desc->value, depth + 1, stack, buf, true, opts);
-    }
-}
-
-/* Error headers are intrinsic data except for the built-in stack accessor.
- * Inspecting an own accessor must not execute user code: Node reports it as
- * absent while still allowing the native prototype stack getter to run when
- * no own override exists. */
-static JSValue get_error_header(JSContext* ctx, JSValue val, JSAtom atom) {
+static JSValue get_error_stack(JSContext* ctx, JSValue val) {
     JSPropertyDescriptor desc;
-    int found = JS_GetOwnProperty(ctx, &desc, val, atom);
+    int found = JS_GetOwnProperty(ctx, &desc, val, JS_ATOM_stack);
     if (found < 0) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return JS_UNDEFINED;
     }
-    if (found > 0) {
-        if (desc.flags & JS_PROP_GETSET) {
-            JS_FreeValue(ctx, desc.value);
-            JS_FreeValue(ctx, desc.getter);
-            JS_FreeValue(ctx, desc.setter);
-            return JS_UNDEFINED;
-        }
-        JSValue result = JS_DupValue(ctx, desc.value);
-        JS_FreeValue(ctx, desc.value);
-        JS_FreeValue(ctx, desc.getter);
-        JS_FreeValue(ctx, desc.setter);
-        return result;
-    }
-    return JS_GetProperty(ctx, val, atom);
+    if (!found) return JS_GetProperty(ctx, val, JS_ATOM_stack);
+    JS_FreeValue(ctx, desc.getter);
+    JS_FreeValue(ctx, desc.setter);
+    return desc.value;
 }
 
 static void format_error(JSContext* ctx, JSValue val, int depth, VisitStack* visits, DynBuf* buf,
@@ -795,9 +856,9 @@ static void format_error(JSContext* ctx, JSValue val, int depth, VisitStack* vis
     visit_push(visits, val);
     /* QuickJS exposes Error.stack through the prototype getter. The helper
      * keeps that native getter available but never invokes an own user getter. */
-    JSValue name = get_error_header(ctx, val, JS_ATOM_name);
-    JSValue msg = get_error_header(ctx, val, JS_ATOM_message);
-    JSValue stack = get_error_header(ctx, val, JS_ATOM_stack);
+    JSValue name = get_data_property(ctx, val, JS_ATOM_name, true);
+    JSValue msg = get_data_property(ctx, val, JS_ATOM_message, true);
+    JSValue stack = get_error_stack(ctx, val);
 
     const char* name_str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
     const char* msg_str = JS_IsString(msg) ? JS_ToCString(ctx, msg) : NULL;
@@ -810,13 +871,12 @@ static void format_error(JSContext* ctx, JSValue val, int depth, VisitStack* vis
     /* Include cause even when Error's constructor made it non-enumerable. */
     JSPropertyDescriptor cause;
     int has_cause = JS_GetOwnProperty(ctx, &cause, val, JS_ATOM_cause);
+    bool chain = opts->error_cause_chain && depth == 0 && has_cause > 0 && !(cause.flags & JS_PROP_GETSET);
     uint32_t shown = 0;
-    if (has_cause > 0) {
+    if (has_cause > 0 && !chain) {
         dbuf_putstr(buf, " { [cause]: ");
-        format_error_property(ctx, &cause, depth, visits, buf, opts);
-        JS_FreeValue(ctx, cause.value);
-        JS_FreeValue(ctx, cause.getter);
-        JS_FreeValue(ctx, cause.setter);
+        format_property_descriptor(ctx, &cause, val, depth + 1, visits, buf, opts);
+        free_property_descriptor(ctx, &cause);
         shown++;
     } else if (has_cause < 0) {
         JS_FreeValue(ctx, JS_GetException(ctx));
@@ -844,10 +904,8 @@ static void format_error(JSContext* ctx, JSValue val, int depth, VisitStack* vis
             put_reset(buf, opts);
             dbuf_putstr(buf, ": ");
             if (key) JS_FreeCString(ctx, key);
-            format_error_property(ctx, &desc, depth, visits, buf, opts);
-            JS_FreeValue(ctx, desc.value);
-            JS_FreeValue(ctx, desc.getter);
-            JS_FreeValue(ctx, desc.setter);
+            format_property_descriptor(ctx, &desc, val, depth + 1, visits, buf, opts);
+            free_property_descriptor(ctx, &desc);
             shown++;
         }
         JS_FreePropertyEnum(ctx, props, count);
@@ -881,6 +939,11 @@ static void format_error(JSContext* ctx, JSValue val, int depth, VisitStack* vis
     JS_FreeValue(ctx, name);
     JS_FreeValue(ctx, msg);
     JS_FreeValue(ctx, stack);
+    if (chain) {
+        dbuf_putstr(buf, "\nCaused by ");
+        format_value(ctx, cause.value, depth, visits, buf, false, opts);
+        free_property_descriptor(ctx, &cause);
+    }
     visit_pop(visits);
 }
 
@@ -904,13 +967,7 @@ static int estimate_width(JSContext* ctx, JSValue val, int depth) {
 			return (len > 20 ? 20 : len) + 2;
 		}
 		case JS_TAG_OBJECT: {
-			if (JS_IsFunction(ctx, val)) return 20;
-			// Simple estimate for objects
-			int64_t len = 0;
-			JS_GetLength(ctx, val, &len);
-			
-			if (len > 0 && len <= 4) return (int)len * 5 + 4;
-			return 15;
+			return JS_IsFunction(ctx, val) ? 20 : 15;
 		}
 		default: return 10;
     }
@@ -943,9 +1000,9 @@ static void format_array(JSContext* ctx, JSValue val, int depth, VisitStack* sta
     int est_width = 2; // []
     uint32_t len_u32 = len;
     for (uint32_t i = 0; i < len_u32 && i < 6; i++) {
-        JSValue elem = JS_GetPropertyUint32(ctx, val, i);
-        est_width += estimate_width(ctx, elem, depth);
-        JS_FreeValue(ctx, elem);
+        JSAtom atom = JS_NewAtomUInt32(ctx, i);
+        est_width += estimate_property_width(ctx, val, atom, depth);
+        JS_FreeAtom(ctx, atom);
         if (i < len_u32 - 1) est_width += 2; // ", "
         if (est_width > opts->break_length) break;
     }
@@ -967,9 +1024,9 @@ static void format_array(JSContext* ctx, JSValue val, int depth, VisitStack* sta
             dbuf_putstr(buf, get_indent(depth + 1));
         }
 
-        JSValue elem = JS_GetPropertyUint32(ctx, val, i);
-        format_value(ctx, elem, depth + 1, stack, buf, true, opts);
-        JS_FreeValue(ctx, elem);
+        JSAtom atom = JS_NewAtomUInt32(ctx, i);
+        format_property_value(ctx, val, atom, depth + 1, stack, buf, opts);
+        JS_FreeAtom(ctx, atom);
     }
 
     bool has_hidden_length = opts->show_hidden;
@@ -1063,87 +1120,6 @@ static void format_object(JSContext* ctx, JSValue val, int depth, VisitStack* st
     if (valid == 0) {
         JS_FreePropertyEnum(ctx, props, count);
 
-        /* No own enumerable props: fall back to prototype getters (e.g. TS class with only get accessors).
-         * Only one level up — avoids showing every Object.prototype method. */
-        JSValue proto = JS_GetPrototype(ctx, val);
-        /* Never walk Object.prototype itself: its `__proto__` accessor fires
-         * and renders a bare `{}` as `{ __proto__: {} }`. */
-        JSValue obj_proto = JS_UNDEFINED;
-        {
-            JSValue g = JS_GetGlobalObject(ctx);
-            JSValue object_ctor = JS_GetPropertyStr(ctx, g, "Object");
-            JS_FreeValue(ctx, g);
-            if (!JS_IsException(object_ctor) && !JS_IsUndefined(object_ctor))
-                obj_proto = JS_GetProperty(ctx, object_ctor, JS_ATOM_prototype);
-            else
-                JS_FreeValue(ctx, JS_GetException(ctx));
-            JS_FreeValue(ctx, object_ctor);
-        }
-        bool plain = JS_VALUE_GET_TAG(proto) == JS_TAG_OBJECT &&
-                     JS_VALUE_GET_TAG(obj_proto) == JS_TAG_OBJECT &&
-                     JS_VALUE_GET_PTR(proto) == JS_VALUE_GET_PTR(obj_proto);
-        JS_FreeValue(ctx, obj_proto);
-        if (!plain && !JS_IsNull(proto) && !JS_IsException(proto)) {
-            JSPropertyEnum* pprops = NULL;
-            uint32_t pcount = 0;
-            if (JS_GetOwnPropertyNames(ctx, &pprops, &pcount, proto, JS_GPN_STRING_MASK) == 0) {
-                uint32_t gshown = 0;
-                for (uint32_t i = 0; i < pcount; i++) {
-                    const char* k = JS_AtomToCString(ctx, pprops[i].atom);
-                    if (!k || strcmp(k, "constructor") == 0 || strcmp(k, "__proto__") == 0) { if (k) JS_FreeCString(ctx, k); continue; }
-
-                    JSPropertyDescriptor desc;
-                    int res = JS_GetOwnProperty(ctx, &desc, proto, pprops[i].atom);
-                    if (res <= 0) {
-                        JS_FreeCString(ctx, k);
-                        if (res < 0) { JSValue exc = JS_GetException(ctx); JS_FreeValue(ctx, exc); }
-                        continue;
-                    }
-
-                    if (desc.flags & JS_PROP_GETSET) {
-                        /* Free both unconditionally — QuickJS sets unused half to JS_UNDEFINED */
-                        JSValue getter = desc.getter;
-                        JSValue setter = desc.setter;
-                        if (!JS_IsUndefined(getter) && !JS_IsException(getter)) {
-                            JSValue result = JS_Call(ctx, getter, val, 0, NULL);
-                            if (JS_IsException(result)) {
-                                JSValue exc = JS_GetException(ctx);
-                                JS_FreeValue(ctx, exc);
-                            } else if (!JS_IsFunction(ctx, result)) {
-                                if (gshown == 0) dbuf_putstr(buf, "{\n");
-                                else dbuf_putstr(buf, ",\n");
-                                dbuf_putstr(buf, get_indent(depth + 1));
-                                put_color(buf, opts, ANSI_GREEN);
-                                dbuf_printf(buf, "%s", k);
-                                put_reset(buf, opts);
-                                dbuf_putstr(buf, ": ");
-                                format_value(ctx, result, depth + 1, stack, buf, true, opts);
-                                gshown++;
-                            }
-                            JS_FreeValue(ctx, result);
-                        }
-                        JS_FreeValue(ctx, getter);
-                        JS_FreeValue(ctx, setter);
-                    } else {
-                        /* Data descriptor: getter/setter are JS_UNDEFINED. */
-                        JS_FreeValue(ctx, desc.value);
-                    }
-                    JS_FreeCString(ctx, k);
-                }
-                JS_FreePropertyEnum(ctx, pprops, pcount);
-
-                if (gshown > 0) {
-                    dbuf_putstr(buf, "\n");
-                    dbuf_putstr(buf, get_indent(depth));
-                    dbuf_putstr(buf, "}");
-                    JS_FreeValue(ctx, proto);
-                    visit_pop(stack);
-                    return;
-                }
-            }
-        }
-        JS_FreeValue(ctx, proto);
-
         dbuf_putstr(buf, "{}");
         visit_pop(stack);
         return;
@@ -1157,9 +1133,7 @@ static void format_object(JSContext* ctx, JSValue val, int depth, VisitStack* st
             est_width += (int)strlen(k) + 4;
             JS_FreeCString(ctx, k);
         }
-        JSValue v = JS_GetProperty(ctx, val, props[i].atom);
-        est_width += estimate_width(ctx, v, depth);
-        JS_FreeValue(ctx, v);
+        est_width += estimate_property_width(ctx, val, props[i].atom, depth);
         if (i < count - 1) est_width += 2;
         if (est_width > opts->break_length) break;
     }
@@ -1210,9 +1184,7 @@ static void format_object(JSContext* ctx, JSValue val, int depth, VisitStack* st
         JS_FreeValue(ctx, key_val);
 
         // Value
-        JSValue v = JS_GetProperty(ctx, val, props[i].atom);
-        format_value(ctx, v, depth + 1, stack, buf, true, opts);
-        JS_FreeValue(ctx, v);
+        format_property_value(ctx, val, props[i].atom, depth + 1, stack, buf, opts);
         shown++;
     }
 
@@ -1284,12 +1256,13 @@ static void format_typed_array(JSContext* ctx, JSValue val, int depth, VisitStac
     JS_FreeValue(ctx, buffer);
 }
 
-static void format_array_buffer(JSContext* ctx, JSValue val, DynBuf* buf, const InspectOptions* opts) {
+static void format_buffer(JSContext* ctx, JSValue val, DynBuf* buf, const InspectOptions* opts) {
     size_t size = 0;
-    uint8_t* data = JS_GetArrayBuffer(ctx, &size, val);
+    const uint8_t* data = JS_GetAnyBuffer(ctx, &size, val);
+    if (!data && JS_HasException(ctx)) JS_FreeValue(ctx, JS_GetException(ctx));
 
     put_color(buf, opts, ANSI_MAGENTA);
-    dbuf_printf(buf, "ArrayBuffer(%zu) {", size);
+    dbuf_printf(buf, "%s(%zu) {", JS_IsDataView(val) ? "DataView" : "ArrayBuffer", size);
     if (size > 0 && data) {
         size_t show = size < 32 ? size : 32;
         for (size_t i = 0; i < show; i++) {
@@ -1300,52 +1273,6 @@ static void format_array_buffer(JSContext* ctx, JSValue val, DynBuf* buf, const 
     }
     dbuf_putstr(buf, " }");
     put_reset(buf, opts);
-}
-
-static void format_dataview(JSContext* ctx, JSValue val, DynBuf* buf, const InspectOptions* opts) {
-    JSValue buffer = JS_GetPropertyStr(ctx, val, "buffer");
-    size_t size = 0;
-    uint8_t* data = NULL;
-    if (!JS_IsException(buffer) && JS_IsArrayBuffer(buffer)) {
-        data = JS_GetArrayBuffer(ctx, &size, buffer);
-    }
-
-    /* The getters can run user code, so clamp to the size captured above;
-     * `data` stays valid because `buffer` is still held. */
-    size_t view_off = 0, view_len = size;
-    if (data) {
-        int64_t off = 0, len = 0;
-        JSValue ov = JS_GetPropertyStr(ctx, val, "byteOffset");
-        JSValue lv = JS_GetPropertyStr(ctx, val, "byteLength");
-        bool ok = !JS_IsException(ov) && !JS_IsException(lv) &&
-                  JS_ToInt64(ctx, &off, ov) == 0 && JS_ToInt64(ctx, &len, lv) == 0 &&
-                  off >= 0 && len >= 0;
-        if (!ok) JS_FreeValue(ctx, JS_GetException(ctx));
-        JS_FreeValue(ctx, ov);
-        JS_FreeValue(ctx, lv);
-        if (ok && (uint64_t)off <= size) {
-            view_off = (size_t)off;
-            view_len = (uint64_t)len <= size - view_off ? (size_t)len : size - view_off;
-        }
-        /* The getters may have detached or resized the buffer. */
-        data = JS_GetArrayBuffer(ctx, &size, buffer);
-        if (!data || view_off > size) { data = NULL; view_len = 0; }
-        else if (view_len > size - view_off) view_len = size - view_off;
-    }
-
-    put_color(buf, opts, ANSI_MAGENTA);
-    dbuf_printf(buf, "DataView(%zu) {", view_len);
-    if (view_len > 0 && data) {
-        size_t show = view_len < 32 ? view_len : 32;
-        for (size_t i = 0; i < show; i++) {
-            if (i > 0) dbuf_putc(buf, ' ');
-            dbuf_printf(buf, "%02x", data[view_off + i]);
-        }
-        if (view_len > show) dbuf_printf(buf, " ... %zu more bytes", view_len - show);
-    }
-    dbuf_putstr(buf, " }");
-    put_reset(buf, opts);
-    JS_FreeValue(ctx, buffer);
 }
 
 static void format_collection(JSContext* ctx, JSValue val, int depth, VisitStack* stack,
@@ -1461,7 +1388,7 @@ static void format_promise(JSContext* ctx, JSValue val, int depth, VisitStack* s
 static void format_value(JSContext* ctx, JSValue val, int depth, VisitStack* stack,
                         DynBuf* buf, bool quoted, const InspectOptions* opts) {
     /* Even depth: Infinity must stay within the native traversal stack. */
-    if (depth >= MAX_DEPTH && JS_IsObject(val)) {
+    if ((depth >= MAX_DEPTH || (stack && stack->count >= MAX_DEPTH)) && JS_IsObject(val)) {
         put_color(buf, opts, ANSI_GRAY);
         dbuf_putstr(buf, is_circular(stack, val) ? "[Circular]" : "[Inspection depth limit]");
         put_reset(buf, opts);
@@ -1544,10 +1471,8 @@ static void format_value(JSContext* ctx, JSValue val, int depth, VisitStack* sta
 				format_function(ctx, val, depth, stack, buf, opts);
 			} else if (JS_IsError(val)) {
 				format_error(ctx, val, depth, stack, buf, opts);
-			} else if (JS_IsArrayBuffer(val)) {
-				format_array_buffer(ctx, val, buf, opts);
-			} else if (JS_IsDataView(val)) {
-				format_dataview(ctx, val, buf, opts);
+			} else if (JS_IsArrayBuffer(val) || JS_IsDataView(val)) {
+				format_buffer(ctx, val, buf, opts);
 			} else if (JS_GetTypedArrayType(val) != -1) {
 				format_typed_array(ctx, val, depth, stack, buf, opts);
 			} else if (JS_IsArray(val)) {

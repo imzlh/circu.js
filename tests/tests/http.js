@@ -1,289 +1,127 @@
-const { TCP } = import.meta.use('streams');
-const { resolve } = import.meta.use('dns');
-const { Parser, BOTH, REQUEST, RESPONSE, strerr, strstatus } = import.meta.use('http');
-const { Encoder: TextEncoder, Decoder: TextDecoder } = import.meta.use('text');
-const { AF_INET } = import.meta.use('os');
+const { Parser, BOTH, REQUEST, RESPONSE, strerr, encodeHead, encodeChunkedFrame, parseAcceptEncoding } = import.meta.use('http');
+const engine = import.meta.use('engine');
 
-// Helper function: convert string to Uint8Array
-function encode(str) {
-    return new TextEncoder().encode(str);
-}
+const encode = engine.encodeString;
+const decode = engine.decodeString;
 
-/** @param {CModuleHTTP.Parser} parser */
-function initHandler(parser) {
-    parser.onBody = () => void 0;
-    parser.onHeaderField = () => void 0;
-    parser.onHeaderValue = () => void 0;
-    parser.onHeadersComplete = () => void 0;
-    parser.onMessageBegin = () => void 0;
-    parser.onMessageComplete = () => void 0;
-    parser.onStatus = () => void 0;
-    parser.onUrl = () => void 0;
-    parser.onChunkHeader = () => void 0;
-    parser.onChunkComplete = () => void 0;
-}
-
-// ----------------------------- Unit Tests -----------------------------
-
-// Test 1: Basic request parsing
-test(async () => {
-    console.log('Running testBasicRequest...');
-    const parser = new Parser(REQUEST);
-    const request = 'GET /path?query=value HTTP/1.1\r\nHost: example.com\r\n\r\n';
-    const buf = encode(request);
-    initHandler(parser);
-
-    let urlCalled = false;
-    parser.onUrl = (ev, buffer, off, len) => {
-        urlCalled = true;
-        const url = new TextDecoder().decode(buf.slice(off, off + len));
-        assertEquals(url, '/path?query=value', 'URL mismatch');
-    };
-
-    const result = parser.execute(buf);
-    assertEquals(result.errno, 0, `Parse error: ${result.name}`);
-    assert(urlCalled, 'onUrl callback not called');
-    console.log('✓ testBasicRequest passed');
-});
-
-// Test 2: Request header parsing
-test(async () => {
-    console.log('Running testRequestHeaders...');
-    const parser = new Parser(REQUEST);
-    initHandler(parser);
-
-    const headers = {};
-    let currentHeader = '';
-
-    parser.onHeaderField = (ev, buf, off, len) => {
-        currentHeader = new TextDecoder().decode(buf.slice(off, off + len)).toLowerCase();
-    };
-
-    parser.onHeaderValue = (ev, buf, off, len) => {
-        headers[currentHeader] = new TextDecoder().decode(buf.slice(off, off + len));
-    };
-
-    const request =
-        'POST /api/data HTTP/1.1\r\n' +
-        'Host: api.example.com\r\n' +
-        'Content-Type: application/json\r\n' +
-        'Content-Length: 15\r\n' +
-        '\r\n';
-
-    parser.execute(encode(request));
-
-    assertEquals(headers.host, 'api.example.com', 'Host header mismatch');
-    assertEquals(headers['content-type'], 'application/json', 'Content-Type mismatch');
-    assertEquals(headers['content-length'], '15', 'Content-Length mismatch');
-    console.log('✓ testRequestHeaders passed');
-});
-
-// Test 3: Response parsing
-test(async () => {
-    console.log('Running testBasicResponse...');
-    const parser = new Parser(RESPONSE);
-    initHandler(parser);
-
-    let statusCalled = false;
-    parser.onStatus = (ev, buf, off, len) => {
-        statusCalled = true;
-        const status = new TextDecoder().decode(buf.slice(off, off + len));
-        assertEquals(status, 'OK', 'Status text mismatch');
-    };
-
-    const response = 'HTTP/1.1 200 OK\r\nServer: test\r\n\r\n';
-    const result = parser.execute(encode(response));
-
-    assertEquals(result.errno, 0, `Parse error: ${result.name}`);
-    assertEquals(parser.state.status, 200, 'Status code mismatch');
-    assert(statusCalled, 'onStatus not called');
-    console.log('✓ testBasicResponse passed');
-});
-
-// Test 4: Chunked response parsing
-test(async () => {
-    console.log('Running testChunkedResponse...');
-    const parser = new Parser(RESPONSE);
-    initHandler(parser);
-
-    const chunks = [];
-    let chunkHeaderCount = 0;
-    let chunkCompleteCount = 0;
-
-    parser.onChunkHeader = () => {
-        chunkHeaderCount++;
-    };
-
-    parser.onBody = (ev, buf, off, len) => {
-        chunks.push(new TextDecoder().decode(buf.slice(off, off + len)));
-    };
-
-    parser.onChunkComplete = () => {
-        chunkCompleteCount++;
-    };
-
-    const response =
-        'HTTP/1.1 200 OK\r\n' +
-        'Transfer-Encoding: chunked\r\n' +
-        '\r\n' +
-        '5\r\n' +
-        'Hello\r\n' +
-        '6\r\n' +
-        ' World\r\n' +
-        '0\r\n' +
-        '\r\n';
-
-    parser.execute(encode(response));
-
-    assertEquals(chunkHeaderCount, 3, 'Chunk header count mismatch'); // 2 data chunks + 1 final chunk
-    assertEquals(chunkCompleteCount, 3, 'Chunk complete count mismatch');
-    assertEquals(chunks.join(''), 'Hello World', 'Chunked body mismatch');
-    console.log('✓ testChunkedResponse passed');
-});
-
-// Test 5: Request body parsing
-test(async () => {
-    console.log('Running testRequestBody...');
-    const parser = new Parser(REQUEST);
-    initHandler(parser);
-
-    let body = '';
-    let headersCompleteCalled = false;
-
-    parser.onHeadersComplete = () => {
-        headersCompleteCalled = true;
-    };
-
-    parser.onBody = (ev, buf, off, len) => {
-        body += new TextDecoder().decode(buf.slice(off, off + len));
-    };
-
-    const request =
-        'POST /submit HTTP/1.1\r\n' +
-        'Host: form.com\r\n' +
-        'Content-Length: 11\r\n' +
-        '\r\n' +
-        'hello=world';
-
-    parser.execute(encode(request));
-
-    assert(headersCompleteCalled, 'onHeadersComplete not called');
-    assertEquals(body, 'hello=world', 'Request body mismatch');
-    console.log('✓ testRequestBody passed');
-});
-
-// Test 6: Parser reset
-test(async () => {
-    console.log('Running testParserReset...');
-    const parser = new Parser();
-    initHandler(parser);
-
-    const request = encode('GET /first HTTP/1.1\r\n\r\n');
-    const response = encode('HTTP/1.1 204 No Content\r\n\r\n');
-    assertEquals(parser.execute(request).errno, 0, 'Default mode should accept a request');
-    parser.reset();
-    assertEquals(parser.state.type, BOTH, 'Reset should preserve the default mode');
-    assertEquals(parser.execute(response).errno, 0, 'Default mode should accept a response');
-
-    parser.reset(REQUEST);
-    assertEquals(parser.execute(request).errno, 0, 'Request parse failed');
-    assertEquals(parser.state.type, REQUEST, 'Type should be REQUEST');
-
-    parser.reset(RESPONSE);
-    assertEquals(parser.execute(response).errno, 0, 'Response parse failed');
-    assertEquals(parser.state.type, RESPONSE, 'Type should be RESPONSE after reset');
-
-    console.log('✓ testParserReset passed');
-});
-
-// Test 7: Error handling
-test(async () => {
-    console.log('Running testErrorHandling...');
-    const parser = new Parser(REQUEST);
-    initHandler(parser);
-
-    const invalidRequest = 'INVALID HTTP FORMAT\r\n\r\n';
-    const result = parser.execute(encode(invalidRequest));
-
-    assert(result.errno !== 0, 'Should have parse error');
-    console.log(`✓ Expected error: ${strerr(result.errno)}`);
-
-    console.log('✓ testErrorHandler passed');
-});
-
-// Test 8: Pause/Resume
-test(async () => {
-    console.log('Running testPauseResume...');
-    const parser = new Parser(REQUEST);
-    initHandler(parser);
-
-    let callCount = 0;
-    parser.onUrl = () => {
-        callCount++;
-        parser.pause();
-    };
-
-    const request = encode('GET /paused HTTP/1.1\r\n\r\n');
-    parser.execute(request);
-
-    assertEquals(callCount, 1, 'Callback should be called once before pause');
-
-    // Resume and continue
-    parser.resume();
-    parser.execute(request);
-
-    assertEquals(callCount, 2, 'Callback should be called again after resume');
-    console.log('✓ testPauseResume passed');
-});
-
-// ----------------------------- TCP Integration Tests -----------------------------
-
-// Test 9: Send and receive HTTP messages over TCP
-await test(async () => {
-    console.log('Running testHttpOverTcp...');
-
-    // Client sends request
-    const client = new TCP();
-    const ip = (await resolve('captive.apple.com', { family: AF_INET }))[0];
-    assert(ip, "No IP found for captive.apple.com");
-    await client.connect({ ip: ip.ip, port: 80 });
-
-    const request =
-        'POST /api/test HTTP/1.1\r\n' +
-        'Host: captive.apple.com\r\n' +
-        'User-Agent: txiki-test\r\n' +
-        'Content-Length: 7\r\n' +
-        '\r\n' +
-        'testing';
-
-    await client.write(encode(request));
-
-    // Parse the response
-    const responseParser = new Parser(RESPONSE);
-    const responseInfo = { status: null, body: '' };
-    initHandler(responseParser);
-
-    responseParser.onStatus = (ev, buf, off, len) => {
-        responseInfo.status = new TextDecoder().decode(buf.slice(off, off + len));
-    };
-
-    responseParser.onBody = (ev, buf, off, len) => {
-        responseInfo.body += new TextDecoder().decode(buf.slice(off, off + len));
-    };
-
-    const respBuf = new Uint8Array(4096);
-    const respBytes = client.read(respBuf);
-    if (respBytes) {
-        responseParser.execute(respBuf.slice(0, respBytes));
+function createParser(type) {
+    const parser = new Parser(type);
+    for (const name of ['onBody', 'onHeaderField', 'onHeaderValue', 'onHeadersComplete', 'onMessageBegin',
+        'onMessageComplete', 'onStatus', 'onUrl', 'onChunkHeader', 'onChunkComplete']) {
+        parser[name] = () => {};
     }
+    return parser;
+}
 
-    client.close();
+await test('HTTP head preserves ordered fields, snapshots accessors and rejects line breaks', () => {
+    const start = 'HTTP/1.1 200 OK';
+    const pair = ['X-Value', ''];
+    let reads = 0;
+    Object.defineProperty(pair, 1, { get() { return ++reads === 1 ? 'café' : 'stale'; } });
+    const result = encodeHead(start, [pair, ['', 'ignored'], ['X-Value', '']]);
+    assertEquals(decode(result), start + '\r\nX-Value: café\r\nX-Value: \r\n\r\n');
+    assertEquals(reads, 1);
+    for (const [line, headers] of [[start + '\r', []], [start, [['X-Field', 'x\n']]], [start, [['X\0Y', '']]]]) {
+        let failure;
+        try { encodeHead(line, headers); } catch (error) { failure = error; }
+        assertEquals(failure?.code, 'ERR_INVALID_CHAR');
+    }
+});
 
-    assertEquals(responseParser.state.status, 200, 'Response status mismatch');
-    assert(responseInfo.body.includes('Success'), 'Response body mismatch');
-    // assertEquals(responseParser.state.keepAlive, true, 'Keep-Alive mismatch');
+await test('HTTP chunk framing owns offset input and handles hex boundaries', () => {
+    for (const size of [0, 15, 16, 255, 256, 65536]) {
+        const storage = new Uint8Array(size + 4).fill(120, 2, size + 2);
+        const frame = encodeChunkedFrame(storage.subarray(2, size + 2));
+        storage.fill(0);
+        assertEquals(decode(frame), size.toString(16) + '\r\n' + 'x'.repeat(size) + '\r\n');
+    }
+});
 
-    console.log(responseParser.state)
+await test('HTTP encoding weights, wildcard, and disabled codecs', () => {
+    assertEquals(parseAcceptEncoding('*', 15).join(), 'zstd,br,gzip,deflate');
+    assertEquals(parseAcceptEncoding('gzip;q=0, *;q=0.3, GZIP; Q=0.8, br;q=0', 7).join(), 'gzip,deflate');
+    assertEquals(parseAcceptEncoding('zstd;q=0.2, *;q=0.6, identity;q=0.5', 15).join(), 'br,gzip,deflate');
+    assertEquals(parseAcceptEncoding('gzip;q=0.3333, br;q=1.01, deflate;q=1x, zstd;q=bad', 15).length, 0);
+    assertEquals(parseAcceptEncoding('gzip\0a, br;q=0.5\0a, deflate', 15).join(), 'deflate');
+});
 
-    console.log('✓ testHttpOverTcp passed');
+await test('HTTP request state and callback windows survive byte-split headers and bodies', () => {
+    for (const method of ['GET', 'POST', 'PROPFIND', 'M-SEARCH']) {
+        const parser = createParser(REQUEST);
+        let url = '', field = '', value = '', body = '';
+        let completed = 0;
+        parser.onUrl = (bytes, offset, length) => { url += decode(bytes.subarray(offset, offset + length)); };
+        parser.onHeaderField = (bytes, offset, length) => { field += decode(bytes.subarray(offset, offset + length)); };
+        parser.onHeaderValue = (bytes, offset, length) => { value += decode(bytes.subarray(offset, offset + length)); };
+        parser.onBody = (bytes, offset, length) => { body += decode(bytes.subarray(offset, offset + length)); };
+        parser.onHeadersComplete = () => {
+            const state = parser.state;
+            assertEquals(state.methodName, method);
+            assertEquals(state.httpMajor, 1);
+            assertEquals(state.httpMinor, 1);
+            assertEquals(state.contentLength, 4);
+            assertEquals(state.chunked, false);
+        };
+        parser.onMessageComplete = () => { completed++; };
+        const input = encode(method + ' /path?query=value HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody');
+        const storage = new Uint8Array(input.length + 4);
+        storage.set(input, 2);
+        for (let index = 0; index < input.length; index++) {
+            const result = parser.execute(storage.subarray(index + 2, index + 3));
+            assertEquals(result.errno, 0, result.name);
+            assertEquals(result.bytesConsumed, 1);
+        }
+        assertEquals(url, '/path?query=value');
+        assertEquals(field, 'Content-Length');
+        assertEquals(value, '4');
+        assertEquals(body, 'body');
+        assertEquals(completed, 1);
+    }
+});
+
+await test('HTTP pause, upgrade and reset retain exact boundaries without replaying input', () => {
+    const parser = createParser(REQUEST);
+    parser.onMessageComplete = () => parser.pause();
+    const first = 'GET /first HTTP/1.1\r\n\r\n';
+    const second = 'POST /second HTTP/1.1\r\nContent-Length: 0\r\n\r\n';
+    const input = encode(first + second);
+    const initial = parser.execute(input);
+    assertEquals(initial.name, 'HPE_PAUSED');
+    assertEquals(initial.bytesConsumed, first.length);
+    parser.resume();
+    const next = parser.execute(input.subarray(initial.bytesConsumed));
+    assertEquals(next.name, 'HPE_PAUSED');
+    assertEquals(next.bytesConsumed, second.length);
+    assertEquals(parser.state.methodName, 'POST');
+    parser.reset(REQUEST);
+    const connect = 'CONNECT local:443 HTTP/1.1\r\nHost: local\r\n\r\n';
+    const upgraded = parser.execute(encode(connect + 'head'));
+    assertEquals(parser.state.methodName, 'CONNECT');
+    assertEquals(parser.state.upgrade, true);
+    assertEquals(upgraded.bytesConsumed, connect.length);
+    parser.reset(BOTH);
+    parser.onMessageComplete = () => {};
+    assertEquals(parser.execute(encode('HTTP/1.1 204 No Content\r\n\r\n')).errno, 0);
+    assertEquals(parser.state.methodName, undefined);
+    parser.reset(REQUEST);
+    const invalid = parser.execute(encode('INVALID HTTP FORMAT\r\n\r\n'));
+    assert(invalid.errno !== 0);
+    assertEquals(strerr(invalid.errno), 'HPE_INVALID_METHOD');
+});
+
+await test('HTTP completion errors propagate at the message boundary and at EOF', () => {
+    const failure = new Error('invalid compressed trailer');
+    const parser = createParser(RESPONSE);
+    parser.onMessageComplete = () => { throw failure; };
+    for (const head of ['Content-Length: 1\r\n', '']) {
+        parser.reset();
+        let thrown;
+        try {
+            parser.execute(encode('HTTP/1.1 200 OK\r\n' + head + '\r\nx'));
+            if (!head) parser.finish();
+        } catch (error) {
+            thrown = error;
+        }
+        assertEquals(thrown, failure);
+    }
 });

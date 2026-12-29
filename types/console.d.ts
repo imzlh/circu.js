@@ -8,7 +8,9 @@ declare namespace CModuleConsole {
         depth?: number;
         colors?: boolean;
         showHidden?: boolean;
+        getters?: boolean;
         customInspect?: boolean;
+        errorCauseChain?: boolean;
         compact?: boolean;
     }
 

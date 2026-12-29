@@ -109,6 +109,10 @@ declare namespace CModuleHTTP {
         /** HTTP method enum (requests only) */
         method: number;
         methodName?: string;
+        /** Bytes remaining when Content-Length is set; read the original size at onHeadersComplete. */
+        contentLength?: number | null;
+        chunked?: boolean;
+        transferEncoding?: boolean;
         /** Whether this is an upgrade request (e.g., WebSocket) */
         upgrade: boolean;
         /** Whether connection should be kept alive */
@@ -138,6 +142,12 @@ declare namespace CModuleHTTP {
      * Buffer types accepted by the parser
      */
     export type BufferSource = ArrayBuffer | TypedArray | DataView;
+
+    export function encodeHead(startLine: string, headers: Array<[string, string]>): Uint8Array<ArrayBuffer>;
+
+    export function encodeChunkedFrame(data: Uint8Array): Uint8Array<ArrayBuffer>;
+
+    export function parseAcceptEncoding(header: string, available: number): ('gzip' | 'deflate' | 'br' | 'zstd')[];
 
     /**
      * Event callback signature

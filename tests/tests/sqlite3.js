@@ -125,6 +125,54 @@ await test('sqlite3.Statement.all - with params', () => {
     db.close();
 });
 
+await test('sqlite3.executeScript - binding lifetime and statement ownership', () => {
+    const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+    const sql = 'INSERT INTO items VALUES ($entry(a;b)); INSERT INTO items VALUES (?);';
+    db.exec('CREATE TABLE items(value)');
+    const rows = db.prepare('SELECT value FROM items ORDER BY rowid');
+    let visits = 0;
+    try {
+        assertEquals(db.executeScript(sql, names => {
+            visits++;
+            assertEquals(names.length, 1);
+            assertEquals(names[0], '$entry(a;b)');
+            return [7];
+        }), 2);
+        assertEquals(visits, 1);
+        assertEquals(db.executeScript(';; /* ignored */'), null);
+        assertThrows(() => db.executeScript(sql, () => { throw new Error('bind failed'); }), 'bind failed');
+        assertThrows(() => db.executeScript(sql, () => { db.close(); return [9]; }), 'database closed');
+        assertEquals(rows.step(true)[0], 7);
+        assertEquals(rows.step(true)[0], null);
+        assertEquals(rows.step(true), undefined);
+    } finally {
+        rows.finalize();
+        db.close();
+    }
+});
+
+await test('sqlite3.Statement - active fetch owns its handle during callbacks', () => {
+    const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
+    db.createFunction('inspect', 1, value => {
+        assertThrows(() => statement.finalize(), 'busy executing');
+        assertThrows(() => statement.reset(), 'busy executing');
+        assertThrows(() => statement.step(), 'busy executing');
+        return value;
+    });
+    const statement = db.prepare('SELECT inspect(1) AS duplicate, 2 AS duplicate UNION ALL SELECT 3, 4');
+    try {
+        const first = statement.step(true);
+        assertEquals(first[0], 1);
+        assertEquals(first[1], 2);
+        assertEquals(statement.step().duplicate, 4);
+        assertEquals(statement.step(), undefined);
+        assertEquals(statement.values()[0][0], 1);
+    } finally {
+        statement.finalize();
+        db.close();
+    }
+});
+
 await test('sqlite3.Statement.bind - array getter can finalize during binding', () => {
     const db = sqlite3.open(':memory:', sqlite3.O_CREATE | sqlite3.O_READWRITE);
     const stmt = db.prepare('SELECT ? AS first, ? AS second');
