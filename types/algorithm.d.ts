@@ -205,6 +205,9 @@ declare namespace CModuleAlgorithm {
      */
     export function xxHash64(data: Uint8Array, seed?: bigint): bigint;
 
+    export function xxHash3(data: Uint8Array, seed?: bigint): bigint;
+    export function rapidhash(data: Uint8Array, seed?: bigint): bigint;
+
     /**
      * Computes the wyhash (v4.2, Zig-compatible) hash of the given data.
      * @param data The data to hash.

@@ -52,16 +52,18 @@ static void tjs_free_bytes_chunks(JSContext* ctx, TJSBytesChunk* chunks, uint32_
 	js_free(ctx, chunks);
 }
 
-static inline uint32_t read_u32_le(const uint8_t *p) {
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
+static inline uint32_t read_u32_le(const uint8_t *data) {
+    uint32_t value = get_u32(data);
+    return is_be() ? bswap32(value) : value;
 }
 
-static inline uint64_t read_u64_le(const uint8_t *p) {
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
+static inline uint64_t read_u64_le(const uint8_t *data) {
+    uint64_t value = get_u64(data);
+    return is_be() ? bswap64(value) : value;
+}
+
+static inline void write_u64_le(uint8_t *data, uint64_t value) {
+    put_u64(data, is_be() ? bswap64(value) : value);
 }
 
 static void ws_mask_bytes(const uint8_t *inbuf, size_t inbuflen, const uint8_t *keybuf, uint8_t *outbuf) {
@@ -1704,6 +1706,14 @@ static uint64_t xxh64_merge(uint64_t acc, uint64_t value) {
     return acc * XXH_PRIME64_1 + XXH_PRIME64_4;
 }
 
+static uint64_t xxh64_avalanche(uint64_t value) {
+    value ^= value >> 33;
+    value *= XXH_PRIME64_2;
+    value ^= value >> 29;
+    value *= XXH_PRIME64_3;
+    return value ^ (value >> 32);
+}
+
 static uint64_t xxHash64(const uint8_t *input, size_t len, uint64_t seed) {
     const uint8_t *p = input;
     const uint8_t *const bEnd = input + len;
@@ -1756,12 +1766,7 @@ static uint64_t xxHash64(const uint8_t *input, size_t len, uint64_t seed) {
         p++;
     }
 
-    h64 ^= h64 >> 33;
-    h64 *= XXH_PRIME64_2;
-    h64 ^= h64 >> 29;
-    h64 *= XXH_PRIME64_3;
-    h64 ^= h64 >> 32;
-    return h64;
+    return xxh64_avalanche(h64);
 }
 
 /* 64x64 -> 128 multiply: __uint128_t where available, 32-bit limbs otherwise. */
@@ -1783,21 +1788,181 @@ static inline uint64_t mul64x128(uint64_t a, uint64_t b, uint64_t *hi) {
 #endif
 }
 
+static inline uint64_t mul64_fold(uint64_t left, uint64_t right) {
+    uint64_t high;
+    uint64_t low = mul64x128(left, right, &high);
+    return low ^ high;
+}
+
+static const uint8_t xxh3_secret[] = {
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+};
+
+static uint64_t xxh3_avalanche(uint64_t value) {
+    value ^= value >> 37;
+    value *= 0x165667919e3779f9ull;
+    return value ^ (value >> 32);
+}
+
+static uint64_t xxh3_short(const uint8_t *data, size_t len, uint64_t seed) {
+    const uint8_t *key = xxh3_secret;
+    if (len == 0) {
+        return xxh64_avalanche(seed ^ read_u64_le(key + 56) ^ read_u64_le(key + 64));
+    }
+    if (len <= 3) {
+        uint32_t packed = (uint32_t)data[len / 2] << 24 | (uint32_t)data[0] << 16 |
+                          (uint32_t)len << 8 | data[len - 1];
+        return xxh64_avalanche(packed ^ (seed + (read_u32_le(key) ^ read_u32_le(key + 4))));
+    }
+    if (len <= 8) {
+        seed ^= (uint64_t)bswap32((uint32_t)seed) << 32;
+        uint64_t value = (uint64_t)read_u32_le(data) << 32 | read_u32_le(data + len - 4);
+        value ^= (read_u64_le(key + 8) ^ read_u64_le(key + 16)) - seed;
+        value ^= rotl64(value, 49) ^ rotl64(value, 24);
+        value *= 0x9fb21c651e98df25ull;
+        value ^= (value >> 35) + len;
+        value *= 0x9fb21c651e98df25ull;
+        return value ^ (value >> 28);
+    }
+    uint64_t low = read_u64_le(data) ^ ((read_u64_le(key + 24) ^ read_u64_le(key + 32)) + seed);
+    uint64_t high = read_u64_le(data + len - 8) ^ ((read_u64_le(key + 40) ^ read_u64_le(key + 48)) - seed);
+    return xxh3_avalanche(len + bswap64(low) + high + mul64_fold(low, high));
+}
+
+static inline uint64_t xxh3_mix16(const uint8_t *data, const uint8_t *key, uint64_t seed) {
+    uint64_t low = read_u64_le(data) ^ (read_u64_le(key) + seed);
+    uint64_t high = read_u64_le(data + 8) ^ (read_u64_le(key + 8) - seed);
+    return mul64_fold(low, high);
+}
+
+static void xxh3_stripe(uint64_t *lanes, const uint8_t *data, const uint8_t *key) {
+    for (size_t lane = 0; lane < 8; lane++) {
+        uint64_t word = read_u64_le(data + 8 * lane);
+        uint64_t mixed = word ^ read_u64_le(key + 8 * lane);
+        lanes[lane ^ 1] += word;
+        lanes[lane] += (uint32_t)mixed * (mixed >> 32);
+    }
+}
+
+static uint64_t xxh3_long(const uint8_t *data, size_t len, uint64_t seed) {
+    uint8_t seeded[sizeof(xxh3_secret)];
+    const uint8_t *key = xxh3_secret;
+    if (seed != 0) {
+        for (size_t offset = 0; offset < sizeof(seeded); offset += 16) {
+            write_u64_le(seeded + offset, read_u64_le(key + offset) + seed);
+            write_u64_le(seeded + offset + 8, read_u64_le(key + offset + 8) - seed);
+        }
+        key = seeded;
+    }
+
+    uint64_t lanes[8] = {
+        XXH_PRIME32_3, XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3,
+        XXH_PRIME64_4, XXH_PRIME32_2, XXH_PRIME64_5, XXH_PRIME32_1,
+    };
+    const size_t stripes = (len - 1) / 64;
+    for (size_t stripe = 0; stripe < stripes; stripe++) {
+        xxh3_stripe(lanes, data + stripe * 64, key + (stripe % 16) * 8);
+        if (stripe % 16 == 15) {
+            for (size_t lane = 0; lane < 8; lane++) {
+                uint64_t mixed = lanes[lane] ^ (lanes[lane] >> 47);
+                lanes[lane] = (mixed ^ read_u64_le(key + 128 + lane * 8)) * XXH_PRIME32_1;
+            }
+        }
+    }
+    xxh3_stripe(lanes, data + len - 64, key + 121);
+    uint64_t result = len * XXH_PRIME64_1;
+    for (size_t lane = 0; lane < 8; lane += 2) {
+        result += mul64_fold(lanes[lane] ^ read_u64_le(key + 11 + lane * 8),
+                             lanes[lane + 1] ^ read_u64_le(key + 19 + lane * 8));
+    }
+    return xxh3_avalanche(result);
+}
+
+static uint64_t xxHash3(const uint8_t *data, size_t len, uint64_t seed) {
+    if (len <= 16) return xxh3_short(data, len, seed);
+    if (len > 240) return xxh3_long(data, len, seed);
+
+    uint64_t result = len * XXH_PRIME64_1;
+    if (len <= 128) {
+        for (size_t offset = 0; 2 * offset < len; offset += 16) {
+            const uint8_t *key = xxh3_secret + 2 * offset;
+            result += xxh3_mix16(data + offset, key, seed);
+            result += xxh3_mix16(data + len - offset - 16, key + 16, seed);
+        }
+    } else {
+        for (size_t offset = 0; offset < 128; offset += 16) {
+            result += xxh3_mix16(data + offset, xxh3_secret + offset, seed);
+        }
+        result = xxh3_avalanche(result);
+        for (size_t offset = 128; offset + 16 <= len; offset += 16) {
+            result += xxh3_mix16(data + offset, xxh3_secret + (offset - 128) + 3, seed);
+        }
+        result += xxh3_mix16(data + len - 16, xxh3_secret + 119, seed);
+    }
+    return xxh3_avalanche(result);
+}
+
+static uint64_t rapidhash(const uint8_t *data, size_t len, uint64_t seed) {
+    const uint64_t key0 = 0x2d358dccaa6c78a5ull;
+    const uint64_t key1 = 0x8bb84b93962eacc9ull;
+    const uint64_t key2 = 0x4b33a62ed433d4a3ull;
+    uint64_t first = 0, second = 0;
+    seed ^= mul64_fold(seed ^ key0, key1) ^ len;
+    if (len <= 16) {
+        if (len >= 4) {
+            size_t shift = len >= 8 ? 4 : 0;
+            first = (uint64_t)read_u32_le(data) << 32 | read_u32_le(data + len - 4);
+            second = (uint64_t)read_u32_le(data + shift) << 32 | read_u32_le(data + len - 4 - shift);
+        } else if (len != 0) {
+            first = (uint64_t)data[0] << 56 | (uint64_t)data[len / 2] << 32 | data[len - 1];
+        }
+    } else {
+        size_t offset = 0;
+        if (len > 48) {
+            uint64_t lane1 = seed, lane2 = seed;
+            do {
+                const uint8_t *block = data + offset;
+                seed = mul64_fold(read_u64_le(block) ^ key0, read_u64_le(block + 8) ^ seed);
+                lane1 = mul64_fold(read_u64_le(block + 16) ^ key1, read_u64_le(block + 24) ^ lane1);
+                lane2 = mul64_fold(read_u64_le(block + 32) ^ key2, read_u64_le(block + 40) ^ lane2);
+                offset += 48;
+            } while (len - offset >= 48);
+            seed ^= lane1 ^ lane2;
+        }
+        if (len - offset > 16) {
+            seed = mul64_fold(read_u64_le(data + offset) ^ key2, read_u64_le(data + offset + 8) ^ seed ^ key1);
+        }
+        if (len - offset > 32) {
+            seed = mul64_fold(read_u64_le(data + offset + 16) ^ key2, read_u64_le(data + offset + 24) ^ seed);
+        }
+        first = read_u64_le(data + len - 16);
+        second = read_u64_le(data + len - 8);
+    }
+    uint64_t high;
+    uint64_t low = mul64x128(first ^ key1, second ^ seed, &high);
+    return mul64_fold(low ^ key0 ^ len, high ^ key1);
+}
+
 #define WYHASH_SECRET0 0xa0761d6478bd642full
 #define WYHASH_SECRET1 0xe7037ed1a0b428dbull
 #define WYHASH_SECRET2 0x8ebc6af09c88c6e3ull
 #define WYHASH_SECRET3 0x589965cc75374cc3ull
 
-static uint64_t wyhash_mix(uint64_t a, uint64_t b) {
-    uint64_t hi;
-    uint64_t lo = mul64x128(a, b, &hi);
-    return lo ^ hi;
-}
-
 static uint64_t wyhash(const uint8_t *data, size_t len, uint64_t seed) {
     uint64_t a, b;
 
-    seed ^= wyhash_mix(seed ^ WYHASH_SECRET0, WYHASH_SECRET1);
+    seed ^= mul64_fold(seed ^ WYHASH_SECRET0, WYHASH_SECRET1);
 
     if (len <= 16) {
         if (len >= 4) {
@@ -1818,11 +1983,11 @@ static uint64_t wyhash(const uint8_t *data, size_t len, uint64_t seed) {
 
         if (len >= 48) {
             while (offset + 48 < len) {
-                s0 = wyhash_mix(read_u64_le(data + offset) ^ WYHASH_SECRET1,
+                s0 = mul64_fold(read_u64_le(data + offset) ^ WYHASH_SECRET1,
                                 read_u64_le(data + offset + 8) ^ s0);
-                s1 = wyhash_mix(read_u64_le(data + offset + 16) ^ WYHASH_SECRET2,
+                s1 = mul64_fold(read_u64_le(data + offset + 16) ^ WYHASH_SECRET2,
                                 read_u64_le(data + offset + 24) ^ s1);
-                s2 = wyhash_mix(read_u64_le(data + offset + 32) ^ WYHASH_SECRET3,
+                s2 = mul64_fold(read_u64_le(data + offset + 32) ^ WYHASH_SECRET3,
                                 read_u64_le(data + offset + 40) ^ s2);
                 offset += 48;
             }
@@ -1831,7 +1996,7 @@ static uint64_t wyhash(const uint8_t *data, size_t len, uint64_t seed) {
 
         size_t remaining = len - offset;
         while (remaining > 16) {
-            s0 = wyhash_mix(read_u64_le(data + offset) ^ WYHASH_SECRET1,
+            s0 = mul64_fold(read_u64_le(data + offset) ^ WYHASH_SECRET1,
                             read_u64_le(data + offset + 8) ^ s0);
             offset += 16;
             remaining -= 16;
@@ -1846,7 +2011,7 @@ static uint64_t wyhash(const uint8_t *data, size_t len, uint64_t seed) {
     b ^= seed;
     uint64_t hi;
     uint64_t lo = mul64x128(a, b, &hi);
-    return wyhash_mix(lo ^ WYHASH_SECRET0 ^ (uint64_t)len, hi ^ WYHASH_SECRET1);
+    return mul64_fold(lo ^ WYHASH_SECRET0 ^ (uint64_t)len, hi ^ WYHASH_SECRET1);
 }
 
 /* CityHash32 */
@@ -2129,24 +2294,37 @@ static uint64_t cityHash64WithSeed(const uint8_t *data, size_t len, uint64_t see
     return city_hash_len16_default(unseeded - CITY_K2, seed);
 }
 
-static JSValue tjs_hash_wyhash(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+enum {
+    HASH64_WYHASH,
+    HASH64_MURMUR2,
+    HASH64_CITY,
+    HASH64_XXH64,
+    HASH64_XXH3,
+    HASH64_RAPID,
+};
+
+static JSValue tjs_hash64(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int algorithm) {
     if (argc < 1 || !tjs_is_uint8_array(argv[0])) {
         return JS_ThrowTypeError(ctx, "Expected Uint8Array");
     }
-    uint64_t seed = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        int64_t s;
-        if (JS_ToBigInt64(ctx, &s, argv[1])) {
-            return JS_EXCEPTION;
-        }
-        seed = (uint64_t)s;
-    }
-    size_t len;
-    uint8_t *data = JS_GetUint8Array(ctx, &len, argv[0]);
-    if (!data) {
+    int64_t seed = 0;
+    if (argc >= 2 && !JS_IsUndefined(argv[1]) && JS_ToBigInt64(ctx, &seed, argv[1])) {
         return JS_EXCEPTION;
     }
-    return JS_NewBigUint64(ctx, wyhash(data, len, seed));
+    size_t len;
+    const uint8_t *data = JS_GetUint8Array(ctx, &len, argv[0]);
+    if (!data) return JS_EXCEPTION;
+    uint64_t result;
+    switch (algorithm) {
+        case HASH64_WYHASH: result = wyhash(data, len, (uint64_t)seed); break;
+        case HASH64_MURMUR2: result = murmur2_64(data, len, (uint64_t)seed); break;
+        case HASH64_CITY: result = cityHash64WithSeed(data, len, (uint64_t)seed); break;
+        case HASH64_XXH64: result = xxHash64(data, len, (uint64_t)seed); break;
+        case HASH64_XXH3: result = xxHash3(data, len, (uint64_t)seed); break;
+        case HASH64_RAPID: result = rapidhash(data, len, (uint64_t)seed); break;
+        default: return JS_ThrowTypeError(ctx, "Invalid hash algorithm");
+    }
+    return JS_NewBigUint64(ctx, result);
 }
 
 static JSValue tjs_hash_murmur2_32(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
@@ -2167,26 +2345,6 @@ static JSValue tjs_hash_murmur2_32(JSContext *ctx, JSValueConst this_val, int ar
     return JS_NewUint32(ctx, murmur2_32(data, len, seed));
 }
 
-static JSValue tjs_hash_murmur2_64(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    if (argc < 1 || !tjs_is_uint8_array(argv[0])) {
-        return JS_ThrowTypeError(ctx, "Expected Uint8Array");
-    }
-    uint64_t seed = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        int64_t s;
-        if (JS_ToBigInt64(ctx, &s, argv[1])) {
-            return JS_EXCEPTION;
-        }
-        seed = (uint64_t)s;
-    }
-    size_t len;
-    uint8_t *data = JS_GetUint8Array(ctx, &len, argv[0]);
-    if (!data) {
-        return JS_EXCEPTION;
-    }
-    return JS_NewBigUint64(ctx, murmur2_64(data, len, seed));
-}
-
 static JSValue tjs_hash_cityhash32(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     if (argc < 1 || !tjs_is_uint8_array(argv[0])) {
         return JS_ThrowTypeError(ctx, "Expected Uint8Array");
@@ -2197,46 +2355,6 @@ static JSValue tjs_hash_cityhash32(JSContext *ctx, JSValueConst this_val, int ar
         return JS_EXCEPTION;
     }
     return JS_NewUint32(ctx, cityHash32(data, len));
-}
-
-static JSValue tjs_hash_cityhash64(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    if (argc < 1 || !tjs_is_uint8_array(argv[0])) {
-        return JS_ThrowTypeError(ctx, "Expected Uint8Array");
-    }
-    uint64_t seed = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        int64_t s;
-        if (JS_ToBigInt64(ctx, &s, argv[1])) {
-            return JS_EXCEPTION;
-        }
-        seed = (uint64_t)s;
-    }
-    size_t len;
-    uint8_t *data = JS_GetUint8Array(ctx, &len, argv[0]);
-    if (!data) {
-        return JS_EXCEPTION;
-    }
-    return JS_NewBigUint64(ctx, cityHash64WithSeed(data, len, seed));
-}
-
-static JSValue tjs_hash_xxhash64(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    if (argc < 1 || !tjs_is_uint8_array(argv[0])) {
-        return JS_ThrowTypeError(ctx, "Expected Uint8Array");
-    }
-    uint64_t seed = 0;
-    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-        int64_t s;
-        if (JS_ToBigInt64(ctx, &s, argv[1])) {
-            return JS_EXCEPTION;
-        }
-        seed = (uint64_t)s;
-    }
-    size_t len;
-    uint8_t *data = JS_GetUint8Array(ctx, &len, argv[0]);
-    if (!data) {
-        return JS_EXCEPTION;
-    }
-    return JS_NewBigUint64(ctx, xxHash64(data, len, seed));
 }
 
 static const JSCFunctionListEntry tjs_algorithm_funcs[] = {
@@ -2270,12 +2388,14 @@ static const JSCFunctionListEntry tjs_algorithm_funcs[] = {
     TJS_CFUNC_DEF("fnv1a64", 1, tjs_hash_fnv1a64),
     TJS_CFUNC_DEF("murmur3", 2, tjs_hash_murmur3),
     TJS_CFUNC_DEF("murmur32v2", 2, tjs_hash_murmur2_32),
-    TJS_CFUNC_DEF("murmur64v2", 2, tjs_hash_murmur2_64),
+    TJS_CFUNC_MAGIC_DEF("murmur64v2", 2, tjs_hash64, HASH64_MURMUR2),
     TJS_CFUNC_DEF("xxHash32", 2, tjs_hash_xxhash32),
-    TJS_CFUNC_DEF("xxHash64", 2, tjs_hash_xxhash64),
-    TJS_CFUNC_DEF("wyhash", 2, tjs_hash_wyhash),
+    TJS_CFUNC_MAGIC_DEF("xxHash64", 2, tjs_hash64, HASH64_XXH64),
+    TJS_CFUNC_MAGIC_DEF("xxHash3", 2, tjs_hash64, HASH64_XXH3),
+    TJS_CFUNC_MAGIC_DEF("rapidhash", 2, tjs_hash64, HASH64_RAPID),
+    TJS_CFUNC_MAGIC_DEF("wyhash", 2, tjs_hash64, HASH64_WYHASH),
     TJS_CFUNC_DEF("cityHash32", 1, tjs_hash_cityhash32),
-    TJS_CFUNC_DEF("cityHash64", 2, tjs_hash_cityhash64),
+    TJS_CFUNC_MAGIC_DEF("cityHash64", 2, tjs_hash64, HASH64_CITY),
 };
 
 void tjs__mod_algorithm_init(JSContext* ctx, JSValue ns){
