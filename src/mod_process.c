@@ -40,7 +40,6 @@
     #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
     #include <io.h>
-    #include <psapi.h>
     #include <process.h>
     typedef int pid_t;
     #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
@@ -1221,6 +1220,13 @@ static void process_windows_close_pty_handle(TJSProcess *p) {
 
 static void process_finish(TJSProcess *p, int64_t exit_status, int term_signal) {
     if (p->status.exited || p->status.lost) return;
+
+#ifdef _WIN32
+    HANDLE handle = p->pty_mode ? p->pty_proc_handle : p->process.process_handle;
+    if (!p->usage.available && handle && handle != INVALID_HANDLE_VALUE
+        && uv_getrusage_process(handle, &p->usage.usage) == 0)
+        p->usage.available = 1;
+#endif
 
     process_reaper_release(p);
     p->status.exited = true;
@@ -3516,26 +3522,7 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
     }
     uv_rusage_t child_usage;
     memset(&child_usage, 0, sizeof(child_usage));
-    FILETIME create_time, exit_time, kernel_time, user_time;
-    PROCESS_MEMORY_COUNTERS mem_counters;
-    IO_COUNTERS io_counters;
-    if (GetProcessTimes(pi.hProcess, &create_time, &exit_time, &kernel_time, &user_time) &&
-        GetProcessMemoryInfo(pi.hProcess, &mem_counters, sizeof(mem_counters)) &&
-        GetProcessIoCounters(pi.hProcess, &io_counters)) {
-        ULARGE_INTEGER ticks;
-        ticks.LowPart = user_time.dwLowDateTime;
-        ticks.HighPart = user_time.dwHighDateTime;
-        child_usage.ru_utime.tv_sec = (long)(ticks.QuadPart / 10000000ULL);
-        child_usage.ru_utime.tv_usec = (long)((ticks.QuadPart % 10000000ULL) / 10ULL);
-        ticks.LowPart = kernel_time.dwLowDateTime;
-        ticks.HighPart = kernel_time.dwHighDateTime;
-        child_usage.ru_stime.tv_sec = (long)(ticks.QuadPart / 10000000ULL);
-        child_usage.ru_stime.tv_usec = (long)((ticks.QuadPart % 10000000ULL) / 10ULL);
-        child_usage.ru_majflt = mem_counters.PageFaultCount;
-        child_usage.ru_maxrss = (uint64_t)mem_counters.PeakWorkingSetSize / 1024;
-        child_usage.ru_oublock = io_counters.WriteOperationCount;
-        child_usage.ru_inblock = io_counters.ReadOperationCount;
-    }
+    uv_getrusage_process(pi.hProcess, &child_usage);
     ret = spawn_sync_make_result(ctx, (int)pi.dwProcessId, (int64_t)code, signal, &capture.out, &capture.err,
                                  cap_out, cap_err, &child_usage, 0, capture.termination_error);
 
