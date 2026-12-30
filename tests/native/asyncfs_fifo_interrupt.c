@@ -43,15 +43,34 @@ typedef struct {
     uv_work_t request;
     sigset_t saved_mask;
     pid_t thread_id;
+    int inspecting;
     int restoring;
     int completed;
 } signal_mask_state_t;
 
+typedef struct {
+    uv_mutex_t mutex;
+    uv_cond_t condition;
+    const char* path;
+    int finished;
+    int used;
+} fifo_rescue_state_t;
+
+enum {
+    FIFO_UNCHANGED,
+    FIFO_UNLINKED,
+    FIFO_REPLACED,
+};
+
 static void update_worker_signal_mask(uv_work_t* request) {
     signal_mask_state_t* state = request->data;
     state->thread_id = syscall(SYS_gettid);
-    if (state->restoring) {
-        assert(pthread_sigmask(SIG_SETMASK, &state->saved_mask, NULL) == 0);
+    if (state->inspecting || state->restoring) {
+        sigset_t mask;
+        assert(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
+        assert(sigismember(&mask, uv__threadpool_interrupt_signal()) == 1);
+        if (state->restoring)
+            assert(pthread_sigmask(SIG_SETMASK, &state->saved_mask, NULL) == 0);
     } else {
         sigset_t mask;
         assert(sigemptyset(&mask) == 0);
@@ -111,8 +130,39 @@ static int worker_is_opening(pid_t thread_id) {
     return 0;
 }
 
-static void check_timeout_fallback(uv_loop_t* restore_loop, const char* fifo,
-                                    int writing) {
+static void rescue_fifo_open(void* opaque) {
+    fifo_rescue_state_t* state = opaque;
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    uv_mutex_lock(&state->mutex);
+    while (!state->finished) {
+        uint64_t now = uv_hrtime();
+        if (now >= deadline) break;
+        int status = uv_cond_timedwait(&state->condition, &state->mutex,
+                                        deadline - now);
+        assert(status == 0 || status == UV_ETIMEDOUT);
+    }
+    if (state->finished) {
+        uv_mutex_unlock(&state->mutex);
+        return;
+    }
+    state->used = 1;
+    uv_mutex_unlock(&state->mutex);
+    assert(chmod(state->path, 0600) == 0);
+    int descriptor = open(state->path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    assert(descriptor >= 0);
+    uv_mutex_lock(&state->mutex);
+    while (!state->finished) uv_cond_wait(&state->condition, &state->mutex);
+    uv_mutex_unlock(&state->mutex);
+    assert(close(descriptor) == 0);
+}
+
+static void check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
+                                       int writing, int path_state) {
+    char rescue_path[256];
+    assert(snprintf(rescue_path, sizeof(rescue_path), "%s.original", fifo) <
+           (int) sizeof(rescue_path));
+    assert(link(fifo, rescue_path) == 0);
+    assert(chmod(fifo, writing ? 0200 : 0400) == 0);
     struct stat identity;
     assert(stat(fifo, &identity) == 0);
     int descriptors = fifo_descriptor_count(&identity);
@@ -142,19 +192,73 @@ static void check_timeout_fallback(uv_loop_t* restore_loop, const char* fifo,
         uv_sleep(1);
     }
     assert(fifo_descriptor_count(&identity) == descriptors);
+    if (path_state != FIFO_UNCHANGED) assert(unlink(fifo) == 0);
+    if (path_state == FIFO_REPLACED) {
+        assert(mkfifo(fifo, 0600) == 0);
+        struct stat replacement;
+        assert(stat(fifo, &replacement) == 0);
+        assert(replacement.st_dev != identity.st_dev ||
+               replacement.st_ino != identity.st_ino);
+    }
     JS_FreeValue(context, arguments[0]);
     JS_FreeValue(context, arguments[1]);
     JS_FreeValue(context, pending);
     JS_FreeValue(context, open_function);
     JS_FreeValue(context, module);
 
-    uint64_t started = uv_hrtime();
+    fifo_rescue_state_t rescue = { .path = rescue_path };
+    assert(uv_mutex_init(&rescue.mutex) == 0);
+    assert(uv_cond_init(&rescue.condition) == 0);
+    uv_thread_t rescue_thread;
+    assert(uv_thread_create(&rescue_thread, rescue_fifo_open, &rescue) == 0);
     TJS_FreeRuntime(runtime);
-    assert(uv_hrtime() - started >= UINT64_C(1000000000));
+    uv_mutex_lock(&rescue.mutex);
+    rescue.finished = 1;
+    uv_cond_signal(&rescue.condition);
+    uv_mutex_unlock(&rescue.mutex);
+    assert(uv_thread_join(&rescue_thread) == 0);
+    uv_cond_destroy(&rescue.condition);
+    uv_mutex_destroy(&rescue.mutex);
     assert(fifo_descriptor_count(&identity) == descriptors);
     mask_state.restoring = 1;
     set_worker_signal_mask(restore_loop, &mask_state);
     assert(mask_state.thread_id == blocked_thread);
+    assert(unlink(rescue_path) == 0);
+    if (path_state != FIFO_UNLINKED) assert(unlink(fifo) == 0);
+    assert(mkfifo(fifo, 0666) == 0);
+    assert(!rescue.used);
+}
+
+static void masked_open_done(uv_fs_t* request) {
+    int* completed = request->data;
+    *completed = 1;
+}
+
+static void check_masked_open_results(uv_loop_t* loop, const char* regular_path) {
+    signal_mask_state_t mask_state = {0};
+    set_worker_signal_mask(loop, &mask_state);
+    pid_t masked_thread = mask_state.thread_id;
+    const char* paths[] = { regular_path, "" };
+    for (unsigned index = 0; index < ARRAY_SIZE(paths); index++) {
+        uv_fs_t request;
+        int completed = 0;
+        request.data = &completed;
+        assert(uv_fs_open(loop, &request, paths[index], O_RDONLY, 0,
+                           masked_open_done) == 0);
+        while (!completed) uv_run(loop, UV_RUN_ONCE);
+        if (index == 0) {
+            assert(request.result >= 0);
+            assert(close((int) request.result) == 0);
+        } else {
+            assert(request.result == UV_ENOENT);
+        }
+        uv_fs_req_cleanup(&request);
+        mask_state.inspecting = 1;
+        set_worker_signal_mask(loop, &mask_state);
+        assert(mask_state.thread_id == masked_thread);
+    }
+    mask_state.restoring = 1;
+    set_worker_signal_mask(loop, &mask_state);
 }
 
 static void on_active(uv_fs_t* request) {
@@ -393,8 +497,12 @@ int main(void) {
     uv_cond_destroy(&timed_out.gate_cond);
     uv_mutex_destroy(&timed_out.gate_mutex);
 
-    check_timeout_fallback(&state.loop, fifo, 0);
-    check_timeout_fallback(&state.loop, fifo, 1);
+    const int path_states[] = { FIFO_UNLINKED, FIFO_REPLACED, FIFO_UNCHANGED };
+    for (unsigned index = 0; index < ARRAY_SIZE(path_states); index++) {
+        check_masked_fifo_teardown(&state.loop, fifo, 0, path_states[index]);
+        check_masked_fifo_teardown(&state.loop, fifo, 1, path_states[index]);
+    }
+    check_masked_open_results(&state.loop, regular_path);
 
     state.regular_done = 0;
     assert(post_open(&state.loop, &state.regular, regular_path, on_regular) == 0);
