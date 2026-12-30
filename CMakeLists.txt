@@ -721,6 +721,11 @@ if(BUILD_TESTING)
         set_tests_properties(signal_ingress_overflow_test PROPERTIES TIMEOUT 10)
         cjs_add_native_test(threadpool_open_interrupt_test
             tests/native/threadpool_open_interrupt.c)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(threadpool_open_interrupt_test PRIVATE TEST_INTERRUPT_INIT_FORK)
+            target_link_options(threadpool_open_interrupt_test PRIVATE
+                "LINKER:--wrap=sigaction" "LINKER:--wrap=pthread_sigmask")
+        endif()
         set_tests_properties(threadpool_open_interrupt_test PROPERTIES TIMEOUT 15)
         add_test(NAME threadpool_open_interrupt_conflict_test
             COMMAND threadpool_open_interrupt_test --signal-conflict)
