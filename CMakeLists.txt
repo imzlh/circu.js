@@ -719,6 +719,9 @@ if(BUILD_TESTING)
         cjs_add_native_test(signal_ingress_overflow_test
             tests/native/signal_ingress_overflow.c)
         set_tests_properties(signal_ingress_overflow_test PROPERTIES TIMEOUT 10)
+        cjs_add_native_test(threadpool_open_interrupt_test
+            tests/native/threadpool_open_interrupt.c)
+        set_tests_properties(threadpool_open_interrupt_test PROPERTIES TIMEOUT 15)
     endif()
     cjs_add_native_test(message_clone_test tests/native/message_clone.c)
     cjs_add_native_test(dns_error_test tests/native/dns_error.c)
