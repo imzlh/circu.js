@@ -27,6 +27,8 @@
 #include "utils.h"
 #include "capability.h"
 
+#include <uv/embedder.h>
+
 typedef struct {
     JSContext *ctx;
     uv_fs_event_t handle;
@@ -35,6 +37,7 @@ typedef struct {
     JSValue this_val;
     int closed;
     int finalized;
+    bool detailed;
 } TJSFsWatch;
 
 static JSClassID tjs_fswatch_class_id;
@@ -231,12 +234,13 @@ static void uv__fs_event_cb(uv_fs_event_t *handle, const char *filename, int eve
 
     /* libuv may pass filename == NULL (e.g. for some events); JS_NewString
      * would strlen(NULL) and crash, so guard it. */
-    JSValue args[2] = {
+    JSValue args[3] = {
         filename ? JS_NewString(ctx, filename) : JS_NULL,
         event,
+        JS_NewInt32(ctx, events & UV_FS_EVENT_DETAIL_MASK),
     };
 
-    tjs_call_handler(ctx, fw->callback, countof(args), args);
+    tjs_call_handler(ctx, fw->callback, fw->detailed ? countof(args) : 2, args);
 
     JS_FreeValue(ctx, args[0]);
     JS_FreeValue(ctx, args[1]);
@@ -271,6 +275,11 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
             return JS_EXCEPTION;
         }
     }
+    int detailed = argc > 4 ? JS_ToBool(ctx, argv[4]) : 0;
+    if (detailed < 0) {
+        JS_FreeCString(ctx, path);
+        return JS_EXCEPTION;
+    }
 
     TJS_CAPABILITY(tjs__capability_io(ctx, TJS_CAP_IO | TJS_CAP_IO_WATCH, TJS_CAP_FLAG_REPLACEABLE, "fswatch.watch", path), JS_FreeCString(ctx, path));
 
@@ -301,8 +310,12 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue 
 
     fw->ctx = ctx;
     fw->handle.data = fw;
+    fw->detailed = detailed;
 
-    r = uv_fs_event_start(&fw->handle, uv__fs_event_cb, path, recursive ? UV_FS_EVENT_RECURSIVE : 0);
+    unsigned flags = recursive ? UV_FS_EVENT_RECURSIVE : 0;
+    r = detailed ? uv_fs_event_start_detailed(&fw->handle, uv__fs_event_cb, path, flags) : UV_ENOSYS;
+    if (r == UV_ENOSYS)
+        r = uv_fs_event_start(&fw->handle, uv__fs_event_cb, path, flags);
     if (r != 0) {
         JS_FreeCString(ctx, path);
         /* handle is registered with the loop; close before freeing memory. */
@@ -335,7 +348,15 @@ static const JSCFunctionListEntry tjs_fswatch_proto_funcs[] = {
 };
 
 static const JSCFunctionListEntry tjs_fswatch_funcs[] = {
-    TJS_CFUNC_DEF("watch", 4, tjs_fs_watch),
+    TJS_CFUNC_DEF("watch", 5, tjs_fs_watch),
+    JS_PROP_INT32_DEF("CREATE", UV_FS_EVENT_DETAIL_CREATE, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("REMOVE", UV_FS_EVENT_DETAIL_REMOVE, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("MOVE_FROM", UV_FS_EVENT_DETAIL_MOVE_FROM, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("MOVE_TO", UV_FS_EVENT_DETAIL_MOVE_TO, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("MOVE_SELF", UV_FS_EVENT_DETAIL_MOVE_SELF, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("MODIFY", UV_FS_EVENT_DETAIL_MODIFY, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("DIRECTORY", UV_FS_EVENT_DETAIL_DIRECTORY, JS_PROP_ENUMERABLE),
+    JS_PROP_INT32_DEF("SELF", UV_FS_EVENT_DETAIL_SELF, JS_PROP_ENUMERABLE),
 };
 
 void tjs__mod_fswatch_init(JSContext *ctx, JSValue ns) {
