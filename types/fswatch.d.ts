@@ -22,6 +22,7 @@ declare namespace CModuleFSWatch {
     export const MODIFY: 0x2000;
     export const DIRECTORY: 0x4000;
     export const SELF: 0x8000;
+    export const OVERFLOW: 0x10000;
 
     /**
      * File system watcher object
