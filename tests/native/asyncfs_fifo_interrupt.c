@@ -352,10 +352,19 @@ int main(int argc, char** argv) {
     return 77;
 #else
     int use_sqpoll = argc == 2 && strcmp(argv[1], "--sqpoll") == 0;
-    assert(argc == 1 || use_sqpoll);
+    int signal_conflict = argc == 2 && strcmp(argv[1], "--signal-conflict") == 0;
+    assert(argc == 1 || use_sqpoll || signal_conflict);
     assert(setenv("UV_THREADPOOL_SIZE", "1", 1) == 0);
     assert(setenv("UV_USE_IO_URING", use_sqpoll ? "1" : "0", 1) == 0);
     assert(uv__threadpool_interrupt_reserved() == 0);
+    uv_loop_t occupied_loop;
+    uv_signal_t occupied_signal;
+    const int occupied_signum = SIGRTMIN + 5;
+    if (signal_conflict) {
+        assert(uv_loop_init(&occupied_loop) == 0);
+        assert(uv_signal_init(&occupied_loop, &occupied_signal) == 0);
+        assert(uv_signal_start(&occupied_signal, on_reserved_signal, occupied_signum) == 0);
+    }
 
     char fifo[] = "/tmp/circujs-fifo-interrupt.XXXXXX";
     int placeholder = mkstemp(fifo);
@@ -399,6 +408,8 @@ int main(int argc, char** argv) {
     assert(uv_fs_open_threadpool(&state.loop, &state.active, fifo, O_RDONLY, 0,
                                   on_active) == 0);
     assert(state.active.work_req.done != NULL);
+    if (signal_conflict)
+        assert(uv__threadpool_interrupt_signal() != occupied_signum);
     state.active.data = &state;
 
     for (int attempt = 0; attempt < 2000 && !running(&state.active.work_req); attempt++)
@@ -549,6 +560,13 @@ int main(int argc, char** argv) {
     uv_fs_req_cleanup(&state.regular);
 cleanup:
     assert(uv_loop_close(&state.loop) == 0);
+    if (signal_conflict) {
+        assert(occupied_signal.signum == occupied_signum);
+        assert(uv_signal_stop(&occupied_signal) == 0);
+        uv_close((uv_handle_t*) &occupied_signal, NULL);
+        uv_run(&occupied_loop, UV_RUN_DEFAULT);
+        assert(uv_loop_close(&occupied_loop) == 0);
+    }
     assert(unlink(fifo) == 0);
     assert(unlink(regular_path) == 0);
     if (result == 77) fprintf(stderr, "SQPOLL open backend unavailable\n");

@@ -722,6 +722,12 @@ if(BUILD_TESTING)
         cjs_add_native_test(threadpool_open_interrupt_test
             tests/native/threadpool_open_interrupt.c)
         set_tests_properties(threadpool_open_interrupt_test PROPERTIES TIMEOUT 15)
+        add_test(NAME threadpool_open_interrupt_conflict_test
+            COMMAND threadpool_open_interrupt_test --signal-conflict)
+        set_tests_properties(threadpool_open_interrupt_conflict_test PROPERTIES TIMEOUT 15)
+        add_test(NAME threadpool_open_interrupt_watcher_test
+            COMMAND threadpool_open_interrupt_test --watcher-conflict)
+        set_tests_properties(threadpool_open_interrupt_watcher_test PROPERTIES TIMEOUT 15)
     endif()
     cjs_add_native_test(message_clone_test tests/native/message_clone.c)
     cjs_add_native_test(dns_error_test tests/native/dns_error.c)
@@ -747,6 +753,9 @@ if(BUILD_TESTING)
         target_include_directories(asyncfs_fifo_interrupt_test PRIVATE deps/libuv/src)
         target_compile_options(asyncfs_fifo_interrupt_test PRIVATE -UNDEBUG)
         set_tests_properties(asyncfs_fifo_interrupt_test PROPERTIES TIMEOUT 10)
+        add_test(NAME asyncfs_fifo_interrupt_conflict_test
+            COMMAND asyncfs_fifo_interrupt_test --signal-conflict)
+        set_tests_properties(asyncfs_fifo_interrupt_conflict_test PROPERTIES TIMEOUT 10)
         add_test(NAME asyncfs_fifo_interrupt_sqpoll_test
             COMMAND asyncfs_fifo_interrupt_test --sqpoll)
         set_tests_properties(asyncfs_fifo_interrupt_sqpoll_test
