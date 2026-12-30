@@ -1,15 +1,20 @@
 #include "uv-common.h"
 #include "unix/internal.h"
+#include "tjs.h"
 #include <uv/embedder.h>
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+void tjs__mod_asyncfs_init(JSContext* ctx, JSValue ns);
 
 typedef struct {
     uv_loop_t loop;
@@ -33,6 +38,124 @@ typedef struct {
     int result;
     int interrupt_result;
 } preopen_state_t;
+
+typedef struct {
+    uv_work_t request;
+    sigset_t saved_mask;
+    pid_t thread_id;
+    int restoring;
+    int completed;
+} signal_mask_state_t;
+
+static void update_worker_signal_mask(uv_work_t* request) {
+    signal_mask_state_t* state = request->data;
+    state->thread_id = syscall(SYS_gettid);
+    if (state->restoring) {
+        assert(pthread_sigmask(SIG_SETMASK, &state->saved_mask, NULL) == 0);
+    } else {
+        sigset_t mask;
+        assert(sigemptyset(&mask) == 0);
+        assert(sigaddset(&mask, uv__threadpool_interrupt_signal()) == 0);
+        assert(pthread_sigmask(SIG_BLOCK, &mask, &state->saved_mask) == 0);
+    }
+}
+
+static void after_worker_signal_mask(uv_work_t* request, int status) {
+    signal_mask_state_t* state = request->data;
+    assert(status == 0);
+    state->completed = 1;
+}
+
+static void set_worker_signal_mask(uv_loop_t* loop, signal_mask_state_t* state) {
+    state->completed = 0;
+    state->request.data = state;
+    assert(uv_queue_work(loop, &state->request, update_worker_signal_mask,
+                         after_worker_signal_mask) == 0);
+    while (!state->completed) uv_run(loop, UV_RUN_ONCE);
+}
+
+static int fifo_descriptor_count(const struct stat* identity) {
+    DIR* directory = opendir("/proc/self/fd");
+    assert(directory != NULL);
+    int count = 0;
+    struct dirent* entry;
+    while ((entry = readdir(directory)) != NULL) {
+        char* end;
+        long descriptor = strtol(entry->d_name, &end, 10);
+        if (*entry->d_name == '\0' || *end != '\0' || descriptor < 0) continue;
+        struct stat current;
+        if (fstat((int) descriptor, &current) == 0 &&
+            current.st_dev == identity->st_dev && current.st_ino == identity->st_ino)
+            count++;
+    }
+    assert(closedir(directory) == 0);
+    return count;
+}
+
+static int worker_is_opening(pid_t thread_id) {
+    char path[80];
+    assert(snprintf(path, sizeof(path), "/proc/self/task/%ld/syscall",
+                     (long) thread_id) < (int) sizeof(path));
+    FILE* file = fopen(path, "r");
+    assert(file != NULL);
+    long operation = -1;
+    int scanned = fscanf(file, "%ld", &operation);
+    assert(fclose(file) == 0);
+    if (scanned != 1) return 0;
+#ifdef SYS_open
+    if (operation == SYS_open) return 1;
+#endif
+#ifdef SYS_openat
+    if (operation == SYS_openat) return 1;
+#endif
+    return 0;
+}
+
+static void check_timeout_fallback(uv_loop_t* restore_loop, const char* fifo,
+                                    int writing) {
+    struct stat identity;
+    assert(stat(fifo, &identity) == 0);
+    int descriptors = fifo_descriptor_count(&identity);
+    TJSRuntime* runtime = TJS_NewRuntime();
+    assert(runtime != NULL);
+    JSContext* context = TJS_GetMainContext(runtime);
+    uv_loop_t* loop = TJS_GetLoop(runtime);
+    signal_mask_state_t mask_state = {0};
+    set_worker_signal_mask(loop, &mask_state);
+    pid_t blocked_thread = mask_state.thread_id;
+
+    JSValue module = JS_NewObject(context);
+    assert(!JS_IsException(module));
+    tjs__mod_asyncfs_init(context, module);
+    assert(!JS_HasException(context));
+    JSValue open_function = JS_GetPropertyStr(context, module, "open");
+    assert(JS_IsFunction(context, open_function));
+    JSValue arguments[] = {
+        JS_NewString(context, fifo), JS_NewString(context, writing ? "w" : "r"),
+    };
+    JSValue pending = JS_Call(context, open_function, module, 2, arguments);
+    assert(!JS_IsException(pending));
+    assert(JS_PromiseState(context, pending) == JS_PROMISE_PENDING);
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    while (!worker_is_opening(blocked_thread)) {
+        assert(uv_hrtime() < deadline);
+        uv_sleep(1);
+    }
+    assert(fifo_descriptor_count(&identity) == descriptors);
+    JS_FreeValue(context, arguments[0]);
+    JS_FreeValue(context, arguments[1]);
+    JS_FreeValue(context, pending);
+    JS_FreeValue(context, open_function);
+    JS_FreeValue(context, module);
+
+    uint64_t started = uv_hrtime();
+    TJS_FreeRuntime(runtime);
+    assert(uv_hrtime() - started >= UINT64_C(1000000000));
+    assert(fifo_descriptor_count(&identity) == descriptors);
+    mask_state.restoring = 1;
+    set_worker_signal_mask(restore_loop, &mask_state);
+    assert(mask_state.thread_id == blocked_thread);
+}
 
 static void on_active(uv_fs_t* request) {
     state_t* state = request->data;
@@ -269,6 +392,9 @@ int main(void) {
     assert(timed_out.result == 0);
     uv_cond_destroy(&timed_out.gate_cond);
     uv_mutex_destroy(&timed_out.gate_mutex);
+
+    check_timeout_fallback(&state.loop, fifo, 0);
+    check_timeout_fallback(&state.loop, fifo, 1);
 
     state.regular_done = 0;
     assert(post_open(&state.loop, &state.regular, regular_path, on_regular) == 0);
