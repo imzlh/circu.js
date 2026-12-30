@@ -66,8 +66,6 @@
     #include <spawn.h>
     #include <sys/sysctl.h>
     #include <dlfcn.h>
-    #include <libproc.h>
-    #include <sys/proc_info.h>
     #endif
     #if defined(__APPLE__) || defined(__OpenBSD__) || defined(__NetBSD__)
     #include <util.h>
@@ -212,7 +210,7 @@ static void process_reaper_worker(void *arg) {
 static int process_reaper_reserve(TJSProcess *p);
 static void process_reaper_release(TJSProcess *p);
 static void process_reaper_adopt(TJSProcess *p, bool terminate);
-static int process_reaper_adopt_pid(pid_t pid);
+static int process_reaper_adopt_pid(pid_t pid, bool terminate);
 static int process_reaper_fork_prepare(void);
 static void process_reaper_fork_finish(void);
 #endif
@@ -241,8 +239,7 @@ static bool load_conpty(void) {
 #endif /* _WIN32 */
 
 
-/* Modes: normal (uv_process_t + Pipe objects), PTY (fork+openpty / ConPTY),
- * raw fork (waitpid + timer). p->process is NOT initialized in PTY/fork. */
+/* POSIX children share a process wait handle; Windows ConPTY uses a timer. */
 static thread_local struct list_head tjs_fork_processes;
 static thread_local bool tjs_fork_processes_initialized;
 static thread_local size_t tjs_live_nonfork_processes;
@@ -276,7 +273,14 @@ struct TJSProcess {
     bool closed;
     bool finalized;
     bool counted_nonfork;
-    uv_process_t process;  /* normal mode only */
+#ifdef _WIN32
+    uv_process_t process;
+#else
+    union {
+        uv_process_t process;
+        uv_process_adopt_t adopted;
+    };
+#endif
     uv_process_rusage_t usage;
     JSValue stdio[3];      /* normal mode: stdin/stdout/stderr Pipe objects */
     JSValue stdio_extra;   /* normal mode: extra fd pipes, indexed by fd */
@@ -292,16 +296,15 @@ struct TJSProcess {
 
     /* PTY-mode fields */
     pid_t   pty_pid;
-    bool    pty_debugged;
-    unsigned int pty_debug_polls;
     JSValue pty_readable;
     JSValue pty_writable;
     int     pty_cols;
     int     pty_rows;
+#ifdef _WIN32
     uv_timer_t pty_waiter;
+#endif
     pid_t   fork_pid;
     pid_t   fork_owner_pid;
-    uv_timer_t fork_waiter;
     struct list_head fork_link;
     bool    fork_linked;
     struct list_head runtime_link;
@@ -511,7 +514,7 @@ static void process_reaper_adopt(TJSProcess *p, bool terminate) {
     uv_mutex_unlock(&tjs_process_reaper_mutex);
 }
 
-static int process_reaper_adopt_pid(pid_t pid) {
+static int process_reaper_adopt_pid(pid_t pid, bool terminate) {
     TJSProcessReapTask *task;
 
     if (pid <= 0) return UV_EINVAL;
@@ -560,7 +563,7 @@ static int process_reaper_adopt_pid(pid_t pid) {
     }
 
     task->pid = pid;
-    task->terminate = true;
+    task->terminate = terminate;
     if (tjs_process_reaper_tail)
         tjs_process_reaper_tail->next = task;
     else
@@ -1191,8 +1194,9 @@ static void uv__proc_close_cb(uv_handle_t *handle) {
 }
 
 static uv_handle_t *process_handle(TJSProcess *process) {
-    if (process->fork_mode) return (uv_handle_t *)&process->fork_waiter;
+#ifdef _WIN32
     if (process->pty_mode) return (uv_handle_t *)&process->pty_waiter;
+#endif
     return (uv_handle_t *)&process->process;
 }
 
@@ -1388,6 +1392,7 @@ static void process_mark_lost(TJSProcess *p, int err) {
     process_mark_lost_impl(p, err, true);
 }
 
+#ifdef _WIN32
 static void uv__pty_wait_cb(uv_timer_t *handle) {
     TJSProcess *p = handle->data;
     CHECK_NOT_NULL(p);
@@ -1395,7 +1400,6 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
 
     int64_t exit_status = 0;
     int term_signal = 0;
-#ifdef _WIN32
     DWORD wait_result = WaitForSingleObject(p->pty_proc_handle, 0);
     if (wait_result == WAIT_TIMEOUT) return;
     if (wait_result != WAIT_OBJECT_0) {
@@ -1409,76 +1413,20 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
         process_mark_lost(p, exit_code_result);
         return;
     }
-#else
-    int status;
-    pid_t result = process_wait_pid(p, p->pty_pid, &status, WNOHANG);
-    if (result == 0) {
-        if (!p->pty_debugged && getenv("CNO_DEBUG_PTY_WAIT")) {
-            if (++p->pty_debug_polls < 100) return;
-            int alive = kill(p->pty_pid, 0);
-            int alive_error = alive == 0 ? 0 : errno;
-            siginfo_t wait_info;
-            memset(&wait_info, 0, sizeof(wait_info));
-            int wait_result;
-            do {
-                wait_result = waitid(P_PID, (id_t)p->pty_pid, &wait_info,
-                                     WEXITED | WSTOPPED | WNOHANG | WNOWAIT);
-            } while (wait_result < 0 && errno == EINTR);
-            int wait_error = wait_result < 0 ? errno : 0;
-            errno = 0;
-            pid_t child_sid = getsid(p->pty_pid);
-            int child_sid_error = child_sid < 0 ? errno : 0;
-            errno = 0;
-            pid_t child_pgid = getpgid(p->pty_pid);
-            int child_pgid_error = child_pgid < 0 ? errno : 0;
-            errno = 0;
-            pid_t tty_sid = tcgetsid(p->master_fd);
-            int tty_sid_error = tty_sid < 0 ? errno : 0;
-            errno = 0;
-            pid_t tty_fg_pgid = tcgetpgrp(p->master_fd);
-            int tty_fg_error = tty_fg_pgid < 0 ? errno : 0;
-#ifdef __APPLE__
-            struct proc_bsdinfo info;
-            errno = 0;
-            int info_size = proc_pidinfo(p->pty_pid, PROC_PIDTBSDINFO, 0,
-                                         &info, sizeof(info));
-            int info_error = info_size <= 0 ? errno : 0;
-#else
-            int info_size = -1;
-            int info_error = 0;
-#endif
-            fprintf(stderr,
-                    "[pty-wait-debug] pid=%ld child_sid=%ld child_sid_errno=%d child_pgid=%ld child_pgid_errno=%d tty_sid=%ld tty_sid_errno=%d tty_fg_pgid=%ld tty_fg_errno=%d waitid=%d wait_errno=%d wait_has_status=%d wait_pid=%ld wait_code=%d wait_status=%d kill0=%d kill_errno=%d proc_info=%d proc_errno=%d child_state=%d child_name=%s\n",
-                    (long)p->pty_pid, (long)child_sid, child_sid_error,
-                    (long)child_pgid, child_pgid_error,
-                    (long)tty_sid, tty_sid_error, (long)tty_fg_pgid, tty_fg_error,
-                    wait_result, wait_error, wait_info.si_pid != 0,
-                    (long)wait_info.si_pid,
-                    wait_info.si_code, wait_info.si_status, alive, alive_error,
-                    info_size, info_error,
-#ifdef __APPLE__
-                    info_size == sizeof(info) ? info.pbi_status : -1,
-                    info_size == sizeof(info) ? info.pbi_comm : "<unavailable>"
-#else
-                    -1, "<unavailable>"
-#endif
-                    );
-            p->pty_debugged = true;
-        }
-        return;
-    }
-    if (result < 0) {
-        process_mark_lost(p, uv_translate_sys_error(errno));
-        return;
-    }
-    if (decode_wait_status(status, &exit_status, &term_signal) < 0) {
-        process_mark_lost(p, process_no_child_error());
-        return;
-    }
-#endif
-
     process_finish(p, exit_status, term_signal);
 }
+#else
+static void uv__adopted_exit_cb(uv_process_adopt_t *adopted, int64_t exit_status,
+                               int term_signal, int wait_error) {
+    TJSProcess *p = adopted->handle.data;
+    CHECK_NOT_NULL(p);
+    if (wait_error != 0) {
+        process_mark_lost(p, wait_error);
+        return;
+    }
+    process_finish(p, term_signal ? 128 + term_signal : exit_status, term_signal);
+}
+#endif
 
 static JSValue make_fork_wait_error(TJSProcess *p, JSContext *ctx, int err) {
 #ifndef _WIN32
@@ -1516,6 +1464,17 @@ static void process_mark_lost_impl(TJSProcess *p, int err, bool terminate_reaper
         maybe_close(p);
         process_reaper_adopt(p, terminate_reaper);
     }
+#ifndef _WIN32
+    if (p->process_spawned && (p->pty_mode || p->fork_mode)) {
+        maybe_close(p);
+        if (err != process_no_child_error()
+            && (!p->fork_mode || p->fork_owner_pid == getpid())) {
+            int adopt_result = process_reaper_adopt_pid(p->process.pid, terminate_reaper);
+            if (adopt_result != 0)
+                (void)process_posix_force_reap(p->process.pid, NULL, NULL);
+        }
+    }
+#endif
 
     if (p->trt && p->trt->freeing) {
         process_list_remove(p);
@@ -1538,15 +1497,12 @@ static void process_mark_lost_impl(TJSProcess *p, int err, bool terminate_reaper
 }
 
 #ifndef _WIN32
-/* A raw fork has no uv_process_t, so libuv cannot deliver the exit callback. */
 static bool fork_handle_is_foreign(const TJSProcess *p) {
     return p->fork_mode && p->fork_owner_pid != getpid();
 }
 
-/* A later fork inherits Process wrappers whose PIDs are not children of the
- * new process; disarm the inherited timer so it cannot spin on ECHILD. */
 static void fork_disown_in_child(TJSProcess *p) {
-    uv_timer_stop(&p->fork_waiter);
+    maybe_close(p);
     process_mark_lost(p, uv_translate_sys_error(ECHILD));
 }
 
@@ -1564,29 +1520,6 @@ static void disown_inherited_fork_handles(void) {
     }
 }
 
-static void uv__fork_wait_cb(uv_timer_t *handle) {
-    TJSProcess *p = handle->data;
-    CHECK_NOT_NULL(p);
-    if (fork_handle_is_foreign(p)) {
-        fork_disown_in_child(p);
-        return;
-    }
-    if (p->status.exited) return;
-
-    int status;
-    pid_t result = process_wait_pid(p, p->fork_pid, &status, WNOHANG);
-
-    if (result == 0) return;
-    if (result < 0) {
-        process_mark_lost(p, uv_translate_sys_error(errno));
-        return;
-    }
-
-    int64_t exit_status = 0;
-    int term_signal = 0;
-    if (decode_wait_status(status, &exit_status, &term_signal) < 0) return;
-    process_finish(p, exit_status, term_signal);
-}
 #endif
 
 static void tjs_process_finalizer(JSRuntime *rt, JSValue val) {
@@ -1705,43 +1638,31 @@ void tjs__mod_process_cleanup_runtime(TJSRuntime *trt) {
             CloseHandle(p->pty_proc_handle);
             p->pty_proc_handle = NULL;
 #else
-            pid_t pid = p->fork_mode ? p->fork_pid : p->pty_pid;
-            int teardown_result = process_posix_kill_and_reap(
-                pid, &p->status.exit_status, &p->status.term_signal);
-            if (teardown_result != 0) {
-                if (teardown_result == process_no_child_error()) {
-                    /* Another waiter owns the reap result; never hand this
-                     * numeric PID to a later reaper after possible reuse. */
-                    process_mark_lost(p, teardown_result);
+            int teardown_result = uv_process_adopt_wait(
+                &p->adopted, 0, &p->status.exit_status, &p->status.term_signal);
+            if (teardown_result == 0) {
+                int kill_result = uv_process_kill(&p->process, SIGKILL);
+                if (kill_result != 0 && kill_result != UV_ESRCH) {
+                    process_mark_lost_impl(p, kill_result, false);
                     goto runtime_drop_process_pin;
                 }
-                /* The synchronous helper may fail while the child is still
-                 * alive. Keep waitpid ownership in the independent reaper
-                 * before dropping the Process wrapper and its timer. */
-                int adopt_result = process_reaper_adopt_pid(pid);
-                if (adopt_result != 0) {
-                    int reap_result = process_posix_force_reap(
-                        pid, &p->status.exit_status, &p->status.term_signal);
-                    if (reap_result == 0) {
-                        process_finish(p, p->status.exit_status,
-                                       p->status.term_signal);
-                        goto runtime_drop_process_pin;
-                    }
-                    process_mark_lost(p, reap_result);
-                } else {
-                    process_mark_lost(p, teardown_result);
-                }
+                teardown_result = uv_process_adopt_wait(
+                    &p->adopted, 1, &p->status.exit_status, &p->status.term_signal);
+            }
+            if (teardown_result < 0) {
+                process_mark_lost(p, teardown_result);
                 goto runtime_drop_process_pin;
             }
+            if (p->status.term_signal)
+                p->status.exit_status = 128 + p->status.term_signal;
 #endif
             p->status.exited = true;
 #ifdef _WIN32
             if (p->pty_mode) pty_win_close_hpcon(p);
 #endif
-            if (p->handle_initialized) {
-                if (p->fork_mode) uv_timer_stop(&p->fork_waiter);
-                else uv_timer_stop(&p->pty_waiter);
-            }
+#ifdef _WIN32
+            if (p->handle_initialized) uv_timer_stop(&p->pty_waiter);
+#endif
             maybe_close(p);
             process_list_remove(p);
         } else if (p->handle_initialized && p->process_spawned) {
@@ -1834,7 +1755,7 @@ static JSValue pty_unix_spawn_abort(JSContext *ctx, JSValue error,
     if (master_fd >= 0) close(master_fd);
     int cleanup_result = process_posix_kill_and_reap(pid, NULL, NULL);
     if (cleanup_result != 0 && cleanup_result != process_no_child_error()) {
-        int adopt_result = process_reaper_adopt_pid(pid);
+        int adopt_result = process_reaper_adopt_pid(pid, true);
         if (adopt_result != 0) {
             cleanup_result = process_posix_force_reap(pid, NULL, NULL);
             if (cleanup_result != 0) {
@@ -2787,7 +2708,7 @@ static char **spawn_sync_exec_paths(JSContext *ctx, const char *file,
 static void spawn_sync_reap_after_error(pid_t pid) {
     int r = process_posix_force_reap(pid, NULL, NULL);
     if (r == 0 || r == process_no_child_error()) return;
-    if (process_reaper_adopt_pid(pid) == 0) return;
+    if (process_reaper_adopt_pid(pid, true) == 0) return;
     (void)process_posix_force_reap(pid, NULL, NULL);
 }
 
@@ -3665,7 +3586,12 @@ static JSValue tjs_spawn(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
             return err;
         }
 
+#ifdef _WIN32
         int r = uv_timer_init(tjs_get_loop(ctx), &p->pty_waiter);
+#else
+        int r = uv_process_adopt(tjs_get_loop(ctx), &p->adopted, p->pty_pid,
+                                 uv__adopted_exit_cb);
+#endif
         if (r != 0) {
             JSValue init_err = tjs_throw_errno(ctx, r);
 #ifdef _WIN32
@@ -3682,10 +3608,10 @@ static JSValue tjs_spawn(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
             }
             pty_win_close_hpcon(p);
 #else
-            int cleanup_result = process_posix_kill_and_reap(
-                p->pty_pid, NULL, NULL);
+            int cleanup_result = r == process_no_child_error() ? r
+                : process_posix_kill_and_reap(p->pty_pid, NULL, NULL);
             if (cleanup_result != 0 && cleanup_result != process_no_child_error()) {
-                int adopt_result = process_reaper_adopt_pid(p->pty_pid);
+                int adopt_result = process_reaper_adopt_pid(p->pty_pid, true);
                 if (adopt_result != 0) {
                     cleanup_result = process_posix_force_reap(
                         p->pty_pid, NULL, NULL);
@@ -3705,8 +3631,15 @@ static JSValue tjs_spawn(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
             return init_err;
         }
         p->handle_initialized = true;
+#ifdef _WIN32
         p->pty_waiter.data = p;
         CHECK_EQ(uv_timer_start(&p->pty_waiter, uv__pty_wait_cb, 0, 10), 0);
+#else
+        p->process.data = p;
+        p->process_spawned = true;
+        int usage_status = uv_process_capture_rusage(&p->process, &p->usage);
+        CHECK(usage_status == 0 || usage_status == UV_ENOSYS);
+#endif
         p->counted_nonfork = true;
         tjs_live_nonfork_processes++;
 
@@ -4139,25 +4072,21 @@ static JSValue tjs_fork(JSContext *ctx, JSValue this_val, int argc, JSValue *arg
     TJS_ClearPromise(ctx, &p->status.result);
     process_list_add(p);
 
-    int r = uv_timer_init(tjs_get_loop(ctx), &p->fork_waiter);
+    int r = uv_process_adopt(tjs_get_loop(ctx), &p->adopted, pid,
+                             uv__adopted_exit_cb);
     if (r != 0) {
         process_list_remove(p);
         tjs__free(p);
         JS_FreeValue(ctx, obj);
-        reap_fork_failure(pid);
+        if (r != process_no_child_error()) reap_fork_failure(pid);
         return tjs_throw_errno(ctx, r);
     }
 
     p->handle_initialized = true;
-    p->fork_waiter.data = p;
-    r = uv_timer_start(&p->fork_waiter, uv__fork_wait_cb, 0, 10);
-    if (r != 0) {
-        p->finalized = true;
-        maybe_close(p);
-        JS_FreeValue(ctx, obj);
-        reap_fork_failure(pid);
-        return tjs_throw_errno(ctx, r);
-    }
+    p->process_spawned = true;
+    p->process.data = p;
+    int usage_status = uv_process_capture_rusage(&p->process, &p->usage);
+    CHECK(usage_status == 0 || usage_status == UV_ENOSYS);
 
     JS_SetOpaque(obj, p);
     p->obj = JS_DupValue(ctx, obj);
@@ -4257,11 +4186,11 @@ static JSValue tjs_process_kill(JSContext *ctx, JSValue this_val, int argc, JSVa
     TJS_CAPABILITY_REVALIDATE(tjs__capability(ctx, TJS_CAP_PROCESS | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "process.kill"), (void)0, do { process_state = tjs_process_kill_revalidate(ctx, this_val, &p); if (!JS_IsUninitialized(process_state)) return process_state; } while (0));
 
     int r;
-    if (p->fork_mode)
-        r = uv_kill((int)p->fork_pid, sig);
-    else if (p->pty_mode)
+#ifdef _WIN32
+    if (p->pty_mode)
         r = uv_kill((int)p->pty_pid, sig);
     else
+#endif
         r = uv_process_kill(&p->process, sig);
     if (r != 0 && r != UV_ESRCH) return tjs_throw_errno(ctx, r);
     return JS_UNDEFINED;
@@ -4330,22 +4259,8 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
 
     int64_t es = 0; int ts = 0;
 
-    if (p->fork_mode) {
 #ifdef _WIN32
-        return tjs_throw_errno_msg(ctx, UV_ENOSYS, "fork process unavailable on Windows");
-#else
-        int stat;
-        pid_t result = process_wait_pid(p, p->fork_pid, &stat, 0);
-        if (result < 0) {
-            int err = uv_translate_sys_error(errno);
-            process_mark_lost(p, err);
-            return tjs_throw_errno(ctx, err);
-        }
-        if (decode_wait_status(stat, &es, &ts) < 0)
-            return JS_ThrowInternalError(ctx, "unexpected waitpid status");
-#endif
-    } else if (p->pty_mode) {
-#ifdef _WIN32
+    if (p->pty_mode) {
         DWORD wait_result = WaitForSingleObject(p->pty_proc_handle, INFINITE);
         if (wait_result != WAIT_OBJECT_0) {
             DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : ERROR_GEN_FAILURE;
@@ -4361,12 +4276,13 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
         }
         ts = 0;
 #else
-        int stat;
-        pid_t result = process_wait_pid(p, p->pty_pid, &stat, 0);
-        if (result < 0)
-            return tjs_throw_errno(ctx, uv_translate_sys_error(errno));
-        if (decode_wait_status(stat, &es, &ts) < 0)
-            return JS_ThrowInternalError(ctx, "unexpected waitpid status");
+    if (p->fork_mode || p->pty_mode) {
+        int wait_result = uv_process_adopt_wait(&p->adopted, 1, &es, &ts);
+        if (wait_result < 0) {
+            process_mark_lost(p, wait_result);
+            return tjs_throw_errno(ctx, wait_result);
+        }
+        if (ts) es = 128 + ts;
 #endif
     } else {
 #ifdef _WIN32
@@ -4385,13 +4301,19 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
         }
         ts = 0;
 #else
-        pid_t pid = uv_process_get_pid(&p->process);
-        int stat;
-        pid_t result = process_wait_pid(p, pid, &stat, 0);
-        if (result < 0)
-            return tjs_throw_errno(ctx, uv_translate_sys_error(errno));
-        if (decode_wait_status(stat, &es, &ts) < 0)
-            return JS_ThrowInternalError(ctx, "unexpected waitpid status");
+        int cached = uv_process_get_exit_status(&p->process, &es, &ts);
+        if (cached < 0) return tjs_throw_errno(ctx, cached);
+        if (cached) {
+            if (ts) es = 128 + ts;
+        } else {
+            pid_t pid = uv_process_get_pid(&p->process);
+            int stat;
+            pid_t result = process_wait_pid(p, pid, &stat, 0);
+            if (result < 0)
+                return tjs_throw_errno(ctx, uv_translate_sys_error(errno));
+            if (decode_wait_status(stat, &es, &ts) < 0)
+                return JS_ThrowInternalError(ctx, "unexpected waitpid status");
+        }
 #endif
     }
 

@@ -25,7 +25,7 @@ extern pthread_mutex_t tjs_process_env_mutex;
 static pid_t fail_kill_pids[2];
 static size_t fail_kill_pid_count;
 static unsigned injected_kill_failures;
-static volatile sig_atomic_t teardown_watchdog_pid;
+static volatile sig_atomic_t teardown_watchdog_pids[2];
 static unsigned fail_poll_after_ready;
 static bool await_spawn_sync_exit_before_poll;
 
@@ -66,8 +66,13 @@ int poll(struct pollfd *fds, nfds_t count, int timeout) {
 
 static void teardown_timeout(int signal_number) {
     (void)signal_number;
-    pid_t pid = (pid_t)teardown_watchdog_pid;
-    if (pid > 0) {
+    for (unsigned index = 0; index < countof(teardown_watchdog_pids); index++) {
+        pid_t pid = (pid_t)teardown_watchdog_pids[index];
+        if (pid <= 0) continue;
+        pid_t waited;
+        do { waited = waitpid(pid, NULL, WNOHANG); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != 0) continue;
         (void)syscall(SYS_kill, pid, SIGKILL);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     }
@@ -187,6 +192,121 @@ static void test_async_process_usage(void) {
         JS_FreeValue(ctx, child);
         TJS_FreeRuntime(runtime);
     }
+}
+
+typedef struct {
+    unsigned processes;
+    unsigned timers;
+} ProcessWaitHandles;
+
+static void inspect_process_wait_handle(uv_handle_t *handle, void *opaque) {
+    ProcessWaitHandles *handles = opaque;
+    if (!uv_is_active(handle) || uv_is_closing(handle)) return;
+    if (handle->type == UV_PROCESS) handles->processes++;
+    if (handle->type == UV_TIMER) handles->timers++;
+}
+
+static void test_adopted_process_wait(bool raw_fork, bool stolen) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    int gate[2] = { -1, -1 };
+    if (raw_fork) CHECK_EQ(pipe(gate), 0);
+    JSValue child = eval(ctx, raw_fork
+        ? "globalThis.child = process.fork()"
+        : "globalThis.child = process.spawn([], {pty: true, name: '/bin/sleep', argv: ['sleep', '60']})");
+    if (JS_IsNull(child)) {
+        CHECK_EQ(close(gate[1]), 0);
+        char marker;
+        ssize_t received;
+        do { received = read(gate[0], &marker, 1); }
+        while (received < 0 && errno == EINTR);
+        _exit(received == 1 && marker == 'x' ? 23 : 99);
+    }
+    if (raw_fork) CHECK_EQ(close(gate[0]), 0);
+    CHECK(JS_IsObject(child));
+    JSValue child_pid = JS_GetPropertyStr(ctx, child, "pid");
+    int32_t pid;
+    CHECK_EQ(JS_ToInt32(ctx, &pid, child_pid), 0);
+    CHECK_GT(pid, 0);
+    JS_FreeValue(ctx, child_pid);
+    struct sigaction timeout_action = { 0 };
+    struct sigaction previous_action;
+    timeout_action.sa_handler = teardown_timeout;
+    sigemptyset(&timeout_action.sa_mask);
+    CHECK_EQ(sigaction(SIGALRM, &timeout_action, &previous_action), 0);
+    teardown_watchdog_pids[0] = (sig_atomic_t)pid;
+    alarm(5);
+
+    ProcessWaitHandles handles = { 0 };
+    uv_walk(&runtime->loop, inspect_process_wait_handle, &handles);
+    CHECK_EQ(handles.processes, 1);
+    CHECK_EQ(handles.timers, 0);
+    assert_process_usage(ctx, child, false);
+    JSValue pending = eval(ctx, "globalThis.pending = child.wait(); pending.catch(() => {}); pending");
+    CHECK_EQ(JS_PromiseState(ctx, pending), JS_PROMISE_PENDING);
+    if (stolen) {
+        CHECK_EQ(syscall(SYS_kill, (pid_t)pid, SIGKILL), 0);
+        int status;
+        pid_t waited;
+        do { waited = waitpid(pid, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        CHECK_EQ(waited, pid);
+        CHECK(WIFSIGNALED(status));
+        CHECK_EQ(WTERMSIG(status), SIGKILL);
+        teardown_watchdog_pids[0] = 0;
+        fail_kill_pids[0] = pid;
+        fail_kill_pid_count = 1;
+        injected_kill_failures = 0;
+    } else if (raw_fork) {
+        ssize_t written;
+        do { written = write(gate[1], "x", 1); }
+        while (written < 0 && errno == EINTR);
+        CHECK_EQ(written, 1);
+    } else {
+        CHECK_EQ(kill(pid, SIGTERM), 0);
+    }
+    if (raw_fork) CHECK_EQ(close(gate[1]), 0);
+    uint64_t deadline = uv_hrtime() + UINT64_C(4000000000);
+    while (JS_PromiseState(ctx, pending) == JS_PROMISE_PENDING &&
+           uv_hrtime() < deadline) {
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        tjs__execute_jobs(runtime);
+        uv_sleep(1);
+    }
+    CHECK_EQ(JS_PromiseState(ctx, pending),
+              stolen ? JS_PROMISE_REJECTED : JS_PROMISE_FULFILLED);
+    teardown_watchdog_pids[0] = 0;
+    alarm(0);
+    CHECK_EQ(sigaction(SIGALRM, &previous_action, NULL), 0);
+    JSValue result = JS_PromiseResult(ctx, pending);
+    JSValue code = JS_GetPropertyStr(ctx, result, stolen ? "code" : "exit_status");
+    int32_t actual_code;
+    CHECK_EQ(JS_ToInt32(ctx, &actual_code, code), 0);
+    CHECK_EQ(actual_code, stolen ? uv_translate_sys_error(ECHILD) : raw_fork ? 23 : 128 + SIGTERM);
+    assert_process_usage(ctx, child, !stolen);
+    uv_run(&runtime->loop, UV_RUN_NOWAIT);
+    handles = (ProcessWaitHandles) { 0 };
+    uv_walk(&runtime->loop, inspect_process_wait_handle, &handles);
+    CHECK_EQ(handles.processes, 0);
+    CHECK_EQ(handles.timers, 0);
+    if (stolen) {
+        JSValue repeated = eval(ctx, "(() => { const wait = child.wait(); wait.catch(() => {}); return wait; })()");
+        CHECK_EQ(JS_PromiseState(ctx, repeated), JS_PROMISE_REJECTED);
+        JS_FreeValue(ctx, repeated);
+        JSValue sync_error = eval(ctx, "(() => { try { child.waitSync(); return 0; } catch (error) { return error.code; } })()");
+        CHECK_EQ(JS_ToInt32(ctx, &actual_code, sync_error), 0);
+        CHECK_EQ(actual_code, uv_translate_sys_error(ECHILD));
+        JS_FreeValue(ctx, sync_error);
+    }
+    tjs__execute_jobs(runtime);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, pending);
+    JS_FreeValue(ctx, child);
+    TJS_FreeRuntime(runtime);
+    CHECK_EQ(injected_kill_failures, 0);
+    fail_kill_pid_count = 0;
+    fail_kill_pids[0] = 0;
 }
 
 typedef struct {
@@ -577,6 +697,81 @@ static void test_wait_init_reentry(bool finish_in_hook) {
     TJS_FreeRuntime(runtime);
 }
 
+typedef struct {
+    JSValue first_wait;
+    JSValue sibling;
+    JSValue sibling_wait_sync;
+    bool called;
+} WaitResolveReentry;
+
+static void wait_resolve_hook(JSContext *ctx, JSPromiseHookType type,
+                              JSValueConst promise, JSValueConst parent,
+                              void *opaque) {
+    (void)parent;
+    WaitResolveReentry *state = opaque;
+    if (type != JS_PROMISE_HOOK_RESOLVE || state->called ||
+        !JS_IsSameValue(ctx, promise, state->first_wait)) return;
+    state->called = true;
+    JS_SetPromiseHook(JS_GetRuntime(ctx), NULL, NULL);
+    JSValue status = JS_Call(ctx, state->sibling_wait_sync, state->sibling, 0, NULL);
+    if (JS_IsException(status)) TJS_DumpException(ctx);
+    CHECK(!JS_IsException(status));
+    JSValue code = JS_GetPropertyStr(ctx, status, "exit_status");
+    int32_t exit_status;
+    CHECK_EQ(JS_ToInt32(ctx, &exit_status, code), 0);
+    CHECK_EQ(exit_status, 47);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, status);
+}
+
+static void test_adopted_wait_resolve_reentry(bool first_pty, bool sibling_pty) {
+    TJSRuntime *runtime = new_runtime();
+    JSContext *ctx = runtime->main_ctx;
+    JS_FreeValue(ctx, eval(ctx, first_pty
+        ? "globalThis.first = process.spawn([], {pty: true, name: '/bin/sh', argv: ['sh', '-c', 'exit 43']})"
+        : "globalThis.first = process.spawn(['/bin/sh', '-c', 'exit 43'])"));
+    JS_FreeValue(ctx, eval(ctx, sibling_pty
+        ? "globalThis.sibling = process.spawn([], {pty: true, name: '/bin/sh', argv: ['sh', '-c', 'exit 47']})"
+        : "globalThis.sibling = process.spawn(['/bin/sh', '-c', 'exit 47'])"));
+    JSValue children = eval(ctx,
+        "globalThis.children = [first, sibling];"
+        " globalThis.waits = children.map(child => child.wait()); children");
+    for (unsigned index = 0; index < 2; index++) {
+        JSValue child = JS_GetPropertyUint32(ctx, children, index);
+        JSValue child_pid = JS_GetPropertyStr(ctx, child, "pid");
+        int32_t pid;
+        CHECK_EQ(JS_ToInt32(ctx, &pid, child_pid), 0);
+        siginfo_t info;
+        int waited;
+        do { waited = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT); }
+        while (waited < 0 && errno == EINTR);
+        CHECK_EQ(waited, 0);
+        CHECK_EQ(info.si_pid, pid);
+        JS_FreeValue(ctx, child_pid);
+        JS_FreeValue(ctx, child);
+    }
+    WaitResolveReentry state = {
+        .first_wait = eval(ctx, "waits[0]"),
+        .sibling = JS_GetPropertyUint32(ctx, children, 1),
+    };
+    state.sibling_wait_sync = JS_GetPropertyStr(ctx, state.sibling, "waitSync");
+    JS_SetPromiseHook(runtime->rt, wait_resolve_hook, &state);
+    uv_run(&runtime->loop, UV_RUN_NOWAIT);
+    JS_SetPromiseHook(runtime->rt, NULL, NULL);
+    CHECK(state.called);
+    JSValue sibling_wait = eval(ctx, "waits[1]");
+    CHECK_EQ(JS_PromiseState(ctx, state.first_wait), JS_PROMISE_FULFILLED);
+    CHECK_EQ(JS_PromiseState(ctx, sibling_wait), JS_PROMISE_FULFILLED);
+    assert_process_usage(ctx, state.sibling, true);
+    tjs__execute_jobs(runtime);
+    JS_FreeValue(ctx, sibling_wait);
+    JS_FreeValue(ctx, state.sibling_wait_sync);
+    JS_FreeValue(ctx, state.sibling);
+    JS_FreeValue(ctx, state.first_wait);
+    JS_FreeValue(ctx, children);
+    TJS_FreeRuntime(runtime);
+}
+
 static void test_process_classes_across_runtimes(void) {
     TJSRuntime *first_runtime = new_runtime();
     TJSRuntime *second_runtime = TJS_NewRuntime();
@@ -841,7 +1036,8 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
     JSValue children = eval(ctx,
         "globalThis.children = ["
         " process.spawn(['/bin/sleep', '60']),"
-        " process.spawn(['/bin/sleep', '60'])"
+        " process.spawn([], {pty: true, name: '/bin/sh',"
+        " argv: ['sh', '-c', \"trap '' HUP; printf r; exec /bin/sleep 60\"]})"
         "]; children.map(child => child.pid)");
     int32_t pids[2];
     for (unsigned i = 0; i < countof(pids); i++) {
@@ -851,6 +1047,21 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
         JS_FreeValue(ctx, child_pid);
     }
     JS_FreeValue(ctx, children);
+    JSValue descriptor = eval(ctx, "children[1].readable.fileno");
+    int32_t pty_fd;
+    CHECK_EQ(JS_ToInt32(ctx, &pty_fd, descriptor), 0);
+    JS_FreeValue(ctx, descriptor);
+    struct pollfd readiness = { .fd = pty_fd, .events = POLLIN };
+    int ready;
+    do { ready = poll(&readiness, 1, 2000); }
+    while (ready < 0 && errno == EINTR);
+    CHECK_EQ(ready, 1);
+    char marker;
+    ssize_t received;
+    do { received = read(pty_fd, &marker, 1); }
+    while (received < 0 && errno == EINTR);
+    CHECK_EQ(received, 1);
+    CHECK_EQ(marker, 'r');
     CHECK(uv_loop_alive(&runtime->loop));
     JS_FreeValue(ctx, eval(ctx, "children.forEach(child => {child.unref(); child.unref()})"));
     CHECK(!uv_loop_alive(&runtime->loop));
@@ -864,7 +1075,8 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
     timeout_action.sa_handler = teardown_timeout;
     sigemptyset(&timeout_action.sa_mask);
     CHECK_EQ(sigaction(SIGALRM, &timeout_action, &previous_action), 0);
-    teardown_watchdog_pid = (sig_atomic_t)pids[0];
+    for (unsigned index = 0; index < countof(pids); index++)
+        teardown_watchdog_pids[index] = (sig_atomic_t)pids[index];
     alarm(5);
     fail_kill_pids[0] = (pid_t)pids[0];
     fail_kill_pids[1] = (pid_t)pids[1];
@@ -875,9 +1087,10 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
     fail_kill_pid_count = 0;
     fail_kill_pids[0] = 0;
     fail_kill_pids[1] = 0;
-    teardown_watchdog_pid = 0;
+    for (unsigned index = 0; index < countof(pids); index++)
+        teardown_watchdog_pids[index] = 0;
     CHECK_EQ(sigaction(SIGALRM, &previous_action, NULL), 0);
-    CHECK_EQ(injected_kill_failures, unreferenced ? 0 : countof(pids));
+    CHECK_EQ(injected_kill_failures, unreferenced ? 1 : countof(pids));
 
     for (unsigned i = 0; i < countof(pids); i++)
         CHECK_EQ(syscall(SYS_kill, (pid_t)pids[i], SIGKILL), 0);
@@ -923,8 +1136,16 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
 int main(void) {
     test_libuv_process_usage_capture();
     test_async_process_usage();
+    test_adopted_process_wait(false, false);
+    test_adopted_process_wait(true, false);
+    test_adopted_process_wait(false, true);
+    test_adopted_process_wait(true, true);
     test_wait_init_reentry(true);
     test_wait_init_reentry(false);
+    test_adopted_wait_resolve_reentry(true, true);
+    test_adopted_wait_resolve_reentry(true, false);
+    test_adopted_wait_resolve_reentry(false, true);
+    test_adopted_wait_resolve_reentry(false, false);
     test_environment_atfork_handlers_unlock_both_processes();
     test_spawn_sync_inherits_cloexec_stdio();
     test_spawn_sync_reaps_after_poll_error();
