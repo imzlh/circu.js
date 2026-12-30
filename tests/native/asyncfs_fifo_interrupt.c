@@ -1,5 +1,6 @@
 #include "uv-common.h"
 #include "unix/internal.h"
+#include <uv/embedder.h>
 
 #include <assert.h>
 #include <errno.h>
@@ -26,6 +27,7 @@ typedef struct {
     _Atomic int entered;
     _Atomic int allow_open;
     _Atomic int after_done;
+    int skip_open;
     uv_mutex_t gate_mutex;
     uv_cond_t gate_cond;
     int result;
@@ -63,6 +65,7 @@ static void before_fifo_open(uv_work_t* request) {
     while (!atomic_load_explicit(&state->allow_open, memory_order_acquire))
         uv_cond_wait(&state->gate_cond, &state->gate_mutex);
     uv_mutex_unlock(&state->gate_mutex);
+    if (state->skip_open) return;
     int fd = open(state->fifo, O_RDONLY);
     state->result = fd < 0 ? UV__ERR(errno) : 0;
     if (fd >= 0) close(fd);
@@ -127,12 +130,33 @@ int main(void) {
 
     state_t state = {0};
     assert(uv_loop_init(&state.loop) == 0);
+    assert(uv_fs_interrupt_open(NULL) == UV_EINVAL);
+    assert(uv_fs_open_is_pending(NULL) == UV_EINVAL);
+    uv_fs_t unsupported = {0};
+    unsupported.type = UV_FS;
+    unsupported.fs_type = UV_FS_STAT;
+    unsupported.loop = &state.loop;
+    unsupported.cb = on_active;
+    assert(uv_fs_interrupt_open(&unsupported) == UV_EINVAL);
+    assert(uv_fs_open_is_pending(&unsupported) == UV_EINVAL);
+    unsupported.fs_type = UV_FS_OPEN;
+    assert(uv_fs_interrupt_open(&unsupported) == UV_ENOSYS);
+    assert(uv_fs_open_is_pending(&unsupported) == UV_ENOSYS);
+    uv_fs_t synchronous;
+    int synchronous_fd = uv_fs_open(NULL, &synchronous, regular_path, O_RDONLY, 0, NULL);
+    assert(synchronous_fd >= 0);
+    assert(uv_fs_interrupt_open(&synchronous) == UV_EINVAL);
+    assert(uv_fs_open_is_pending(&synchronous) == UV_EINVAL);
+    uv_fs_req_cleanup(&synchronous);
+    uv_fs_close(NULL, &synchronous, synchronous_fd, NULL);
+    uv_fs_req_cleanup(&synchronous);
     assert(post_open(&state.loop, &state.active, fifo, on_active) == 0);
     state.active.data = &state;
 
     for (int attempt = 0; attempt < 2000 && !running(&state.active.work_req); attempt++)
         usleep(1000);
     if (!running(&state.active.work_req)) return 77;
+    assert(uv_fs_open_is_pending(&state.active) == 1);
 
     uv_signal_t reserved_signal;
     assert(uv_signal_init(&state.loop, &reserved_signal) == 0);
@@ -142,14 +166,19 @@ int main(void) {
 
     assert(post_open(&state.loop, &state.queued, fifo, on_queued) == 0);
     state.queued.data = &state;
+    assert(uv_fs_open_is_pending(&state.queued) == 1);
+    assert(uv_fs_interrupt_open(&state.queued) == UV_EBUSY);
     assert(uv_cancel((uv_req_t*)&state.queued) == 0);
+    assert(uv_fs_open_is_pending(&state.queued) == 0);
 
     int interrupted = UV_EBUSY;
     for (int attempt = 0; attempt < 2000 && interrupted == UV_EBUSY; attempt++) {
-        interrupted = uv__work_interrupt(&state.active.work_req);
+        interrupted = uv_fs_interrupt_open(&state.active);
         if (interrupted == UV_EBUSY) usleep(1000);
     }
     assert(interrupted == 0);
+    assert(uv_fs_open_is_pending(&state.active) == 0);
+    assert(state.active_done == 0);
 
     for (int attempt = 0; attempt < 2000 && (!state.active_done || !state.queued_done); attempt++) {
         uv_run(&state.loop, UV_RUN_NOWAIT);
@@ -207,6 +236,51 @@ int main(void) {
                                 memory_order_acquire));
     uv_cond_destroy(&preopen.gate_cond);
     uv_mutex_destroy(&preopen.gate_mutex);
+
+    preopen_state_t timed_out = {0};
+    timed_out.skip_open = 1;
+    timed_out.request.data = &timed_out;
+    assert(uv_mutex_init(&timed_out.gate_mutex) == 0);
+    assert(uv_cond_init(&timed_out.gate_cond) == 0);
+    assert(uv_queue_work(&state.loop, &timed_out.request,
+                         before_fifo_open, after_fifo_open) == 0);
+    for (int attempt = 0; attempt < 2000 &&
+         !atomic_load_explicit(&timed_out.entered, memory_order_acquire); attempt++)
+        usleep(1000);
+    assert(atomic_load_explicit(&timed_out.entered, memory_order_acquire));
+    uint64_t interrupt_start = uv_hrtime();
+    assert(uv__work_interrupt(&timed_out.request.work_req) == UV_EBUSY);
+    assert(uv_hrtime() - interrupt_start >= UINT64_C(1000000000));
+    assert(atomic_load_explicit(&timed_out.request.work_req.interrupt_ack_count,
+                                memory_order_acquire) > 0);
+    assert(!atomic_load_explicit(&timed_out.request.work_req.work_completed,
+                                 memory_order_acquire));
+    assert(!atomic_load_explicit(&timed_out.after_done, memory_order_acquire));
+    uv_mutex_lock(&timed_out.gate_mutex);
+    atomic_store_explicit(&timed_out.allow_open, 1, memory_order_release);
+    uv_cond_signal(&timed_out.gate_cond);
+    uv_mutex_unlock(&timed_out.gate_mutex);
+    for (int attempt = 0; attempt < 2000 &&
+         !atomic_load_explicit(&timed_out.after_done, memory_order_acquire); attempt++) {
+        uv_run(&state.loop, UV_RUN_NOWAIT);
+        usleep(1000);
+    }
+    assert(atomic_load_explicit(&timed_out.after_done, memory_order_acquire));
+    assert(timed_out.result == 0);
+    uv_cond_destroy(&timed_out.gate_cond);
+    uv_mutex_destroy(&timed_out.gate_mutex);
+
+    state.regular_done = 0;
+    assert(post_open(&state.loop, &state.regular, regular_path, on_regular) == 0);
+    state.regular.data = &state;
+    while (!state.regular_done) {
+        uv_run(&state.loop, UV_RUN_NOWAIT);
+        usleep(1000);
+    }
+    assert(state.regular_done >= 0);
+    uv_fs_req_cleanup(&state.regular);
+    uv_fs_close(NULL, &state.regular, state.regular_done, NULL);
+    uv_fs_req_cleanup(&state.regular);
     assert(uv_loop_close(&state.loop) == 0);
     unlink(fifo);
     unlink(regular_path);

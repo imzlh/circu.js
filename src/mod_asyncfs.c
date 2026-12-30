@@ -30,13 +30,7 @@
 
 #include <string.h>
 #include <uv.h>
-
-#ifndef _WIN32
-#ifdef container_of
-#undef container_of
-#endif
-#include "../deps/libuv/src/uv-common.h"
-#endif
+#include <uv/embedder.h>
 
 #ifndef _WIN32
 #include <errno.h>
@@ -255,7 +249,6 @@ typedef struct TJSAsyncFsReq {
 
 static void tjs_file_io_cancel(TJSAsyncFsReq *base);
 static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base);
-static bool tjs_asyncfs_interrupt_open(TJSAsyncFsReq *base);
 
 static void tjs_asyncfs_register(TJSAsyncFsReq *base, TJSRuntime *trt, uv_req_t *req) {
     base->trt = trt;
@@ -279,10 +272,9 @@ static void tjs_asyncfs_cancel(TJSRuntime *trt) {
         if (base->req) {
             int cancel_status = uv_cancel(base->req);
             if (cancel_status == UV_EBUSY) {
-#ifndef _WIN32
-                if (tjs_asyncfs_interrupt_open(base))
+                if (base->req->type == UV_FS &&
+                    uv_fs_interrupt_open((uv_fs_t *)base->req) == 0)
                     continue;
-#endif
                 tjs_asyncfs_wake_fifo_open(base);
             }
         } else {
@@ -308,18 +300,6 @@ typedef struct TJSFsReq {
         bool is_write;
     } rw;
 } TJSFsReq;
-
-static bool tjs_asyncfs_interrupt_open(TJSAsyncFsReq *base) {
-#ifndef _WIN32
-    if (!base->req || base->req->type != UV_FS) return false;
-    TJSFsReq *fr = container_of(base, TJSFsReq, base);
-    return fr->req.fs_type == UV_FS_OPEN && fr->req.work_req.done != NULL &&
-        uv__work_interrupt(&fr->req.work_req) == 0;
-#else
-    (void)base;
-    return false;
-#endif
-}
 
 static void tjs_fsreq_close_cancel_wake(TJSFsReq *fr) {
 #ifndef _WIN32
@@ -352,12 +332,7 @@ static void tjs_asyncfs_wake_fifo_open(TJSAsyncFsReq *base) {
 
     int wake_flags = (access == O_WRONLY ? O_RDONLY : O_WRONLY) | O_NONBLOCK | O_CLOEXEC;
     for (int attempt = 0; attempt < 2000; attempt++) {
-        if (fr->req.work_req.done != NULL) {
-            uv_mutex_lock(&base->trt->loop.wq_mutex);
-            bool running = fr->req.work_req.work != NULL;
-            uv_mutex_unlock(&base->trt->loop.wq_mutex);
-            if (!running) return;
-        }
+        if (uv_fs_open_is_pending(&fr->req) == 0) return;
         int wake_fd = open(fr->req.path, wake_flags);
         if (wake_fd >= 0) {
             struct stat wake_stat;
