@@ -166,6 +166,121 @@ static TJSRuntime *new_runtime_with_worker_module(void) {
     return qrt;
 }
 
+static void check_msgpipe_terminal_read(int failure_kind, bool late_handler) {
+    TJSRuntime *runtime = new_runtime_with_worker_module();
+    JSContext *ctx = runtime->main_ctx;
+    uv_os_sock_t fds[2];
+    CHECK_EQ(uv_socketpair(SOCK_STREAM, 0, fds,
+                          UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
+    struct TJSMessagePipeChannel *channel = tjs__mallocz(sizeof(*channel));
+    CHECK(channel);
+    atomic_init(&channel->refs, 1);
+    JSValue receiver = tjs_new_msgpipe(ctx, fds[0], channel, 0);
+    JSValue sender = tjs_new_msgpipe(ctx, fds[1], channel, 1);
+    CHECK(!JS_IsException(receiver));
+    CHECK(!JS_IsException(sender));
+    CHECK_EQ(atomic_fetch_sub_explicit(&channel->refs, 1,
+                                       memory_order_acq_rel), 3);
+    JSValue global = JS_GetGlobalObject(ctx);
+    CHECK_GE(JS_SetPropertyStr(ctx, global, "terminalPipe", JS_DupValue(ctx, receiver)), 0);
+    const char *setup =
+        "globalThis.terminalEvents = [];"
+        "globalThis.terminalCloses = 0;"
+        "terminalPipe.onmessage = value => terminalEvents.push(value);"
+        "terminalPipe.onmessageerror = error => terminalEvents.push(error.code);";
+    JSValue evaluated = JS_Eval(ctx, setup, strlen(setup),
+                                 "<terminal-pipe>", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(evaluated));
+    JS_FreeValue(ctx, evaluated);
+    const char *install_close =
+        "terminalPipe.onclose = error => {"
+        "terminalEvents.push(error ? error.code : 0); terminalCloses++; };";
+    if (!late_handler) {
+        evaluated = JS_Eval(ctx, install_close, strlen(install_close),
+                             "<terminal-pipe-close>", JS_EVAL_TYPE_GLOBAL);
+        CHECK(!JS_IsException(evaluated));
+        JS_FreeValue(ctx, evaluated);
+    }
+    JSValue payload = JS_NewInt32(ctx, 42);
+    JSValue sent = call_method(ctx, sender, "postMessage", 1, &payload);
+    CHECK(!JS_IsException(sent));
+    JS_FreeValue(ctx, sent);
+    uint64_t message_deadline = uv_hrtime() + UINT64_C(2000000000);
+    for (;;) {
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        tjs__execute_jobs(runtime);
+        JSValue events = JS_GetPropertyStr(ctx, global, "terminalEvents");
+        JSValue length = JS_GetPropertyStr(ctx, events, "length");
+        uint32_t count;
+        CHECK_EQ(JS_ToUint32(ctx, &count, length), 0);
+        JS_FreeValue(ctx, length);
+        JS_FreeValue(ctx, events);
+        if (count >= 1) break;
+        CHECK_LT(uv_hrtime(), message_deadline);
+        uv_sleep(1);
+    }
+    if (failure_kind == UV_EOF || failure_kind == UV_EPROTO) {
+        unsigned char malformed[64] = { 0 };
+        int length = failure_kind == UV_EOF ? 1 : (int) sizeof(malformed);
+#ifndef _WIN32
+        CHECK_EQ(send(fds[1], malformed, length, 0), length);
+#else
+        CHECK_EQ(send(fds[1], (const char *) malformed, length, 0), length);
+#endif
+    } else if (failure_kind == UV_ECONNRESET) {
+        CHECK_EQ(send(fds[0], "unread", 6, 0), 6);
+    }
+    JS_FreeValue(ctx, sender);
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    for (;;) {
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        tjs__execute_jobs(runtime);
+        JSValue events = JS_GetPropertyStr(ctx, global, "terminalEvents");
+        JSValue length = JS_GetPropertyStr(ctx, events, "length");
+        uint32_t count;
+        CHECK_EQ(JS_ToUint32(ctx, &count, length), 0);
+        JS_FreeValue(ctx, length);
+        JS_FreeValue(ctx, events);
+        if (late_handler && count >= (failure_kind == 0 ? 1 : 2)) {
+            evaluated = JS_Eval(ctx, install_close, strlen(install_close),
+                                 "<terminal-pipe-late-close>", JS_EVAL_TYPE_GLOBAL);
+            CHECK(!JS_IsException(evaluated));
+            JS_FreeValue(ctx, evaluated);
+            late_handler = false;
+        }
+        JSValue closes = JS_GetPropertyStr(ctx, global, "terminalCloses");
+        int32_t closed;
+        CHECK_EQ(JS_ToInt32(ctx, &closed, closes), 0);
+        JS_FreeValue(ctx, closes);
+        if (closed) { CHECK_EQ(closed, 1); break; }
+        CHECK_LT(uv_hrtime(), deadline);
+        uv_sleep(1);
+    }
+    const char *verify =
+        "if (terminalEvents[0] !== 42) throw new Error('message lost before close');"
+        "if (terminalEvents.length > 1 && terminalEvents.at(-1) !== terminalEvents[1])"
+        "throw new Error('close lost the terminal error');";
+    evaluated = JS_Eval(ctx, verify, strlen(verify),
+                         "<terminal-pipe-verify>", JS_EVAL_TYPE_GLOBAL);
+    CHECK(!JS_IsException(evaluated));
+    JS_FreeValue(ctx, evaluated);
+    JSValue events = JS_GetPropertyStr(ctx, global, "terminalEvents");
+    JSValue length = JS_GetPropertyStr(ctx, events, "length");
+    uint32_t count;
+    CHECK_EQ(JS_ToUint32(ctx, &count, length), 0);
+    CHECK_EQ(count, failure_kind == 0 ? 2 : 3);
+    JSValue code = JS_GetPropertyUint32(ctx, events, 1);
+    int32_t actual_code;
+    CHECK_EQ(JS_ToInt32(ctx, &actual_code, code), 0);
+    CHECK_EQ(actual_code, failure_kind);
+    JS_FreeValue(ctx, code);
+    JS_FreeValue(ctx, length);
+    JS_FreeValue(ctx, events);
+    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, receiver);
+    TJS_FreeRuntime(runtime);
+}
+
 static JSValue unused_handler(JSContext *ctx, JSValueConst self, int argc,
                               JSValueConst *argv, int magic,
                               JSValueConst *data) {
@@ -382,6 +497,14 @@ static void check_worker_class_ids_are_process_wide(void) {
 
 int main(void) {
     check_msgpipe_try_receive();
+    for (int late_handler = 0; late_handler <= 1; late_handler++) {
+        check_msgpipe_terminal_read(0, late_handler);
+        check_msgpipe_terminal_read(UV_EOF, late_handler);
+        check_msgpipe_terminal_read(UV_EPROTO, late_handler);
+#if defined(__linux__)
+        check_msgpipe_terminal_read(UV_ECONNRESET, late_handler);
+#endif
+    }
     check_worker_module_init();
     check_worker_exit_listener(WORKER_STOP);
     check_worker_exit_listener(WORKER_SELF_CLOSE);

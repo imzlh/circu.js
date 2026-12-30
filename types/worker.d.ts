@@ -55,9 +55,9 @@ declare namespace CModuleWorker {
         onmessageerror: ((error: Error) => void) | undefined;
 
         /**
-         * Called once when the peer closes the pipe normally.
+         * Called once after queued messages when reading ends; an error marks an abnormal close.
          */
-        onclose: (() => void) | undefined;
+        onclose: ((error?: Error) => void) | undefined;
 
         readonly [Symbol.toStringTag]: 'MessagePipe';
     }

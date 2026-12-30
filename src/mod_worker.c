@@ -114,7 +114,7 @@ struct TJSMessagePipe {
     int closing_for_runtime;
     bool clearing_js;
     bool peer_eof;
-    bool peer_closed_cleanly;
+    int close_error;
     bool close_dispatched;
     /* Peer closed while frames were still queued: emit close after they drain. */
     bool close_after_drain;
@@ -531,7 +531,9 @@ static void dispatch_msgpipe_close(TJSMessagePipe *p) {
 
     p->close_after_drain = false;
     p->close_dispatched = true;
-    emit_msgpipe_event(p, MSGPIPE_EVENT_CLOSE, JS_UNDEFINED, 0);
+    JSValue error = p->close_error ? tjs_new_error(p->ctx, p->close_error) : JS_UNDEFINED;
+    emit_msgpipe_event(p, MSGPIPE_EVENT_CLOSE, error, 0);
+    JS_FreeValue(p->ctx, error);
 }
 
 static JSValue msgpipe_pending_take(TJSMessagePipe *p) {
@@ -703,6 +705,31 @@ static void uv__alloc_cb(uv_handle_t *handle, size_t suggested_size, uv_buf_t *b
     }
 }
 
+static void msgpipe_end_read(TJSMessagePipe *p, int status) {
+    if (p->peer_eof || p->closing_for_runtime) return;
+    JSContext *ctx = p->ctx;
+    bool at_message_boundary = p->reading.data == NULL && p->reading.header_nread == 0;
+    p->peer_eof = true;
+    p->close_error = status == UV_EOF && at_message_boundary ? 0 : status;
+    uv_read_stop(&p->h.stream);
+    js_free(ctx, p->reading.data);
+    msgpipe_cancel_reading_token(p);
+    memset(&p->reading, 0, sizeof(p->reading));
+    msgpipe_frame_clear(p);
+    if (p->close_error) {
+        JSValue error = tjs_new_error(ctx, p->close_error);
+        emit_msgpipe_event(p, MSGPIPE_EVENT_MESSAGE_ERROR, error, 0);
+        JS_FreeValue(ctx, error);
+    }
+    if (p->pending_count > 0 && JS_IsFunction(ctx, p->events[MSGPIPE_EVENT_MESSAGE])) {
+        p->close_after_drain = true;
+        schedule_msgpipe_drain(p);
+    } else {
+        dispatch_msgpipe_close(p);
+    }
+    msgpipe_close_handle(p);
+}
+
 static void msgpipe_process_read(TJSMessagePipe *p, ssize_t nread) {
     CHECK_NOT_NULL(p);
     if (p->finalized) return;
@@ -712,35 +739,7 @@ static void msgpipe_process_read(TJSMessagePipe *p, ssize_t nread) {
     uint64_t total_size = 0;
 
     if (nread < 0) {
-        bool peer_eof = nread == UV_EOF;
-        bool at_message_boundary = p->reading.data == NULL && p->reading.header_nread == 0;
-        if (peer_eof) p->peer_eof = true;
-        if (peer_eof && at_message_boundary) p->peer_closed_cleanly = true;
-        uv_read_stop(&p->h.stream);
-        if (p->reading.data) {
-            js_free(ctx, p->reading.data);
-        }
-        msgpipe_cancel_reading_token(p);
-        memset(&p->reading, 0, sizeof(p->reading));
-        msgpipe_frame_clear(p);
-        if (!p->closing_for_runtime && p->peer_closed_cleanly && !p->close_dispatched
-            && JS_IsFunction(ctx, p->events[MSGPIPE_EVENT_CLOSE])) {
-            /* Same ordering rule as the setter: queued frames first, then close,
-             * so the owner cannot tear the port down with output still pending. */
-            if (p->pending_count > 0 &&
-                JS_IsFunction(ctx, p->events[MSGPIPE_EVENT_MESSAGE])) {
-                p->close_after_drain = true;
-                schedule_msgpipe_drain(p);
-            } else {
-                dispatch_msgpipe_close(p);
-            }
-        } else if (!p->closing_for_runtime && (!peer_eof || !at_message_boundary)) {
-            /* EOF is clean only after a complete frame; a partial frame is corrupt. */
-            JSValue error = tjs_new_error(ctx, nread);
-            emit_msgpipe_event(p, MSGPIPE_EVENT_MESSAGE_ERROR, error, 0);
-            JS_FreeValue(ctx, error);
-        }
-        msgpipe_close_handle(p);
+        msgpipe_end_read(p, (int) nread);
         return;
     }
 
@@ -755,12 +754,7 @@ static void msgpipe_process_read(TJSMessagePipe *p, ssize_t nread) {
             header.version != MSGPIPE_FRAME_VERSION || header.reserved != 0 ||
             header.transfer_token == 0 || header.transfer_count > SIZE_MAX ||
             header.blob_len > SIZE_MAX) {
-            msgpipe_cancel_reading_token(p);
-            memset(&p->reading, 0, sizeof(p->reading));
-            JSValue err = tjs_new_error(ctx, UV_EPROTO);
-            emit_msgpipe_event(p, MSGPIPE_EVENT_MESSAGE_ERROR, err, 0);
-            JS_FreeValue(ctx, err);
-            msgpipe_close_handle(p);
+            msgpipe_end_read(p, UV_EPROTO);
             return;
         }
 
@@ -771,13 +765,7 @@ static void msgpipe_process_read(TJSMessagePipe *p, ssize_t nread) {
         if (total_size != 0) {
             p->reading.data = js_malloc(ctx, (size_t)total_size);
             if (!p->reading.data) {
-                msgpipe_cancel_reading_token(p);
-                memset(&p->reading, 0, sizeof(p->reading));
-                msgpipe_frame_clear(p);
-                JSValue err = tjs_new_error(ctx, UV_ENOMEM);
-                emit_msgpipe_event(p, MSGPIPE_EVENT_MESSAGE_ERROR, err, 0);
-                JS_FreeValue(ctx, err);
-                msgpipe_close_handle(p);
+                msgpipe_end_read(p, UV_ENOMEM);
             }
             return;
         }
@@ -806,14 +794,7 @@ deserialize_frame:
         tjs__message_clone_size(p->frame->clone) != total_size ||
         (total_size && memcmp(tjs__message_clone_data(p->frame->clone),
                               p->reading.data, (size_t)total_size) != 0)) {
-        msgpipe_transfer_registry_cancel(p->frame->header.transfer_token);
-        JSValue err = tjs_new_error(ctx, UV_EPROTO);
-        emit_msgpipe_event(p, MSGPIPE_EVENT_MESSAGE_ERROR, err, 0);
-        JS_FreeValue(ctx, err);
-        js_free(ctx, p->reading.data);
-        memset(&p->reading, 0, sizeof(p->reading));
-        msgpipe_frame_clear(p);
-        msgpipe_close_handle(p);
+        msgpipe_end_read(p, UV_EPROTO);
         return;
     }
     JSValue obj = tjs__message_clone_read(ctx, p->frame->clone);
@@ -1222,7 +1203,7 @@ static JSValue tjs_msgpipe_event_set(JSContext *ctx, JSValue this_val, JSValue v
         if (magic == MSGPIPE_EVENT_MESSAGE && JS_IsFunction(ctx, value) && p->pending_count > 0) {
             schedule_msgpipe_drain(p);
         }
-        if (magic == MSGPIPE_EVENT_CLOSE && p->peer_closed_cleanly && !p->close_dispatched
+        if (magic == MSGPIPE_EVENT_CLOSE && p->peer_eof && !p->close_dispatched
             && JS_IsFunction(ctx, value)) {
             /* Frames decoded before EOF are still queued. Delivering close now
              * would let the owner tear the port down while they are pending,
