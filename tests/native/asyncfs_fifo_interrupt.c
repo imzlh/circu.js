@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -156,8 +157,43 @@ static void rescue_fifo_open(void* opaque) {
     assert(close(descriptor) == 0);
 }
 
-static void check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
-                                       int writing, int path_state) {
+static void masked_open_done(uv_fs_t* request) {
+    int* completed = request->data;
+    *completed = 1;
+}
+
+static int prepare_sqpoll(uv_loop_t* loop, const char* regular_path) {
+    if (uv_loop_configure(loop, UV_LOOP_USE_IO_URING_SQPOLL) != 0) return 0;
+    uv_fs_t request = {0};
+    int completed = 0;
+    request.data = &completed;
+    assert(uv_fs_open(loop, &request, regular_path, O_RDONLY, 0,
+                       masked_open_done) == 0);
+    int using_ring = request.work_req.done == NULL;
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    while (!completed) {
+        assert(uv_hrtime() < deadline);
+        uv_run(loop, UV_RUN_NOWAIT);
+        uv_sleep(1);
+    }
+    using_ring = using_ring && request.work_req.done == NULL;
+    assert(request.result >= 0);
+    assert(close((int) request.result) == 0);
+    uv_fs_req_cleanup(&request);
+    return using_ring;
+}
+
+static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
+                                      const char* regular_path, int use_sqpoll,
+                                      int writing, int path_state) {
+    TJSRuntime* runtime = TJS_NewRuntime();
+    assert(runtime != NULL);
+    JSContext* context = TJS_GetMainContext(runtime);
+    uv_loop_t* loop = TJS_GetLoop(runtime);
+    if (use_sqpoll && !prepare_sqpoll(loop, regular_path)) {
+        TJS_FreeRuntime(runtime);
+        return 0;
+    }
     char rescue_path[256];
     assert(snprintf(rescue_path, sizeof(rescue_path), "%s.original", fifo) <
            (int) sizeof(rescue_path));
@@ -166,10 +202,6 @@ static void check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo
     struct stat identity;
     assert(stat(fifo, &identity) == 0);
     int descriptors = fifo_descriptor_count(&identity);
-    TJSRuntime* runtime = TJS_NewRuntime();
-    assert(runtime != NULL);
-    JSContext* context = TJS_GetMainContext(runtime);
-    uv_loop_t* loop = TJS_GetLoop(runtime);
     signal_mask_state_t mask_state = {0};
     set_worker_signal_mask(loop, &mask_state);
     pid_t blocked_thread = mask_state.thread_id;
@@ -227,11 +259,7 @@ static void check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo
     if (path_state != FIFO_UNLINKED) assert(unlink(fifo) == 0);
     assert(mkfifo(fifo, 0666) == 0);
     assert(!rescue.used);
-}
-
-static void masked_open_done(uv_fs_t* request) {
-    int* completed = request->data;
-    *completed = 1;
+    return 1;
 }
 
 static void check_masked_open_results(uv_loop_t* loop, const char* regular_path) {
@@ -243,8 +271,9 @@ static void check_masked_open_results(uv_loop_t* loop, const char* regular_path)
         uv_fs_t request;
         int completed = 0;
         request.data = &completed;
-        assert(uv_fs_open(loop, &request, paths[index], O_RDONLY, 0,
-                           masked_open_done) == 0);
+        assert(uv_fs_open_threadpool(loop, &request, paths[index], O_RDONLY, 0,
+                                      masked_open_done) == 0);
+        assert(request.work_req.done != NULL);
         while (!completed) uv_run(loop, UV_RUN_ONCE);
         if (index == 0) {
             assert(request.result >= 0);
@@ -318,29 +347,14 @@ static int running(struct uv__work* work) {
     return result;
 }
 
-static int post_open(uv_loop_t* loop, uv_fs_t* request, const char* path,
-                     uv_fs_cb callback) {
-    memset(request, 0, sizeof(*request));
-    UV_REQ_INIT(request, UV_FS);
-    request->fs_type = UV_FS_OPEN;
-    request->result = 0;
-    request->ptr = NULL;
-    request->loop = loop;
-    request->path = uv__strdup(path);
-    request->flags = O_RDONLY;
-    request->mode = 0;
-    request->cb = callback;
-    if (request->path == NULL) return UV_ENOMEM;
-    uv__fs_post(loop, request);
-    return 0;
-}
-
-int main(void) {
+int main(int argc, char** argv) {
 #if defined(_WIN32) || !defined(__linux__)
     return 77;
 #else
-    setenv("UV_THREADPOOL_SIZE", "1", 1);
-    setenv("UV_USE_IO_URING", "0", 1);
+    int use_sqpoll = argc == 2 && strcmp(argv[1], "--sqpoll") == 0;
+    assert(argc == 1 || use_sqpoll);
+    assert(setenv("UV_THREADPOOL_SIZE", "1", 1) == 0);
+    assert(setenv("UV_USE_IO_URING", use_sqpoll ? "1" : "0", 1) == 0);
     assert(uv__threadpool_interrupt_reserved() == 0);
 
     char fifo[] = "/tmp/circujs-fifo-interrupt.XXXXXX";
@@ -356,7 +370,12 @@ int main(void) {
     close(regular_fd);
 
     state_t state = {0};
+    int result = 0;
     assert(uv_loop_init(&state.loop) == 0);
+    if (use_sqpoll && !prepare_sqpoll(&state.loop, regular_path)) {
+        result = 77;
+        goto cleanup;
+    }
     assert(uv_fs_interrupt_open(NULL) == UV_EINVAL);
     assert(uv_fs_open_is_pending(NULL) == UV_EINVAL);
     uv_fs_t unsupported = {0};
@@ -377,12 +396,14 @@ int main(void) {
     uv_fs_req_cleanup(&synchronous);
     uv_fs_close(NULL, &synchronous, synchronous_fd, NULL);
     uv_fs_req_cleanup(&synchronous);
-    assert(post_open(&state.loop, &state.active, fifo, on_active) == 0);
+    assert(uv_fs_open_threadpool(&state.loop, &state.active, fifo, O_RDONLY, 0,
+                                  on_active) == 0);
+    assert(state.active.work_req.done != NULL);
     state.active.data = &state;
 
     for (int attempt = 0; attempt < 2000 && !running(&state.active.work_req); attempt++)
         usleep(1000);
-    if (!running(&state.active.work_req)) return 77;
+    assert(running(&state.active.work_req));
     assert(uv_fs_open_is_pending(&state.active) == 1);
 
     uv_signal_t reserved_signal;
@@ -391,7 +412,9 @@ int main(void) {
                            uv__threadpool_interrupt_signal()) == UV_EBUSY);
     uv_close((uv_handle_t*)&reserved_signal, NULL);
 
-    assert(post_open(&state.loop, &state.queued, fifo, on_queued) == 0);
+    assert(uv_fs_open_threadpool(&state.loop, &state.queued, fifo, O_RDONLY, 0,
+                                  on_queued) == 0);
+    assert(state.queued.work_req.done != NULL);
     state.queued.data = &state;
     assert(uv_fs_open_is_pending(&state.queued) == 1);
     assert(uv_fs_interrupt_open(&state.queued) == UV_EBUSY);
@@ -414,7 +437,9 @@ int main(void) {
     assert(state.active_done == UV__ERR(EINTR));
     assert(state.queued_done == UV_ECANCELED);
 
-    assert(post_open(&state.loop, &state.regular, regular_path, on_regular) == 0);
+    assert(uv_fs_open_threadpool(&state.loop, &state.regular, regular_path,
+                                  O_RDONLY, 0, on_regular) == 0);
+    assert(state.regular.work_req.done != NULL);
     state.regular.data = &state;
     while (!state.regular_done) {
         uv_run(&state.loop, UV_RUN_NOWAIT);
@@ -499,13 +524,20 @@ int main(void) {
 
     const int path_states[] = { FIFO_UNLINKED, FIFO_REPLACED, FIFO_UNCHANGED };
     for (unsigned index = 0; index < ARRAY_SIZE(path_states); index++) {
-        check_masked_fifo_teardown(&state.loop, fifo, 0, path_states[index]);
-        check_masked_fifo_teardown(&state.loop, fifo, 1, path_states[index]);
+        for (int writing = 0; writing <= 1; writing++) {
+            if (!check_masked_fifo_teardown(&state.loop, fifo, regular_path,
+                                             use_sqpoll, writing, path_states[index])) {
+                result = 77;
+                goto cleanup;
+            }
+        }
     }
     check_masked_open_results(&state.loop, regular_path);
 
     state.regular_done = 0;
-    assert(post_open(&state.loop, &state.regular, regular_path, on_regular) == 0);
+    assert(uv_fs_open_threadpool(&state.loop, &state.regular, regular_path,
+                                  O_RDONLY, 0, on_regular) == 0);
+    assert(state.regular.work_req.done != NULL);
     state.regular.data = &state;
     while (!state.regular_done) {
         uv_run(&state.loop, UV_RUN_NOWAIT);
@@ -515,9 +547,11 @@ int main(void) {
     uv_fs_req_cleanup(&state.regular);
     uv_fs_close(NULL, &state.regular, state.regular_done, NULL);
     uv_fs_req_cleanup(&state.regular);
+cleanup:
     assert(uv_loop_close(&state.loop) == 0);
-    unlink(fifo);
-    unlink(regular_path);
-    return 0;
+    assert(unlink(fifo) == 0);
+    assert(unlink(regular_path) == 0);
+    if (result == 77) fprintf(stderr, "SQPOLL open backend unavailable\n");
+    return result;
 #endif
 }

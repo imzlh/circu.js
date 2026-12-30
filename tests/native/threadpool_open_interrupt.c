@@ -55,7 +55,7 @@ static void check_cancelled_open(uv_loop_t *loop,
     uv_fs_t request = { 0 };
     OpenCompletion completion = { 0 };
     request.data = &completion;
-    CHECK(uv_fs_open(loop, &request, path, flags, 0, open_done) == 0);
+    CHECK(uv_fs_open_threadpool(loop, &request, path, flags, 0, open_done) == 0);
     CHECK(uv_fs_open_is_pending(&request) == 1);
     cancel_blocked_open(loop, &request);
     wait_for_open(loop, &completion);
@@ -70,8 +70,8 @@ static void check_fifo_rendezvous(uv_loop_t *loop, const char *path) {
     OpenCompletion writer_completion = { 0 };
     reader.data = &reader_completion;
     writer.data = &writer_completion;
-    CHECK(uv_fs_open(loop, &reader, path, O_RDONLY, 0, open_done) == 0);
-    CHECK(uv_fs_open(loop, &writer, path, O_WRONLY, 0, open_done) == 0);
+    CHECK(uv_fs_open_threadpool(loop, &reader, path, O_RDONLY, 0, open_done) == 0);
+    CHECK(uv_fs_open_threadpool(loop, &writer, path, O_WRONLY, 0, open_done) == 0);
     wait_for_open(loop, &reader_completion);
     wait_for_open(loop, &writer_completion);
     CHECK(reader_completion.result >= 0);

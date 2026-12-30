@@ -2127,7 +2127,11 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
     }
     fr->open_nonblocking_fifo = nonblocking_fifo;
     fr->open_flags = flags;
+#ifdef _WIN32
     int r = uv_fs_open(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
+#else
+    int r = uv_fs_open_threadpool(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
+#endif
     if (r != 0) {
         tjs_fsreq_cleanup_immediate(ctx, fr);
         JS_FreeValue(ctx, promise);

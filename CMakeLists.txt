@@ -747,6 +747,10 @@ if(BUILD_TESTING)
         target_include_directories(asyncfs_fifo_interrupt_test PRIVATE deps/libuv/src)
         target_compile_options(asyncfs_fifo_interrupt_test PRIVATE -UNDEBUG)
         set_tests_properties(asyncfs_fifo_interrupt_test PROPERTIES TIMEOUT 10)
+        add_test(NAME asyncfs_fifo_interrupt_sqpoll_test
+            COMMAND asyncfs_fifo_interrupt_test --sqpoll)
+        set_tests_properties(asyncfs_fifo_interrupt_sqpoll_test
+            PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
 
         cjs_add_native_test(process_runtime_test tests/native/process_runtime.c)
         set_tests_properties(process_runtime_test PROPERTIES TIMEOUT 30)
