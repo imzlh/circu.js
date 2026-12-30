@@ -768,6 +768,10 @@ if(BUILD_TESTING)
             COMMAND asyncfs_fifo_interrupt_test --sqpoll)
         set_tests_properties(asyncfs_fifo_interrupt_sqpoll_test
             PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
+        add_test(NAME asyncfs_fifo_open_cancel_sqpoll_test
+            COMMAND asyncfs_fifo_interrupt_test --sqpoll-open-cancel)
+        set_tests_properties(asyncfs_fifo_open_cancel_sqpoll_test
+            PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
 
         cjs_add_native_test(process_runtime_test tests/native/process_runtime.c)
         set_tests_properties(process_runtime_test PROPERTIES TIMEOUT 30)
