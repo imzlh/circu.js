@@ -5,11 +5,11 @@
 #include "private.h"
 #include <uv/embedder.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #ifdef __linux__
 #include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -593,6 +593,128 @@ static void test_linux_overflow_fanout(void) {
 }
 #endif
 
+#ifdef _WIN32
+typedef struct {
+    uv_fs_event_t handle;
+    const char *prime_name;
+    const char *leaf_name;
+    const char *barrier_name;
+    bool prime_seen;
+    bool leaf_seen;
+    bool barrier_seen;
+    bool closed;
+} WindowsRecursionProbe;
+
+static void windows_recursion_closed(uv_handle_t *handle) {
+    WindowsRecursionProbe *probe = handle->data;
+    probe->closed = true;
+}
+
+static void record_windows_recursion(uv_fs_event_t *handle, const char *filename,
+                                      int events, int status) {
+    WindowsRecursionProbe *probe = handle->data;
+    CHECK_EQ(status, 0);
+    CHECK_NOT_NULL(filename);
+    CHECK_NE(events & (UV_RENAME | UV_CHANGE), 0);
+    if (strcmp(filename, probe->prime_name) == 0) probe->prime_seen = true;
+    if ((strncmp(filename, "nested/", 7) == 0 ||
+         strncmp(filename, "nested\\", 7) == 0) &&
+        strcmp(filename + 7, probe->leaf_name) == 0) probe->leaf_seen = true;
+    if (strcmp(filename, probe->barrier_name) == 0) {
+        probe->barrier_seen = true;
+        CHECK_EQ(uv_fs_event_stop(handle), 0);
+    }
+}
+
+static void await_windows_watch_event(uv_loop_t *loop, const bool *observed) {
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    while (!*observed && uv_hrtime() < deadline) {
+        uv_run(loop, UV_RUN_NOWAIT);
+        if (!*observed) uv_sleep(1);
+    }
+    CHECK(*observed);
+}
+
+static void windows_watch_path(char path[1024], const char *root, const char *name) {
+    int length = snprintf(path, 1024, "%s/%s", root, name);
+    CHECK_GT(length, 0);
+    CHECK_LT(length, 1024);
+}
+
+static void create_windows_watch_file(const char *path) {
+    uv_fs_t request;
+    int descriptor = uv_fs_open(NULL, &request, path,
+                                 UV_FS_O_WRONLY | UV_FS_O_CREAT | UV_FS_O_EXCL,
+                                 0600, NULL);
+    CHECK_GE(descriptor, 0);
+    uv_fs_req_cleanup(&request);
+    CHECK_EQ(uv_fs_close(NULL, &request, descriptor, NULL), 0);
+    uv_fs_req_cleanup(&request);
+}
+
+static void test_windows_recursion_rearm(void) {
+    char temporary[1024];
+    size_t length = sizeof(temporary);
+    CHECK_EQ(uv_os_tmpdir(temporary, &length), 0);
+    char root[1024];
+    windows_watch_path(root, temporary, "cno-watch-recursion-XXXXXX");
+    uv_fs_t request;
+    CHECK_EQ(uv_fs_mkdtemp(NULL, &request, root, NULL), 0);
+    CHECK_LT(strlen(request.path), sizeof(root));
+    strcpy(root, request.path);
+    uv_fs_req_cleanup(&request);
+    char nested[1024];
+    windows_watch_path(nested, root, "nested");
+    CHECK_EQ(uv_fs_mkdir(NULL, &request, nested, 0700, NULL), 0);
+    uv_fs_req_cleanup(&request);
+    const char *names[][3] = {
+        { "prime-flat", "nested/leaf-flat", "barrier-flat" },
+        { "prime-tree", "nested/leaf-tree", "barrier-tree" },
+        { "prime-restarted", "nested/leaf-restarted", "barrier-restarted" },
+    };
+
+    uv_loop_t loop;
+    CHECK_EQ(uv_loop_init(&loop), 0);
+    WindowsRecursionProbe probe = { 0 };
+    CHECK_EQ(uv_fs_event_init(&loop, &probe.handle), 0);
+    probe.handle.data = &probe;
+    const unsigned options[] = { 0, UV_FS_EVENT_RECURSIVE, 0 };
+    for (unsigned phase = 0; phase < countof(options); phase++) {
+        char paths[3][1024];
+        for (unsigned index = 0; index < countof(paths); index++)
+            windows_watch_path(paths[index], root, names[phase][index]);
+        probe.prime_name = names[phase][0];
+        probe.leaf_name = names[phase][1] + 7;
+        probe.barrier_name = names[phase][2];
+        probe.prime_seen = probe.leaf_seen = probe.barrier_seen = false;
+        CHECK_EQ(uv_fs_event_start(&probe.handle, record_windows_recursion,
+                                    root, options[phase]), 0);
+        create_windows_watch_file(paths[0]);
+        await_windows_watch_event(&loop, &probe.prime_seen);
+        CHECK(probe.handle.req_pending);
+        create_windows_watch_file(paths[1]);
+        if (options[phase] == UV_FS_EVENT_RECURSIVE)
+            await_windows_watch_event(&loop, &probe.leaf_seen);
+        create_windows_watch_file(paths[2]);
+        await_windows_watch_event(&loop, &probe.barrier_seen);
+        CHECK_EQ(probe.leaf_seen, options[phase] == UV_FS_EVENT_RECURSIVE);
+        CHECK(!uv_is_active((uv_handle_t *)&probe.handle));
+        CHECK(!probe.handle.req_pending);
+        for (unsigned index = 0; index < countof(paths); index++) {
+            CHECK_EQ(uv_fs_unlink(NULL, &request, paths[index], NULL), 0);
+            uv_fs_req_cleanup(&request);
+        }
+    }
+    uv_close((uv_handle_t *)&probe.handle, windows_recursion_closed);
+    await_windows_watch_event(&loop, &probe.closed);
+    CHECK_EQ(uv_loop_close(&loop), 0);
+    CHECK_EQ(uv_fs_rmdir(NULL, &request, nested, NULL), 0);
+    uv_fs_req_cleanup(&request);
+    CHECK_EQ(uv_fs_rmdir(NULL, &request, root, NULL), 0);
+    uv_fs_req_cleanup(&request);
+}
+#endif
+
 int main(void) {
     test_error_reentry_and_refs(false);
     test_error_reentry_and_refs(true);
@@ -601,6 +723,9 @@ int main(void) {
 #ifdef __linux__
     test_linux_event_details();
     test_linux_overflow_fanout();
+#endif
+#ifdef _WIN32
+    test_windows_recursion_rearm();
 #endif
     return 0;
 }
