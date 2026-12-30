@@ -41,6 +41,7 @@ typedef enum {
 	EV_STATUS,
 	EV_HEADER_FIELD,
 	EV_HEADER_VALUE,
+	EV_HEADER_VALUE_COMPLETE,
 	EV_HEADERS_COMPLETE,
 	EV_BODY,
 	EV_MESSAGE_COMPLETE,
@@ -96,6 +97,7 @@ static inline const char* tjs_llhttp_event_name(TJSLlhttpEvent ev) {
 		case EV_STATUS: return "status";
 		case EV_HEADER_FIELD: return "headerField";
 		case EV_HEADER_VALUE: return "headerValue";
+		case EV_HEADER_VALUE_COMPLETE: return "headerValueComplete";
 		case EV_HEADERS_COMPLETE: return "headersComplete";
 		case EV_BODY: return "body";
 		case EV_MESSAGE_COMPLETE: return "messageComplete";
@@ -122,10 +124,11 @@ static inline bool tjs_llhttp_critical_event(TJSLlhttpEvent ev) {
 
 static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at, size_t length) {
 	JSContext* ctx = p->ctx;
-	JSValue on_event = p->events[ev];
+	JSValue on_event = JS_DupValue(ctx, p->events[ev]);
 	bool critical = tjs_llhttp_critical_event(ev);
 
 	if (JS_IsUndefined(on_event)) {
+		JS_FreeValue(ctx, on_event);
 		if (critical) {
 			/* Throw TypeError if no event handler and capture & store exception */
 			JS_ThrowTypeError(ctx, "no event handler for %s", tjs_llhttp_event_name(ev));
@@ -157,6 +160,7 @@ static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at
 	};
 
 	JSValue ret = JS_Call(ctx, on_event, JS_UNDEFINED, countof(argv), argv);
+	JS_FreeValue(ctx, on_event);
 
 	for (int i = 0; i < countof(argv); i++)
 		JS_FreeValue(ctx, argv[i]);
@@ -164,7 +168,7 @@ static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at
 	if (JS_IsException(ret)) {
 		JS_FreeValue(ctx, ret);
 
-		if (critical || ev == EV_MESSAGE_COMPLETE) {
+		if (critical || ev == EV_HEADER_VALUE_COMPLETE || ev == EV_MESSAGE_COMPLETE) {
 			/* capture & store exception, and stop parsing */
 			JSValue exc = JS_GetException(ctx);
 			tjs_llhttp_set_ref(ctx, &p->pending_exc, exc);
@@ -211,6 +215,12 @@ static int cb_header_field(llhttp_t* parser, const char* at, size_t length) {
 static int cb_header_value(llhttp_t* parser, const char* at, size_t length) {
 	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
 	return tjs_llhttp_emit(p, EV_HEADER_VALUE, at, length);
+}
+
+static int cb_header_value_complete(llhttp_t* parser) {
+	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
+	if (JS_IsUndefined(p->events[EV_HEADER_VALUE_COMPLETE])) return 0;
+	return tjs_llhttp_emit(p, EV_HEADER_VALUE_COMPLETE, NULL, 0);
 }
 
 static int cb_headers_complete(llhttp_t* parser) {
@@ -260,6 +270,7 @@ static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, llhttp_type_t type
 	p->settings.on_status = cb_status;
 	p->settings.on_header_field = cb_header_field;
 	p->settings.on_header_value = cb_header_value;
+	p->settings.on_header_value_complete = cb_header_value_complete;
 	p->settings.on_headers_complete = cb_headers_complete;
 	p->settings.on_body = cb_body;
 	p->settings.on_message_complete = cb_message_complete;
@@ -535,6 +546,7 @@ static const JSCFunctionListEntry tjs_llhttp_parser_proto_funcs[] = {
 	TJS_LLHTTP_CB("onStatus", EV_STATUS)
 	TJS_LLHTTP_CB("onHeaderField", EV_HEADER_FIELD)
 	TJS_LLHTTP_CB("onHeaderValue", EV_HEADER_VALUE)
+	TJS_LLHTTP_CB("onHeaderValueComplete", EV_HEADER_VALUE_COMPLETE)
 	TJS_LLHTTP_CB("onHeadersComplete", EV_HEADERS_COMPLETE)
 	TJS_LLHTTP_CB("onBody", EV_BODY)
 	TJS_LLHTTP_CB("onMessageComplete", EV_MESSAGE_COMPLETE)
@@ -781,6 +793,9 @@ static JSValue tjs_http_accept_encoding(JSContext* ctx, JSValueConst this_val, i
 		cursor = comma ? comma + 1 : end;
 	}
 	JS_FreeCString(ctx, header);
+	if (quality[CODING_IDENTITY] < 0) {
+		quality[CODING_IDENTITY] = quality[CODING_ANY] == 0 ? 0 : 1000;
+	}
 
 	static const int preference[] = { CODING_ZSTD, CODING_BR, CODING_GZIP, CODING_DEFLATE };
 	int order[countof(preference)];

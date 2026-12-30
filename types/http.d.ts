@@ -251,6 +251,8 @@ declare namespace CModuleHTTP {
         onStatus: HttpCallback | undefined;
         onHeaderField: HttpCallback | undefined;
         onHeaderValue: HttpCallback | undefined;
+        /** Fired once after each header value, including an empty value. */
+        onHeaderValueComplete: (() => void) | undefined;
         onHeadersComplete: HeadersCompleteCallback | undefined;
         onBody: HttpCallback | undefined;
         onMessageComplete: HttpCallback | undefined;

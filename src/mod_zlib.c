@@ -211,6 +211,9 @@ static JSValue tjs_zlib_compress(JSContext* ctx, JSValueConst this_val, int argc
     if (!data) {
         return JS_EXCEPTION;
     }
+    if (data_len > UINT_MAX) {
+        return JS_ThrowRangeError(ctx, "Deflate input too large");
+    }
     
     int method = magic & 0xFF;
     int window_bits = get_window_bits(method, 15);
@@ -218,7 +221,13 @@ static JSValue tjs_zlib_compress(JSContext* ctx, JSValueConst this_val, int argc
     /* Calculate maximum output size */
     uLong bound = deflateBound(NULL, data_len);
     if (method == METHOD_GZIP) {
+        if (bound > ULONG_MAX - 18) {
+            return JS_ThrowRangeError(ctx, "Deflated output too large");
+        }
         bound += 18;  /* Extra space for gzip header/footer */
+    }
+    if (bound > UINT_MAX || bound < data_len) {
+        return JS_ThrowRangeError(ctx, "Deflated output too large");
     }
     
     uint8_t* out = js_malloc(ctx, bound);
@@ -246,20 +255,7 @@ static JSValue tjs_zlib_compress(JSContext* ctx, JSValueConst this_val, int argc
         return tjs_throw_plain_error(ctx, "Compression failed");
     }
     
-    size_t out_len = strm.total_out;
-    if (out_len == 0) {
-        js_free(ctx, out);
-        return tjs_zlib_empty_buffer(ctx);
-    }
-    uint8_t* out_copy = js_malloc(ctx, out_len);
-    if (!out_copy) {
-        js_free(ctx, out);
-        return JS_EXCEPTION;
-    }
-    memcpy(out_copy, out, out_len);
-    js_free(ctx, out);
-    
-    return TJS_NewUint8Array(ctx, out_copy, out_len);
+    return tjs_zlib_output(ctx, out, strm.total_out);
 }
 
 /* One-shot decompression */

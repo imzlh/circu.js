@@ -7,7 +7,7 @@ const decode = engine.decodeString;
 function createParser(type) {
     const parser = new Parser(type);
     for (const name of ['onBody', 'onHeaderField', 'onHeaderValue', 'onHeadersComplete', 'onMessageBegin',
-        'onMessageComplete', 'onStatus', 'onUrl', 'onChunkHeader', 'onChunkComplete']) {
+        'onMessageComplete', 'onMethod', 'onStatus', 'onUrl', 'onVersion', 'onChunkHeader', 'onChunkComplete']) {
         parser[name] = () => {};
     }
     return parser;
@@ -44,7 +44,7 @@ await test('HTTP chunk framing owns offset input and handles hex boundaries', ()
 
 await test('HTTP encoding weights, wildcard, and disabled codecs', () => {
     assertEquals(parseAcceptEncoding('*', 15).join(), 'zstd,br,gzip,deflate');
-    assertEquals(parseAcceptEncoding('gzip;q=0, *;q=0.3, GZIP; Q=0.8, br;q=0', 7).join(), 'gzip,deflate');
+    assertEquals(parseAcceptEncoding('gzip;q=0, *;q=0.3, GZIP; Q=0.8, br;q=0', 7).join(), '');
     assertEquals(parseAcceptEncoding('zstd;q=0.2, *;q=0.6, identity;q=0.5', 15).join(), 'br,gzip,deflate');
     assertEquals(parseAcceptEncoding('gzip;q=0.3333, br;q=1.01, deflate;q=1x, zstd;q=bad', 15).length, 0);
     assertEquals(parseAcceptEncoding('gzip\0a, br;q=0.5\0a, deflate', 15).join(), 'deflate');
@@ -82,6 +82,53 @@ await test('HTTP request state and callback windows survive byte-split headers a
         assertEquals(body, 'body');
         assertEquals(completed, 1);
     }
+});
+
+await test('HTTP parser callback can replace itself and collect during dispatch', () => {
+    const parser = createParser(REQUEST);
+    let url = '';
+    parser.onUrl = (buffer, offset, length) => {
+        parser.onUrl = undefined;
+        engine.gc.run();
+        url = decode(buffer.subarray(offset, offset + length));
+    };
+    const result = parser.execute(encode('GET /safe HTTP/1.1\r\nHost: local\r\n\r\n'));
+    assertEquals(result.errno, 0);
+    assertEquals(url, '/safe');
+});
+
+await test('HTTP header value completion includes empty and whitespace-only values', () => {
+    const parser = createParser(REQUEST);
+    let field = '';
+    let value = null;
+    const headers = [];
+    parser.onHeaderField = (buffer, offset, length) => {
+        field += decode(buffer.subarray(offset, offset + length));
+    };
+    parser.onHeaderValue = (buffer, offset, length) => {
+        value = (value ?? '') + decode(buffer.subarray(offset, offset + length));
+    };
+    parser.onHeaderValueComplete = () => {
+        headers.push([field, value ?? '']);
+        field = '';
+        value = null;
+    };
+    const wire = encode('GET / HTTP/1.1\r\nX-Empty:\r\nX-OWS: \t \r\nX-Value:  data \r\n\r\n');
+    for (const byte of wire) {
+        const result = parser.execute(new Uint8Array([byte]));
+        assertEquals(result.errno, 0, result.name);
+    }
+    assertEquals(JSON.stringify(headers), JSON.stringify([
+        ['X-Empty', ''],
+        ['X-OWS', ''],
+        ['X-Value', 'data '],
+    ]));
+    const failure = new Error('header completion failed');
+    parser.reset();
+    parser.onHeaderValueComplete = () => { throw failure; };
+    let thrown;
+    try { parser.execute(wire); } catch (error) { thrown = error; }
+    assertEquals(thrown, failure);
 });
 
 await test('HTTP pause, upgrade and reset retain exact boundaries without replaying input', () => {
