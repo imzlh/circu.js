@@ -3,6 +3,7 @@
 #endif
 
 #include "private.h"
+#include <uv/embedder.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -110,6 +111,160 @@ static TJSRuntime *new_runtime(void) {
     /* The embedded runner normally unreferences this before executing JS. */
     uv_unref((uv_handle_t *)&runtime->stop);
     return runtime;
+}
+
+static void assert_process_usage(JSContext *ctx, JSValue child, bool available) {
+    JSValue check = eval(ctx,
+        "((child, available) => {"
+        " const usage = child.resourceUsage();"
+        " if (!available) return usage === undefined;"
+        " if (!usage) return false;"
+        " const cpu = usage.cpuTime;"
+        " if (![cpu.user, cpu.system, cpu.total].every(value =>"
+        "     typeof value === 'bigint' && value >= 0n) ||"
+        "     cpu.total !== cpu.user + cpu.system) return false;"
+        " const values = snapshot => ["
+        "     snapshot.cpuTime.user, snapshot.cpuTime.system, snapshot.cpuTime.total,"
+        "     snapshot.contextSwitches.voluntary, snapshot.contextSwitches.involuntary,"
+        "     snapshot.maxRSS, snapshot.messages.sent, snapshot.messages.received,"
+        "     snapshot.ops.in, snapshot.ops.out, snapshot.shmSize,"
+        "     snapshot.signalCount, snapshot.swapCount];"
+        " const expected = values(usage);"
+        " if (usage.maxRSS <= 0 || !expected.slice(3).every(value =>"
+        "     Number.isFinite(value) && value >= 0)) return false;"
+        " const repeated = values(child.resourceUsage());"
+        " usage.cpuTime.total = -1n; usage.maxRSS = -1;"
+        " usage.contextSwitches.voluntary = -1;"
+        " return [repeated, values(child.resourceUsage())].every(snapshot =>"
+        "     snapshot.every((value, index) => value === expected[index]));"
+        "})");
+    JSValue arguments[] = { child, JS_NewBool(ctx, available) };
+    JSValue result = JS_Call(ctx, check, JS_UNDEFINED,
+                             countof(arguments), arguments);
+    if (JS_IsException(result)) TJS_DumpException(ctx);
+    CHECK(!JS_IsException(result));
+    CHECK_EQ(JS_ToBool(ctx, result), 1);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, check);
+}
+
+static void test_async_process_usage(void) {
+    const char *sources[] = {
+        "process.spawn(['/bin/sh', '-c', 'exit 17'])",
+        "process.spawn(['/bin/sh', '-c', 'kill -TERM $$'])",
+        "process.spawn([], {pty: true, name: '/bin/sh', argv: ['sh', '-c', 'exit 29']})",
+    };
+    for (unsigned index = 0; index < countof(sources); index++) {
+        TJSRuntime *runtime = new_runtime();
+        JSContext *ctx = runtime->main_ctx;
+        JSValue child = eval(ctx, sources[index]);
+        assert_process_usage(ctx, child, false);
+        JSValue wait = JS_GetPropertyStr(ctx, child, "wait");
+        JSValue pending = JS_Call(ctx, wait, child, 0, NULL);
+        CHECK(!JS_IsException(pending));
+        uint64_t deadline = uv_hrtime() + UINT64_C(5000000000);
+        while (JS_PromiseState(ctx, pending) == JS_PROMISE_PENDING &&
+               uv_hrtime() < deadline) {
+            uv_run(&runtime->loop, UV_RUN_NOWAIT);
+            tjs__execute_jobs(runtime);
+            uv_sleep(1);
+        }
+        CHECK_EQ(JS_PromiseState(ctx, pending), JS_PROMISE_FULFILLED);
+        JSValue status = JS_PromiseResult(ctx, pending);
+        JSValue code = JS_GetPropertyStr(ctx, status,
+                                         index == 1 ? "term_signal" : "exit_status");
+        int32_t exit_code;
+        CHECK_EQ(JS_ToInt32(ctx, &exit_code, code), 0);
+        CHECK_EQ(exit_code, index == 0 ? 17 : index == 1 ? SIGTERM : 29);
+        assert_process_usage(ctx, child, true);
+        uv_run(&runtime->loop, UV_RUN_NOWAIT);
+        JS_RunGC(runtime->rt);
+        assert_process_usage(ctx, child, true);
+        JS_FreeValue(ctx, code);
+        JS_FreeValue(ctx, status);
+        JS_FreeValue(ctx, pending);
+        JS_FreeValue(ctx, wait);
+        JS_FreeValue(ctx, child);
+        TJS_FreeRuntime(runtime);
+    }
+}
+
+typedef struct {
+    uv_process_t process;
+    uv_process_rusage_t usage;
+    int expected_status;
+    bool capture;
+    bool exited;
+    bool closed;
+} ProcessUsageProbe;
+
+static void usage_process_closed(uv_handle_t *handle) {
+    ProcessUsageProbe *probe = handle->data;
+    probe->closed = true;
+}
+
+static void usage_process_exited(uv_process_t *handle, int64_t exit_status,
+                                  int term_signal) {
+    ProcessUsageProbe *probe = handle->data;
+    CHECK(!probe->exited);
+    CHECK_EQ(exit_status, probe->expected_status);
+    CHECK_EQ(term_signal, 0);
+    CHECK_EQ(probe->usage.available, probe->capture ? 1 : -1);
+    if (probe->capture) {
+        CHECK_GE(probe->usage.usage.ru_utime.tv_sec, 0);
+        CHECK_GE(probe->usage.usage.ru_utime.tv_usec, 0);
+        CHECK_LT(probe->usage.usage.ru_utime.tv_usec, 1000000);
+        CHECK_GE(probe->usage.usage.ru_stime.tv_sec, 0);
+        CHECK_GE(probe->usage.usage.ru_stime.tv_usec, 0);
+        CHECK_LT(probe->usage.usage.ru_stime.tv_usec, 1000000);
+        CHECK_GT(probe->usage.usage.ru_maxrss, 0);
+    }
+    uv_process_rusage_t late = { 0 };
+    CHECK_EQ(uv_process_capture_rusage(handle, &late), UV_EINVAL);
+    probe->exited = true;
+    uv_close((uv_handle_t *)handle, usage_process_closed);
+}
+
+static void test_libuv_process_usage_capture(void) {
+    uv_loop_t loop;
+    CHECK_EQ(uv_loop_init(&loop), 0);
+    uv_process_t invalid = { 0 };
+    uv_process_rusage_t duplicate = { .available = -1 };
+    CHECK_EQ(uv_process_capture_rusage(NULL, &duplicate), UV_EINVAL);
+    CHECK_EQ(uv_process_capture_rusage(&invalid, NULL), UV_EINVAL);
+    CHECK_EQ(uv_process_capture_rusage(&invalid, &duplicate), UV_EINVAL);
+    ProcessUsageProbe probes[] = {
+        { .usage.available = -1, .expected_status = 11, .capture = false },
+        { .usage.available = -1, .expected_status = 13, .capture = true },
+    };
+    for (unsigned index = 0; index < countof(probes); index++) {
+        ProcessUsageProbe *probe = &probes[index];
+        char *arguments[] = { "/bin/sh", "-c",
+                              index == 0 ? "exit 11" : "exit 13", NULL };
+        uv_process_options_t options = {
+            .exit_cb = usage_process_exited,
+            .file = arguments[0],
+            .args = arguments,
+        };
+        CHECK_EQ(uv_spawn(&loop, &probe->process, &options), 0);
+        probe->process.data = probe;
+        if (probe->capture) {
+            CHECK_EQ(uv_process_capture_rusage(&probe->process, &probe->usage), 0);
+            CHECK_EQ(probe->usage.available, 0);
+            CHECK_EQ(uv_process_capture_rusage(&probe->process, &duplicate), UV_EBUSY);
+            CHECK_EQ(duplicate.available, -1);
+        }
+    }
+    uint64_t deadline = uv_hrtime() + UINT64_C(5000000000);
+    while ((!probes[0].closed || !probes[1].closed) && uv_hrtime() < deadline) {
+        uv_run(&loop, UV_RUN_NOWAIT);
+        uv_sleep(1);
+    }
+    for (unsigned index = 0; index < countof(probes); index++) {
+        CHECK(probes[index].exited);
+        CHECK(probes[index].closed);
+    }
+    CHECK_EQ(uv_loop_close(&loop), 0);
 }
 
 typedef struct {
@@ -378,6 +533,7 @@ static void test_wait_init_reentry(bool finish_in_hook) {
     TJSRuntime *runtime = new_runtime();
     JSContext *ctx = runtime->main_ctx;
     JSValue child = eval(ctx, "process.spawn(['/bin/sh', '-c', 'exit 19'])");
+    assert_process_usage(ctx, child, false);
     JSValue wait = JS_GetPropertyStr(ctx, child, "wait");
     WaitInitReentry state = {
         .child = child,
@@ -410,6 +566,7 @@ static void test_wait_init_reentry(bool finish_in_hook) {
     int32_t exit_code;
     CHECK_EQ(JS_ToInt32(ctx, &exit_code, code), 0);
     CHECK_EQ(exit_code, 19);
+    assert_process_usage(ctx, child, true);
     JS_FreeValue(ctx, code);
     JS_FreeValue(ctx, status);
     JS_FreeValue(ctx, result);
@@ -535,10 +692,12 @@ static void test_process_classes_across_runtimes(void) {
         JSValue child = eval(ctx, "globalThis.forked = process.fork()");
         if (JS_IsNull(child)) _exit(expected_status);
         CHECK(JS_IsObject(child));
+        assert_process_usage(ctx, child, false);
         JSValue status = eval(ctx, "forked.waitSync().exit_status");
         int32_t exit_status;
         CHECK_EQ(JS_ToInt32(ctx, &exit_status, status), 0);
         CHECK_EQ(exit_status, expected_status);
+        assert_process_usage(ctx, child, true);
         JS_FreeValue(ctx, status);
         JS_FreeValue(ctx, child);
         CHECK_EQ(uv_run(&runtimes[runtime_index]->loop, UV_RUN_NOWAIT), 0);
@@ -762,6 +921,8 @@ static void test_teardown_transfers_wait_ownership(bool unreferenced) {
 }
 
 int main(void) {
+    test_libuv_process_usage_capture();
+    test_async_process_usage();
     test_wait_init_reentry(true);
     test_wait_init_reentry(false);
     test_environment_atfork_handlers_unlock_both_processes();

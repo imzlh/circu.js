@@ -86,6 +86,7 @@ declare namespace CModuleProcess {
     export interface ResourceUsage {
         contextSwitches: { voluntary: number; involuntary: number };
         cpuTime: { user: bigint; system: bigint; total: bigint };
+        /** Peak resident set size in KiB, matching libuv. */
         maxRSS: number;
         messages: { sent: number; received: number };
         ops: { in: number; out: number };
@@ -160,6 +161,9 @@ declare namespace CModuleProcess {
          */
         waitSync(): ExitInfo;
 
+        /** Per-child resource usage after exit, or undefined when unavailable. */
+        resourceUsage(): ResourceUsage | undefined;
+
         /**
          * Send signal to process
          * @param signal Signal number from `signals.signals` (default SIGTERM)
@@ -200,6 +204,7 @@ declare namespace CModuleProcess {
         wait(): Promise<ExitInfo>;
         /** Block until the forked child exits. */
         waitSync(): ExitInfo;
+        resourceUsage(): ResourceUsage | undefined;
         /** Send a signal to the forked child. */
         kill(signal?: CModuleSignals.Signal): void;
         ref(): void;

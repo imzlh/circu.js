@@ -28,6 +28,8 @@
 #include "private.h"
 #include "utils.h"
 
+#include <uv/embedder.h>
+
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -276,6 +278,7 @@ struct TJSProcess {
     bool finalized;
     bool counted_nonfork;
     uv_process_t process;  /* normal mode only */
+    uv_process_rusage_t usage;
     JSValue stdio[3];      /* normal mode: stdin/stdout/stderr Pipe objects */
     JSValue stdio_extra;   /* normal mode: extra fd pipes, indexed by fd */
     JSValue ipc_pipe;      /* IPC channel pipe (fd 3) */
@@ -682,6 +685,48 @@ static JSValue make_rusage_obj(JSContext *ctx, const uv_rusage_t *usage) {
 #undef SET_U64
     return obj;
 }
+
+#ifndef _WIN32
+static void process_normalize_rusage(uv_rusage_t *normalized, const struct rusage *usage) {
+    memset(normalized, 0, sizeof(*normalized));
+    normalized->ru_utime.tv_sec = usage->ru_utime.tv_sec;
+    normalized->ru_utime.tv_usec = usage->ru_utime.tv_usec;
+    normalized->ru_stime.tv_sec = usage->ru_stime.tv_sec;
+    normalized->ru_stime.tv_usec = usage->ru_stime.tv_usec;
+    normalized->ru_maxrss = usage->ru_maxrss;
+    normalized->ru_ixrss = usage->ru_ixrss;
+    normalized->ru_idrss = usage->ru_idrss;
+    normalized->ru_isrss = usage->ru_isrss;
+    normalized->ru_minflt = usage->ru_minflt;
+    normalized->ru_majflt = usage->ru_majflt;
+    normalized->ru_nswap = usage->ru_nswap;
+    normalized->ru_inblock = usage->ru_inblock;
+    normalized->ru_oublock = usage->ru_oublock;
+    normalized->ru_msgsnd = usage->ru_msgsnd;
+    normalized->ru_msgrcv = usage->ru_msgrcv;
+    normalized->ru_nsignals = usage->ru_nsignals;
+    normalized->ru_nvcsw = usage->ru_nvcsw;
+    normalized->ru_nivcsw = usage->ru_nivcsw;
+#if defined(__APPLE__)
+    normalized->ru_maxrss /= 1024;
+#elif defined(__sun)
+    normalized->ru_maxrss *= getpagesize() / 1024;
+#endif
+}
+
+static pid_t process_wait_pid(TJSProcess *process, pid_t pid, int *status, int options) {
+    struct rusage usage;
+    pid_t result;
+    do {
+        result = wait4(pid, status, options, &usage);
+    } while (result < 0 && errno == EINTR);
+    if (result > 0) {
+        process_normalize_rusage(&process->usage.usage, &usage);
+        process->usage.available = 1;
+    }
+    return result;
+}
+#endif
 
 /* Build a NULL-terminated "KEY=VALUE" array from a JS object.  Uses js_malloc throughout. */
 static char **parse_env_obj(JSContext *ctx, JSValue js_env) {
@@ -1360,10 +1405,7 @@ static void uv__pty_wait_cb(uv_timer_t *handle) {
     }
 #else
     int status;
-    pid_t result;
-    do {
-        result = waitpid(p->pty_pid, &status, WNOHANG);
-    } while (result < 0 && errno == EINTR);
+    pid_t result = process_wait_pid(p, p->pty_pid, &status, WNOHANG);
     if (result == 0) {
         if (!p->pty_debugged && getenv("CNO_DEBUG_PTY_WAIT")) {
             if (++p->pty_debug_polls < 100) return;
@@ -1526,10 +1568,7 @@ static void uv__fork_wait_cb(uv_timer_t *handle) {
     if (p->status.exited) return;
 
     int status;
-    pid_t result;
-    do {
-        result = waitpid(p->fork_pid, &status, WNOHANG);
-    } while (result < 0 && errno == EINTR);
+    pid_t result = process_wait_pid(p, p->fork_pid, &status, WNOHANG);
 
     if (result == 0) return;
     if (result < 0) {
@@ -3025,28 +3064,7 @@ static JSValue tjs_spawn_sync(JSContext *ctx, JSValue this_val, int argc, JSValu
     if (WIFEXITED(wait_status)) es = WEXITSTATUS(wait_status);
     else if (WIFSIGNALED(wait_status)) { ts = WTERMSIG(wait_status); es = 128 + ts; }
     uv_rusage_t normalized_usage;
-    memset(&normalized_usage, 0, sizeof(normalized_usage));
-    normalized_usage.ru_utime.tv_sec = child_usage.ru_utime.tv_sec;
-    normalized_usage.ru_utime.tv_usec = child_usage.ru_utime.tv_usec;
-    normalized_usage.ru_stime.tv_sec = child_usage.ru_stime.tv_sec;
-    normalized_usage.ru_stime.tv_usec = child_usage.ru_stime.tv_usec;
-    normalized_usage.ru_maxrss = child_usage.ru_maxrss;
-    normalized_usage.ru_ixrss = child_usage.ru_ixrss;
-    normalized_usage.ru_idrss = child_usage.ru_idrss;
-    normalized_usage.ru_isrss = child_usage.ru_isrss;
-    normalized_usage.ru_minflt = child_usage.ru_minflt;
-    normalized_usage.ru_majflt = child_usage.ru_majflt;
-    normalized_usage.ru_nswap = child_usage.ru_nswap;
-    normalized_usage.ru_inblock = child_usage.ru_inblock;
-    normalized_usage.ru_oublock = child_usage.ru_oublock;
-    normalized_usage.ru_msgsnd = child_usage.ru_msgsnd;
-    normalized_usage.ru_msgrcv = child_usage.ru_msgrcv;
-    normalized_usage.ru_nsignals = child_usage.ru_nsignals;
-    normalized_usage.ru_nvcsw = child_usage.ru_nvcsw;
-    normalized_usage.ru_nivcsw = child_usage.ru_nivcsw;
-#if defined(__APPLE__)
-    normalized_usage.ru_maxrss /= 1024;
-#endif
+    process_normalize_rusage(&normalized_usage, &child_usage);
 
     /* Child reported an exec/chdir failure? One int of errno, or EOF on exec
      * success (CLOEXEC closed the write end) or on an empty-queue failure. */
@@ -3942,6 +3960,8 @@ pty_fail:
     }
     p->handle_initialized = true;
     p->process_spawned = true;
+    int usage_status = uv_process_capture_rusage(&p->process, &p->usage);
+    CHECK(usage_status == 0 || usage_status == UV_ENOSYS);
 
     /* libuv created and owns both ends of the UV_CREATE_PIPE IPC channel and
      * closes the child end itself, so there is nothing to close here. */
@@ -4328,10 +4348,7 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
         return tjs_throw_errno_msg(ctx, UV_ENOSYS, "fork process unavailable on Windows");
 #else
         int stat;
-        pid_t result;
-        do {
-            result = waitpid(p->fork_pid, &stat, 0);
-        } while (result < 0 && errno == EINTR);
+        pid_t result = process_wait_pid(p, p->fork_pid, &stat, 0);
         if (result < 0) {
             int err = uv_translate_sys_error(errno);
             process_mark_lost(p, err);
@@ -4358,10 +4375,7 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
         ts = 0;
 #else
         int stat;
-        pid_t result;
-        do {
-            result = waitpid(p->pty_pid, &stat, 0);
-        } while (result < 0 && errno == EINTR);
+        pid_t result = process_wait_pid(p, p->pty_pid, &stat, 0);
         if (result < 0)
             return tjs_throw_errno(ctx, uv_translate_sys_error(errno));
         if (decode_wait_status(stat, &es, &ts) < 0)
@@ -4386,10 +4400,7 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
 #else
         pid_t pid = uv_process_get_pid(&p->process);
         int stat;
-        pid_t result;
-        do {
-            result = waitpid(pid, &stat, 0);
-        } while (result < 0 && errno == EINTR);
+        pid_t result = process_wait_pid(p, pid, &stat, 0);
         if (result < 0)
             return tjs_throw_errno(ctx, uv_translate_sys_error(errno));
         if (decode_wait_status(stat, &es, &ts) < 0)
@@ -4400,6 +4411,16 @@ static JSValue tjs_process_wait_sync(JSContext *ctx, JSValue this_val, int argc,
     JSValue result = make_exit_obj(ctx, es, ts);
     process_finish(p, es, ts);
     return result;
+}
+
+static JSValue tjs_process_resource_usage(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJSProcess *process = tjs_process_get(ctx, this_val);
+    if (!process) return JS_EXCEPTION;
+#ifndef _WIN32
+    if (fork_handle_is_foreign(process)) return JS_UNDEFINED;
+#endif
+    if (!process->status.exited || !process->usage.available) return JS_UNDEFINED;
+    return make_rusage_obj(ctx, &process->usage.usage);
 }
 
 /* resize(cols, rows) — PTY only */
@@ -4609,6 +4630,7 @@ static const JSCFunctionListEntry tjs_process_proto_funcs[] = {
     TJS_CFUNC_MAGIC_DEF("unref",  0, tjs_process_ref, 0),
     TJS_CFUNC_DEF("wait",         0, tjs_process_wait),
     TJS_CFUNC_DEF("waitSync",     0, tjs_process_wait_sync),
+    TJS_CFUNC_DEF("resourceUsage", 0, tjs_process_resource_usage),
     TJS_CFUNC_DEF("resize",       2, tjs_process_resize),
 };
 
