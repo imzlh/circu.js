@@ -169,6 +169,17 @@ await test('algo.bytesIndexOf - finds byte sequences', () => {
     assertEquals(algo.bytesIndexOf(data, new Uint8Array([3, 5])), -1);
     assertEquals(algo.bytesIndexOf(data, new Uint8Array([1, 2, 3]), 0), 0);
     assertEquals(algo.bytesIndexOf(data, new Uint8Array([4, 3]), 0), 5);
+    for (const length of [63, 64, 65, 66, 67, 131]) {
+        const needle = new Uint8Array(length + 2).fill(97).subarray(1, -1);
+        needle[length - 1] = 98;
+        for (const misses of [31, 32, 33, 65]) {
+            const window = new Uint8Array(length + misses + 6).fill(97).subarray(3, -3);
+            window[window.length - 1] = 98;
+            assertEquals(algo.bytesIndexOf(window, needle), misses);
+            assertEquals(algo.bytesIndexOf(window, needle, 1), misses);
+            assertEquals(algo.bytesIndexOf(window, needle, misses + 1), -1);
+        }
+    }
 });
 
 await test('algo.bytesIndexOf - finds single bytes', () => {
@@ -190,6 +201,17 @@ await test('algo.bytesLastIndexOf - finds byte sequences backward', () => {
     assertEquals(algo.bytesLastIndexOf(data, new Uint8Array([3, 5])), -1);
     assertEquals(algo.bytesLastIndexOf(data, new Uint8Array([1, 2, 3]), data.length), 0);
     assertEquals(algo.bytesLastIndexOf(data, new Uint8Array([4, 3]), data.length), 5);
+    for (const length of [63, 64, 65, 66, 67, 131]) {
+        const needle = new Uint8Array(length + 2).fill(97).subarray(1, -1);
+        needle[length - 2] = 98;
+        for (const misses of [31, 32, 33, 65]) {
+            const window = new Uint8Array(length + misses + 6).fill(97).subarray(3, -3);
+            window[length - 2] = 98;
+            assertEquals(algo.bytesLastIndexOf(window, needle), 0);
+            assertEquals(algo.bytesLastIndexOf(window, needle, misses - 1), 0);
+            assertEquals(algo.bytesLastIndexOf(window, needle, 0), 0);
+        }
+    }
 });
 
 await test('algo.bytesLastIndexOf - finds single bytes backward', () => {

@@ -1046,6 +1046,66 @@ static JSValue tjs_bytes_swap64(JSContext* ctx, JSValue this_arg, int argc, JSVa
 	return JS_DupValue(ctx, argv[0]);
 }
 
+static inline uint8_t tjs_search_byte(const uint8_t *bytes, size_t length, size_t index, bool reverse) {
+    return bytes[reverse ? length - index - 1 : index];
+}
+
+static size_t tjs_search_maximal_suffix(const uint8_t *needle, size_t length, bool reverse, bool greater, size_t *period) {
+    size_t split = 0, candidate = 0, offset = 1, span = 1;
+    while (offset < length - candidate) {
+        uint8_t left = tjs_search_byte(needle, length, split + offset - 1, reverse);
+        uint8_t right = tjs_search_byte(needle, length, candidate + offset, reverse);
+        if (left == right) {
+            if (offset == span) {
+                candidate += span;
+                offset = 1;
+            } else {
+                offset++;
+            }
+        } else if (greater ? left > right : left < right) {
+            candidate += offset;
+            offset = 1;
+            span = candidate - split + 1;
+        } else {
+            split = ++candidate;
+            offset = span = 1;
+        }
+    }
+    *period = span;
+    return split;
+}
+
+static size_t tjs_search_two_way(const uint8_t *haystack, size_t haylen, const uint8_t *needle, size_t needlelen, bool reverse) {
+    size_t first_period, second_period;
+    size_t first_split = tjs_search_maximal_suffix(needle, needlelen, reverse, false, &first_period);
+    size_t second_split = tjs_search_maximal_suffix(needle, needlelen, reverse, true, &second_period);
+    size_t split = first_split > second_split ? first_split : second_split;
+    size_t period = first_split > second_split ? first_period : second_period;
+    size_t prefix = 0;
+    while (prefix < split && tjs_search_byte(needle, needlelen, prefix, reverse) == tjs_search_byte(needle, needlelen, prefix + period, reverse)) prefix++;
+    size_t retained = 0;
+    if (prefix == split) retained = needlelen - period;
+    else period = split > needlelen - split + 1 ? split : needlelen - split + 1;
+    size_t position = 0, memory = 0, limit = haylen - needlelen;
+    for (;;) {
+        size_t cursor = split > memory ? split : memory;
+        while (cursor < needlelen && tjs_search_byte(needle, needlelen, cursor, reverse) == tjs_search_byte(haystack, haylen, position + cursor, reverse)) cursor++;
+        size_t shift;
+        if (cursor < needlelen) {
+            shift = cursor - split + 1;
+            memory = 0;
+        } else {
+            cursor = split;
+            while (cursor > memory && tjs_search_byte(needle, needlelen, cursor - 1, reverse) == tjs_search_byte(haystack, haylen, position + cursor - 1, reverse)) cursor--;
+            if (cursor <= memory) return position;
+            shift = period;
+            memory = retained;
+        }
+        if (shift > limit - position) return SIZE_MAX;
+        position += shift;
+    }
+}
+
 static JSValue tjs_bytes_index_of(JSContext* ctx, JSValue this_arg, int argc, JSValue* argv){
 	if(argc < 2 || !tjs_is_uint8_array(argv[0]) || (!tjs_is_uint8_array(argv[1]) && !JS_IsNumber(argv[1]))){
 		return JS_ThrowTypeError(ctx, "Invalid arguments. expected: (Uint8Array, Uint8Array | number, number?)");
@@ -1094,13 +1154,23 @@ static JSValue tjs_bytes_index_of(JSContext* ctx, JSValue this_arg, int argc, JS
 	const uint8_t first = needle[0];
 	const uint8_t* cursor = hay + offset;
 	const uint8_t* last = hay + haylen - needlelen;
+	size_t prefix = needlelen < 64 ? needlelen : 64;
+	unsigned attempts = 0;
 	while (cursor <= last) {
 		cursor = memchr(cursor, first, (size_t)(last - cursor + 1));
-		if (!cursor) {
-			break;
+		if (!cursor) break;
+		if (memcmp(cursor, needle, prefix) != 0) {
+			cursor++;
+			continue;
 		}
-		if (memcmp(cursor, needle, needlelen) == 0) {
+		if (prefix == needlelen || memcmp(cursor + prefix, needle + prefix, needlelen - prefix) == 0) {
 			return JS_NewInt64(ctx, (int64_t)(cursor - hay));
+		}
+		if (++attempts == 32) {
+			size_t searched = (size_t)(cursor - hay) + 1;
+			if (searched > haylen - needlelen) break;
+			size_t found = tjs_search_two_way(hay + searched, haylen - searched, needle, needlelen, false);
+			return JS_NewInt64(ctx, found == SIZE_MAX ? -1 : (int64_t)(searched + found));
 		}
 		cursor++;
 	}
@@ -1166,11 +1236,21 @@ static JSValue tjs_bytes_last_index_of(JSContext* ctx, JSValue this_arg, int arg
 
 	const uint8_t first = needle[0];
 	const uint8_t last = needle[needlelen - 1];
-	for (size_t i = start;; i--) {
-		if (hay[i] == first && hay[i + needlelen - 1] == last && memcmp(hay + i, needle, needlelen) == 0) {
-			return JS_NewInt64(ctx, (int64_t)i);
+	size_t prefix = needlelen < 64 ? needlelen : 64;
+	unsigned attempts = 0;
+	for (size_t index = start;; index--) {
+		if (hay[index] == first && hay[index + needlelen - 1] == last && memcmp(hay + index, needle, prefix) == 0) {
+			if (prefix == needlelen || memcmp(hay + index + prefix, needle + prefix, needlelen - prefix) == 0) {
+				return JS_NewInt64(ctx, (int64_t)index);
+			}
+			if (++attempts == 32) {
+				if (index == 0) break;
+				size_t remaining = index - 1;
+				size_t found = tjs_search_two_way(hay, remaining + needlelen, needle, needlelen, true);
+				return JS_NewInt64(ctx, found == SIZE_MAX ? -1 : (int64_t)(remaining - found));
+			}
 		}
-		if (i == 0) break;
+		if (index == 0) break;
 	}
 	return JS_NewInt64(ctx, -1);
 }
