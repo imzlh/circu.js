@@ -761,6 +761,9 @@ if(BUILD_TESTING)
         add_test(NAME asyncfs_fifo_interrupt_conflict_test
             COMMAND asyncfs_fifo_interrupt_test --signal-conflict)
         set_tests_properties(asyncfs_fifo_interrupt_conflict_test PROPERTIES TIMEOUT 10)
+        add_test(NAME asyncfs_fifo_interrupt_exhaustion_test
+            COMMAND asyncfs_fifo_interrupt_test --signal-exhaustion)
+        set_tests_properties(asyncfs_fifo_interrupt_exhaustion_test PROPERTIES TIMEOUT 10)
         add_test(NAME asyncfs_fifo_interrupt_sqpoll_test
             COMMAND asyncfs_fifo_interrupt_test --sqpoll)
         set_tests_properties(asyncfs_fifo_interrupt_sqpoll_test

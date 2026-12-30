@@ -66,16 +66,18 @@ enum {
 static void update_worker_signal_mask(uv_work_t* request) {
     signal_mask_state_t* state = request->data;
     state->thread_id = syscall(SYS_gettid);
+    int interrupt_signal = uv__threadpool_interrupt_signal();
+    if (interrupt_signal < 0) return;
     if (state->inspecting || state->restoring) {
         sigset_t mask;
         assert(pthread_sigmask(SIG_SETMASK, NULL, &mask) == 0);
-        assert(sigismember(&mask, uv__threadpool_interrupt_signal()) == 1);
+        assert(sigismember(&mask, interrupt_signal) == 1);
         if (state->restoring)
             assert(pthread_sigmask(SIG_SETMASK, &state->saved_mask, NULL) == 0);
     } else {
         sigset_t mask;
         assert(sigemptyset(&mask) == 0);
-        assert(sigaddset(&mask, uv__threadpool_interrupt_signal()) == 0);
+        assert(sigaddset(&mask, interrupt_signal) == 0);
         assert(pthread_sigmask(SIG_BLOCK, &mask, &state->saved_mask) == 0);
     }
 }
@@ -185,7 +187,7 @@ static int prepare_sqpoll(uv_loop_t* loop, const char* regular_path) {
 
 static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
                                       const char* regular_path, int use_sqpoll,
-                                      int writing, int path_state) {
+                                      int writing, int path_state, mode_t fifo_mode) {
     TJSRuntime* runtime = TJS_NewRuntime();
     assert(runtime != NULL);
     JSContext* context = TJS_GetMainContext(runtime);
@@ -198,7 +200,7 @@ static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
     assert(snprintf(rescue_path, sizeof(rescue_path), "%s.original", fifo) <
            (int) sizeof(rescue_path));
     assert(link(fifo, rescue_path) == 0);
-    assert(chmod(fifo, writing ? 0200 : 0400) == 0);
+    assert(chmod(fifo, fifo_mode) == 0);
     struct stat identity;
     assert(stat(fifo, &identity) == 0);
     int descriptors = fifo_descriptor_count(&identity);
@@ -310,6 +312,18 @@ static void on_reserved_signal(uv_signal_t* handle, int signum) {
     (void)signum;
 }
 
+static void occupy_signal_handler(int signum) {
+    (void)signum;
+}
+
+static void occupy_realtime_signals(void) {
+    struct sigaction action = {0};
+    action.sa_handler = occupy_signal_handler;
+    assert(sigfillset(&action.sa_mask) == 0);
+    for (int signum = SIGRTMIN; signum <= SIGRTMAX; signum++)
+        assert(sigaction(signum, &action, NULL) == 0);
+}
+
 static void before_fifo_open(uv_work_t* request) {
     preopen_state_t* state = request->data;
     if (uv__work_interrupt_requested(&request->work_req)) {
@@ -353,10 +367,12 @@ int main(int argc, char** argv) {
 #else
     int use_sqpoll = argc == 2 && strcmp(argv[1], "--sqpoll") == 0;
     int signal_conflict = argc == 2 && strcmp(argv[1], "--signal-conflict") == 0;
-    assert(argc == 1 || use_sqpoll || signal_conflict);
+    int signal_exhaustion = argc == 2 && strcmp(argv[1], "--signal-exhaustion") == 0;
+    assert(argc == 1 || use_sqpoll || signal_conflict || signal_exhaustion);
     assert(setenv("UV_THREADPOOL_SIZE", "1", 1) == 0);
     assert(setenv("UV_USE_IO_URING", use_sqpoll ? "1" : "0", 1) == 0);
     assert(uv__threadpool_interrupt_reserved() == 0);
+    if (signal_exhaustion) occupy_realtime_signals();
     uv_loop_t occupied_loop;
     uv_signal_t occupied_signal;
     const int occupied_signum = SIGRTMIN + 5;
@@ -383,6 +399,17 @@ int main(int argc, char** argv) {
     assert(uv_loop_init(&state.loop) == 0);
     if (use_sqpoll && !prepare_sqpoll(&state.loop, regular_path)) {
         result = 77;
+        goto cleanup;
+    }
+    if (signal_exhaustion) {
+        signal_mask_state_t mask_state = {0};
+        set_worker_signal_mask(&state.loop, &mask_state);
+        assert(!uv__threadpool_interrupt_reserved());
+        assert(uv__threadpool_interrupt_signal() < 0);
+        for (int writing = 0; writing <= 1; writing++) {
+            assert(check_masked_fifo_teardown(&state.loop, fifo, regular_path,
+                                              0, writing, FIFO_UNCHANGED, 0600));
+        }
         goto cleanup;
     }
     assert(uv_fs_interrupt_open(NULL) == UV_EINVAL);
@@ -537,7 +564,8 @@ int main(int argc, char** argv) {
     for (unsigned index = 0; index < ARRAY_SIZE(path_states); index++) {
         for (int writing = 0; writing <= 1; writing++) {
             if (!check_masked_fifo_teardown(&state.loop, fifo, regular_path,
-                                             use_sqpoll, writing, path_states[index])) {
+                                             use_sqpoll, writing, path_states[index],
+                                             writing ? 0200 : 0400)) {
                 result = 77;
                 goto cleanup;
             }
