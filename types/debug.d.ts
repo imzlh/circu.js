@@ -59,7 +59,9 @@ declare namespace CModuleDebug {
 		func: string | undefined,
 		line: number,
 		column: number,
-		thrown?: unknown,
+		thrown: unknown,
+		contextId: number,
+		stackDepth: number,
 	) => number | void;
 
 	type DebugChannelPointer = ArrayBuffer;
@@ -72,8 +74,15 @@ declare namespace CModuleDebug {
 	export function clearBreakpoints(): void;
 
 	export function getStackDepth(): number;
+	export function getContextId(globalObject?: object): number;
+	export function getContextIds(): number[];
+	export function drainScripts(): {
+		scripts: Array<{ contextId: number; file: string; source: string; isModule: boolean }>;
+		overflowed: boolean;
+	};
+	export function getGlobalLexVar(contextId: number): object;
 
-	/** Stack frame info for `level` (0 = top). Throws TypeError if the frame is not JS. */
+	/** Stack frame info for `level` (0 = top), or null for native or detached frames. */
 	export function getFrameInfo(level: number): {
 		line: number;
 		column: number;
@@ -81,7 +90,10 @@ declare namespace CModuleDebug {
 		func: Function;
 		/** Source path / URL of the frame's function. */
 		file: string;
-	};
+		/** Native JSContext identity within the current runtime. */
+		contextId: number;
+		globalObject: object;
+	} | null;
 
 	export function getLocalVariables(level: number): Array<{
 		name: string;
@@ -94,6 +106,7 @@ declare namespace CModuleDebug {
 
 	export function setVariable(level: number, name: string, value: unknown, scopeNumber?: number): void;
 	export function evalInFrame(level: number, expr: string): unknown;
+	export function evalInContext(contextId: number, expression: string, filename?: string): unknown;
 
 	export function setExceptionBreakpoint(mode: boolean | number): void;
 	/** Must be called from within an onBreak callback. */

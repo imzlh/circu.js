@@ -1196,6 +1196,7 @@ static JSValue js_sandbox_ctor(JSContext *ctx, JSValueConst new_target, int argc
     /* Create the Sandbox JS object */
     JSValue obj = JS_NewObjectClass(ctx, js_sandbox_class_id);
     if (JS_IsException(obj)) {
+        JS_InvalidateDebugContext(app->ctx);
         JS_FreeContext(app->ctx);
         list_del(&app->link);
         tjs__free(app);
@@ -1205,6 +1206,7 @@ static JSValue js_sandbox_ctor(JSContext *ctx, JSValueConst new_target, int argc
     TJSSandbox *sb = tjs__mallocz(sizeof(*sb));
     if (!sb) {
         JS_FreeValue(ctx, obj);
+        JS_InvalidateDebugContext(app->ctx);
         JS_FreeContext(app->ctx);
         list_del(&app->link);
         tjs__free(app);
@@ -1232,6 +1234,7 @@ static void js_sandbox_finalizer(JSRuntime *rt, JSValueConst val) {
          * native callbacks may still retain this raw context pointer. */
         app->context_invalid = true;
         if (!sb->trt->freeing) {
+            JS_InvalidateDebugContext(app->ctx);
             /* Native callbacks retain raw context pointers. Keep the context
              * until runtime shutdown has stopped and drained their sources. */
             tjs__evbus_cleanup(app);

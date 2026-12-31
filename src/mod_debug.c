@@ -33,6 +33,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -300,6 +301,10 @@ static void normalize_debug_path_inplace(char *path) {
 #endif
 
 static bool debug_path_eq(JSContext *ctx, JSAtom a, JSAtom b) {
+    if (a == b) return true;
+#ifndef _WIN32
+    return false;
+#else
     const char *sa = JS_AtomToCString(ctx, a);
     const char *sb = JS_AtomToCString(ctx, b);
     if (!sa || !sb) {
@@ -308,7 +313,6 @@ static bool debug_path_eq(JSContext *ctx, JSAtom a, JSAtom b) {
         return false;
     }
     bool eq = strcmp(sa, sb) == 0;
-#ifdef _WIN32
     if (!eq) {
         char *la = strdup(sa);
         char *lb = strdup(sb);
@@ -320,10 +324,10 @@ static bool debug_path_eq(JSContext *ctx, JSAtom a, JSAtom b) {
         free(la);
         free(lb);
     }
-#endif
     JS_FreeCString(ctx, sa);
     JS_FreeCString(ctx, sb);
     return eq;
+#endif
 }
 
 static bool debug_breakpoint_matches(JSContext *ctx, const TJSBreakpoint *bp, JSAtom filename, int line, int col) {
@@ -444,9 +448,6 @@ enum {
     TJS_DEBUG_INTERRUPT  = 4,
 };
 
-/* Debugger-driven eval runs JS with hook installed: no recursive onBreak. */
-static thread_local bool tjs__in_debug_break = false;
-
 static inline int tjs__debug_current_pause_depth(TJSRuntime *trt, JSContext *ctx) {
     if (trt->debug.pause_depth > 0) return trt->debug.pause_depth;
     return JS_GetStackDepth(ctx);
@@ -465,11 +466,42 @@ static int tjs__debug_exception_mode_from_arg(JSContext *ctx, JSValueConst val, 
     return 0;
 }
 
+static int tjs__debug_on_break(JSContext *ctx, TJSRuntime *trt, int reason, JSAtom filename,
+                               JSAtom funcname, int line, int col, JSValueConst thrown) {
+    JSValue file = filename == JS_ATOM_NULL ? JS_UNDEFINED : JS_AtomToString(ctx, filename);
+    if (JS_IsException(file)) return -1;
+    JSValue func = funcname == JS_ATOM_NULL ? JS_UNDEFINED : JS_AtomToString(ctx, funcname);
+    if (JS_IsException(func)) {
+        JS_FreeValue(ctx, file);
+        return -1;
+    }
+    trt->debug.pause_depth = JS_GetStackDepth(ctx);
+    JSValue argv[] = {
+        JS_NewInt32(ctx, reason), file, func, JS_NewInt32(ctx, line), JS_NewInt32(ctx, col),
+        JS_DupValue(ctx, thrown), JS_NewInt64(ctx, JS_GetContextID(ctx)),
+        JS_NewInt32(ctx, trt->debug.pause_depth),
+    };
+    trt->debug.step_mode = 0;
+    DebugControlBlock *channel = trt->debug.channel;
+    if (channel) atomic_store(&channel->state, DCB_STATE_PAUSED);
+    JSValue on_break = JS_DupValue(ctx, trt->debug.onBreak);
+    JSValue ret = JS_Call(ctx, on_break, JS_UNDEFINED, countof(argv), argv);
+    JS_FreeValue(ctx, on_break);
+    channel = trt->debug.channel;
+    if (channel) atomic_store(&channel->state, DCB_STATE_RUNNING);
+    trt->debug.pause_depth = 0;
+    for (size_t index = 0; index < countof(argv); index++) JS_FreeValue(ctx, argv[index]);
+    int result = 0;
+    if (JS_IsException(ret)) result = -1;
+    else if (JS_IsNumber(ret)) JS_ToInt32(ctx, &result, ret);
+    JS_FreeValue(ctx, ret);
+    return result;
+}
+
 static int tjs__debug_trace_cb(JSContext *ctx, JSAtom filename, JSAtom funcname,
                                 int line, int col, int flags, void *opaque) {
-    TJSRuntime *trt = TJS_GetRuntime(ctx);
-    if (!trt->debug.active) return 0;
-    if (tjs__in_debug_break) return 0;
+    TJSRuntime *trt = opaque;
+    if (trt->freeing || !trt->debug.active) return 0;
 
     uint32_t step_mode_at_entry = trt->debug.step_mode;
 
@@ -507,13 +539,13 @@ static int tjs__debug_trace_cb(JSContext *ctx, JSAtom filename, JSAtom funcname,
                 if (depth <= trt->debug.step_depth) {
                     trt->debug.step_mode = 0;
                     should_break = true;
-                } else return 0;
+                }
                 break;
             case 3:
                 if (depth < trt->debug.step_depth) {
                     trt->debug.step_mode = 0;
                     should_break = true;
-                } else return 0;
+                }
                 break;
         }
     }
@@ -532,7 +564,6 @@ static int tjs__debug_trace_cb(JSContext *ctx, JSAtom filename, JSAtom funcname,
     if (DC_LIKELY(!should_break)) return 0;
 
 do_break:;
-    trt->debug.pause_depth = JS_GetStackDepth(ctx);
     int reason;
     if (interrupted)
         reason = TJS_DEBUG_INTERRUPT;
@@ -542,46 +573,13 @@ do_break:;
         reason = (flags & JS_DEBUG_TRACE_DEBUGGER_STMT)
                  ? TJS_DEBUG_DEBUGGER : TJS_DEBUG_BREAKPOINT;
 
-    JSValue argv[6] = {
-        JS_NewInt32(ctx, reason),
-        JS_AtomToString(ctx, filename),
-        JS_AtomToString(ctx, funcname),
-        JS_NewInt32(ctx, line),
-        JS_NewInt32(ctx, col),
-        JS_UNDEFINED,
-    };
-    bool prev_in_break = tjs__in_debug_break;
-    tjs__in_debug_break = true;
-    if (cb) atomic_store(&cb->state, DCB_STATE_PAUSED);
-    /* onBreak may stop/free cb and channel: hold cb; re-read weak ptr after. */
-    JSValue on_break = JS_DupValue(ctx, trt->debug.onBreak);
-    JSValue ret = JS_Call(ctx, on_break, JS_UNDEFINED, 6, argv);
-    JS_FreeValue(ctx, on_break);
-    cb = trt->debug.channel;
-    if (cb) atomic_store(&cb->state, DCB_STATE_RUNNING);
-    tjs__in_debug_break = prev_in_break;
-    for (int i = 0; i < 6; i++) JS_FreeValue(ctx, argv[i]);
-
-    int result = 0;
-    if (JS_IsException(ret)) {
-        result = -1;
-#ifdef DEBUG
-        TJS_DumpException(ctx);
-#endif
-    } else if (JS_IsNumber(ret)) {
-        JS_ToInt32(ctx, &result, ret);
-    }
-
-    JS_FreeValue(ctx, ret);
-    return result;
+    return tjs__debug_on_break(ctx, trt, reason, filename, funcname, line, col, JS_UNDEFINED);
 }
 
 static int tjs__debug_throw_cb(JSContext *ctx, JSValueConst exception, int throw_state, void *opaque) {
-    (void)opaque;
-    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    TJSRuntime *trt = opaque;
     int mode = trt->debug.exception_break_mode;
-    if (!trt->debug.active || mode == TJS_DEBUG_EXCEPTION_NONE) return 0;
-    if (tjs__in_debug_break) return 0;
+    if (trt->freeing || !trt->debug.active || mode == TJS_DEBUG_EXCEPTION_NONE) return 0;
 
     bool should_break = false;
     switch (mode) {
@@ -597,60 +595,127 @@ static int tjs__debug_throw_cb(JSContext *ctx, JSValueConst exception, int throw
     }
     if (!should_break) return 0;
 
-    JSValue saved_exception = JS_UNINITIALIZED;
-    if (JS_HasException(ctx))
-        saved_exception = JS_GetException(ctx);
-
-    JSValue filename = JS_UNDEFINED;
-    JSValue funcname = JS_UNDEFINED;
-    int line = 0;
-    int col = 0;
     JSFrameInfo frame = JS_GetStackFrame(ctx, 0);
-    if (frame.line_num != -1) {
-        line = frame.line_num;
-        col = frame.col_num;
-        if (frame.func_path != JS_ATOM_NULL) {
-            filename = JS_AtomToString(ctx, frame.func_path);
-            if (JS_IsException(filename)) {
-                JS_FreeValue(ctx, JS_GetException(ctx));
-                filename = JS_UNDEFINED;
-            }
-        }
-        JS_FreeValue(ctx, frame.func);
-    } else {
-        JS_FreeValue(ctx, frame.func);
-    }
-
-    JSValue argv[6] = {
-        JS_NewInt32(ctx, TJS_DEBUG_EXCEPTION),
-        filename,
-        funcname,
-        JS_NewInt32(ctx, line),
-        JS_NewInt32(ctx, col),
-        JS_DupValue(ctx, exception),
-    };
-    bool prev_in_break = tjs__in_debug_break;
-    tjs__in_debug_break = true;
-    DebugControlBlock *cb = trt->debug.channel;
-    if (cb) atomic_store(&cb->state, DCB_STATE_PAUSED);
-    JSValue on_break = JS_DupValue(ctx, trt->debug.onBreak);
-    JSValue ret = JS_Call(ctx, on_break, JS_UNDEFINED, 6, argv);
-    JS_FreeValue(ctx, on_break);
-    cb = trt->debug.channel;
-    if (cb) atomic_store(&cb->state, DCB_STATE_RUNNING);
-    if (JS_IsException(ret)) {
-        JSValue cb_exception = JS_GetException(ctx);
-        JS_FreeValue(ctx, cb_exception);
-    }
-    for (int i = 0; i < 6; i++) JS_FreeValue(ctx, argv[i]);
-    JS_FreeValue(ctx, ret);
-    if (!JS_IsUninitialized(saved_exception))
-        JS_Throw(ctx, saved_exception);
-    tjs__in_debug_break = prev_in_break;
+    tjs__debug_on_break(ctx, trt, TJS_DEBUG_EXCEPTION, frame.func_path, JS_ATOM_NULL,
+                        frame.line_num < 0 ? 0 : frame.line_num, frame.col_num, exception);
+    JS_FreeValue(ctx, frame.func);
     return 0;
 }
 
 /* ---- JS bindings: existing debug primitives ------------------------------ */
+
+typedef struct TJSDebugScript {
+    struct TJSDebugScript *next;
+    uint64_t context_id;
+    size_t name_len;
+    size_t length;
+    bool module;
+    char data[];
+} TJSDebugScript;
+
+static void debug_remove_script(TJSRuntime *trt, TJSDebugScript **link) {
+    TJSDebugScript *script = *link;
+    *link = script->next;
+    trt->debug.script_bytes -= script->name_len + script->length;
+    trt->debug.script_count--;
+    tjs__free(script);
+}
+
+static void debug_script_compiled(JSContext *ctx, const char *filename, const char *source,
+                                  size_t length, int flags, void *opaque) {
+    TJSRuntime *trt = opaque;
+    if (ctx == trt->main_ctx || !filename || !source || trt->freeing || !trt->debug.channel ||
+        !strcmp(filename, "<devtools>") || !strcmp(filename, "<inspector>")) return;
+    const size_t budget = 8 * 1024 * 1024;
+    size_t name_len = strlen(filename);
+    uint64_t context_id = JS_GetContextID(ctx);
+    for (TJSDebugScript **link = &trt->debug.scripts; *link;) {
+        TJSDebugScript *script = *link;
+        if (script->context_id == context_id && script->name_len == name_len &&
+            !memcmp(script->data, filename, name_len)) {
+            debug_remove_script(trt, link);
+        } else {
+            link = &script->next;
+        }
+    }
+    if (name_len > 65536 || length > budget || name_len > budget - length) {
+        trt->debug.script_overflowed = true;
+        return;
+    }
+    TJSDebugScript *script = tjs__malloc(sizeof(*script) + name_len + 1 + length);
+    if (!script) {
+        trt->debug.script_overflowed = true;
+        return;
+    }
+    while (trt->debug.script_count >= 256 || trt->debug.script_bytes + name_len + length > budget) {
+        TJSDebugScript **oldest = &trt->debug.scripts;
+        while ((*oldest)->next) oldest = &(*oldest)->next;
+        debug_remove_script(trt, oldest);
+        trt->debug.script_overflowed = true;
+    }
+    script->context_id = context_id;
+    script->name_len = name_len;
+    script->length = length;
+    script->module = (flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE;
+    memcpy(script->data, filename, name_len + 1);
+    memcpy(script->data + name_len + 1, source, length);
+    script->next = trt->debug.scripts;
+    trt->debug.scripts = script;
+    trt->debug.script_count++;
+    trt->debug.script_bytes += name_len + length;
+}
+
+void tjs__debug_clear_scripts(TJSRuntime *trt) {
+    while (trt->debug.scripts) {
+        TJSDebugScript *script = trt->debug.scripts;
+        trt->debug.scripts = script->next;
+        tjs__free(script);
+    }
+    trt->debug.script_bytes = 0;
+    trt->debug.script_count = 0;
+    trt->debug.script_overflowed = false;
+}
+
+static JSValue tjs_debug_drain_scripts(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.drainScripts"), (void)0);
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
+    JSValue result = JS_NewObject(ctx);
+    if (JS_IsException(result)) return result;
+    JSValue array = JS_NewArray(ctx);
+    if (JS_IsException(array)) {
+        JS_FreeValue(ctx, result);
+        return array;
+    }
+    unsigned index = trt->debug.script_count;
+    for (TJSDebugScript *script = trt->debug.scripts; script; script = script->next) {
+        JSValue item = JS_NewObject(ctx);
+        if (JS_IsException(item)) goto fail;
+        JSValue name = JS_NewStringLen(ctx, script->data, script->name_len);
+        if (JS_IsException(name) || JS_DefinePropertyValueStr(ctx, item, "file", name, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, item);
+            goto fail;
+        }
+        JSValue source = JS_NewStringLen(ctx, script->data + script->name_len + 1, script->length);
+        if (JS_IsException(source) || JS_DefinePropertyValueStr(ctx, item, "source", source, JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, item, "contextId", JS_NewInt64(ctx, script->context_id), JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, item, "isModule", JS_NewBool(ctx, script->module), JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, item);
+            goto fail;
+        }
+        if (JS_DefinePropertyValueUint32(ctx, array, --index, item, JS_PROP_C_W_E) < 0) goto fail;
+    }
+    if (JS_DefinePropertyValueStr(ctx, result, "overflowed", JS_NewBool(ctx, trt->debug.script_overflowed), JS_PROP_C_W_E) < 0) goto fail;
+    if (JS_DefinePropertyValueStr(ctx, result, "scripts", JS_DupValue(ctx, array), JS_PROP_C_W_E) < 0) goto fail;
+    JS_FreeValue(ctx, array);
+    tjs__debug_clear_scripts(trt);
+    return result;
+fail:
+    JS_FreeValue(ctx, array);
+    JS_FreeValue(ctx, result);
+    tjs__debug_clear_scripts(trt);
+    return JS_EXCEPTION;
+}
 
 static JSValue tjs_debug_start(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc == 0 || !JS_IsFunction(ctx, argv[0]))
@@ -660,9 +725,12 @@ static JSValue tjs_debug_start(JSContext *ctx, JSValue this_val, int argc, JSVal
     if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
     JS_FreeValue(ctx, trt->debug.onBreak);
     trt->debug.onBreak = JS_DupValue(ctx, argv[0]);
+    if (!trt->debug.active) trt->debug.breakpoints_active = true;
+    trt->debug.context_revision = JS_GetContextRevision(trt->rt);
     trt->debug.active  = true;
-    JS_SetDebugTraceHandler(ctx, tjs__debug_trace_cb, NULL);
-    JS_SetDebugThrowHook(ctx, tjs__debug_throw_cb, NULL);
+    JS_SetRuntimeDebugScriptHook(trt->rt, trt->debug.channel ? debug_script_compiled : NULL, trt);
+    JS_SetRuntimeDebugTraceHandler(trt->rt, tjs__debug_trace_cb, trt);
+    JS_SetRuntimeDebugThrowHook(trt->rt, tjs__debug_throw_cb, trt);
     return JS_UNDEFINED;
 }
 
@@ -670,12 +738,12 @@ static JSValue tjs_debug_stop(JSContext *ctx, JSValue this_val, int argc, JSValu
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.stop"), (void)0);
     TJSRuntime *trt = TJS_GetRuntime(ctx);
     if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
-    JS_SetDebugTraceHandler(ctx, NULL, NULL);
-    JS_SetDebugThrowHook(ctx, NULL, NULL);
+    JS_SetRuntimeDebugTraceHandler(trt->rt, NULL, NULL);
+    JS_SetRuntimeDebugThrowHook(trt->rt, NULL, NULL);
+    JS_SetRuntimeDebugScriptHook(trt->rt, NULL, NULL);
+    tjs__debug_clear_scripts(trt);
     JS_FreeValue(ctx, trt->debug.onBreak);
     trt->debug.onBreak = JS_UNDEFINED;
-    JS_FreeValue(ctx, trt->debug.onException);
-    trt->debug.onException = JS_UNDEFINED;
     trt->debug.active = false;
     trt->debug.exception_break_mode = TJS_DEBUG_EXCEPTION_NONE;
     trt->debug.step_mode = 0;
@@ -778,73 +846,168 @@ static JSValue tjs_debug_get_stack_depth(JSContext *ctx, JSValue this_val, int a
     return JS_NewInt32(ctx, JS_GetStackDepth(ctx));
 }
 
+static JSValue tjs_debug_get_context_id(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.getContextId"), (void)0);
+    uint64_t context_id = argc && !JS_IsUndefined(argv[0])
+        ? JS_GetGlobalObjectContextID(JS_GetRuntime(ctx), argv[0]) : JS_GetContextID(ctx);
+    if (!context_id) return JS_ThrowTypeError(ctx, "expected a live context global object");
+    return JS_NewInt64(ctx, context_id);
+}
+
+static JSValue tjs_debug_get_context_ids(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.getContextIds"), (void)0);
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
+    JSValue arr = JS_NewArray(ctx);
+    if (JS_IsException(arr)) return arr;
+    size_t capacity = JS_GetContextIDs(trt->rt, NULL, 0);
+    if (!capacity) return arr;
+    if (capacity > UINT32_MAX || capacity > SIZE_MAX / sizeof(uint64_t)) {
+        JS_FreeValue(ctx, arr);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    uint64_t *ids = js_malloc(ctx, capacity * sizeof(*ids));
+    if (!ids) {
+        JS_FreeValue(ctx, arr);
+        return JS_EXCEPTION;
+    }
+    size_t count = JS_GetContextIDs(trt->rt, ids, capacity);
+    for (size_t index = 0; index < count && index < capacity; index++) {
+        if (JS_DefinePropertyValueUint32(ctx, arr, (uint32_t)index,
+                                         JS_NewInt64(ctx, ids[index]), JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, arr);
+            js_free(ctx, ids);
+            return JS_EXCEPTION;
+        }
+    }
+    js_free(ctx, ids);
+    return arr;
+}
+
+static int debug_frame_level(JSContext *ctx, JSValueConst value) {
+    int32_t level;
+    if (!JS_IsNumber(value) || JS_ToInt32(ctx, &level, value) < 0 || level < 0 ||
+        !JS_IsStrictEqual(ctx, value, JS_NewInt32(ctx, level))) {
+        JS_ThrowRangeError(ctx, "invalid stack frame level");
+        return -1;
+    }
+    return level;
+}
+
+static JSContext *debug_frame_context(JSContext *ctx, int level) {
+    JSContext *target = JS_GetStackFrameContext(ctx, level);
+    if (!JS_GetContextID(target)) {
+        JS_ThrowTypeError(ctx, "stack frame at level %i is not a live JS function", level);
+        return NULL;
+    }
+    return target;
+}
+
 static JSValue tjs_debug_get_frame_info(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
-    int level;
-    if (argc == 0 || -1 == JS_ToInt32(ctx, &level, argv[0]))
-        return JS_ThrowTypeError(ctx, "getFrameInfo requires (level: number)");
+    if (argc == 0) return JS_ThrowTypeError(ctx, "getFrameInfo requires (level: number)");
+    int level = debug_frame_level(ctx, argv[0]);
+    if (level < 0) return JS_EXCEPTION;
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.getFrameInfo"), (void)0);
+    JSContext *frame_ctx = JS_GetStackFrameContext(ctx, level);
+    if (!JS_GetContextID(frame_ctx)) return JS_NULL;
     JSFrameInfo frame = JS_GetStackFrame(ctx, level);
     if (frame.line_num == -1) {
         JS_FreeValue(ctx, frame.func);
-        return JS_ThrowTypeError(ctx, "stack frame at level %i is not a JS function", level);
+        return JS_NULL;
     }
     JSValue info = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, info, "line",   JS_NewInt32(ctx, frame.line_num));
-    JS_SetPropertyStr(ctx, info, "column", JS_NewInt32(ctx, frame.col_num));
-    JS_SetPropertyStr(ctx, info, "func",   frame.func);
-    JS_SetPropertyStr(ctx, info, "file",   JS_AtomToString(ctx, frame.func_path));
+    if (JS_IsException(info)) {
+        JS_FreeValue(ctx, frame.func);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, info, "func", frame.func, JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, info, "line", JS_NewInt32(ctx, frame.line_num), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, info, "column", JS_NewInt32(ctx, frame.col_num), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, info, "contextId", JS_NewInt64(ctx, JS_GetContextID(frame_ctx)), JS_PROP_C_W_E) < 0 ||
+        JS_DefinePropertyValueStr(ctx, info, "globalObject", JS_GetGlobalObject(frame_ctx), JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, info);
+        return JS_EXCEPTION;
+    }
+    JSValue file = frame.func_path == JS_ATOM_NULL ? JS_NewString(ctx, "") : JS_AtomToString(ctx, frame.func_path);
+    if (JS_IsException(file) || JS_DefinePropertyValueStr(ctx, info, "file", file, JS_PROP_C_W_E) < 0) {
+        JS_FreeValue(ctx, info);
+        return JS_EXCEPTION;
+    }
     return info;
 }
 
 static JSValue tjs_debug_get_local_variables(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc == 0) return JS_ThrowTypeError(ctx, "getLocalVariables requires (level: number)");
-    int32_t level;
-    if (JS_ToInt32(ctx, &level, argv[0])) return JS_EXCEPTION;
+    int level = debug_frame_level(ctx, argv[0]);
+    if (level < 0) return JS_EXCEPTION;
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.getLocalVariables"), (void)0);
+    JSContext *frame_ctx = JS_GetStackFrameContext(ctx, level);
+    if (!JS_GetContextID(frame_ctx)) return JS_NewArray(ctx);
     JSDebugLocalVar *vars = NULL;
     int count = 0;
-    int rc = JS_GetLocalVariablesAtLevel(ctx, level, &vars, &count);
+    int rc = JS_GetLocalVariablesAtLevel(frame_ctx, level, &vars, &count);
     if (rc != 0) return JS_EXCEPTION;
     JSValue arr = JS_NewArray(ctx);
-    for (int i = 0; i < count; i++) {
+    if (JS_IsException(arr)) goto fail;
+    for (int index = 0; index < count; index++) {
+        const JSDebugLocalVar *local = &vars[index];
         JSValue obj = JS_NewObject(ctx);
-        JS_DefinePropertyValue(ctx, obj, JS_ATOM_name,    JS_NewString(ctx, vars[i].name), JS_PROP_C_W_E);
-        JS_DefinePropertyValue(ctx, obj, JS_ATOM_value,   JS_DupValue(ctx, vars[i].value), JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, obj, "isArg",           JS_NewBool(ctx, vars[i].is_arg),          JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, obj, "isClosure",       JS_NewBool(ctx, vars[i].is_closure),      JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, obj, "isUninitialized", JS_NewBool(ctx, vars[i].is_uninitialized), JS_PROP_C_W_E);
-        JS_DefinePropertyValueStr(ctx, obj, "scopeLevel", JS_NewInt32(ctx, vars[i].scope_level), JS_PROP_C_W_E);
-        JS_SetPropertyUint32(ctx, arr, i, obj);
+        if (JS_IsException(obj)) goto fail;
+        JSValue name = JS_NewString(ctx, local->name);
+        if (JS_IsException(name) ||
+            JS_DefinePropertyValue(ctx, obj, JS_ATOM_name, name, JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValue(ctx, obj, JS_ATOM_value, JS_DupValue(ctx, local->value), JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, obj, "isArg", JS_NewBool(ctx, local->is_arg), JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, obj, "isClosure", JS_NewBool(ctx, local->is_closure), JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, obj, "isUninitialized", JS_NewBool(ctx, local->is_uninitialized), JS_PROP_C_W_E) < 0 ||
+            JS_DefinePropertyValueStr(ctx, obj, "scopeLevel", JS_NewInt32(ctx, local->scope_level), JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, obj);
+            goto fail;
+        }
+        if (JS_DefinePropertyValueUint32(ctx, arr, index, obj, JS_PROP_C_W_E) < 0) goto fail;
     }
-    if (vars) JS_FreeLocalVariables(ctx, vars, count);
+    JS_FreeLocalVariables(frame_ctx, vars, count);
     return arr;
+fail:
+    JS_FreeValue(ctx, arr);
+    JS_FreeLocalVariables(frame_ctx, vars, count);
+    return JS_EXCEPTION;
 }
 
 static JSValue tjs_debug_set_variable(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc < 3) return JS_ThrowTypeError(ctx, "setVariable requires (level, name, value[, scopeNumber])");
-    int32_t level;
-    if (JS_ToInt32(ctx, &level, argv[0])) return JS_EXCEPTION;
+    int level = debug_frame_level(ctx, argv[0]);
+    if (level < 0) return JS_EXCEPTION;
     if (!JS_IsString(argv[1])) return JS_ThrowTypeError(ctx, "name must be a string");
-    const char *name = JS_ToCString(ctx, argv[1]);
-    if (!name) return JS_EXCEPTION;
     int32_t scopeNumber = -1;
-    if (argc >= 4) {
-        if (JS_ToInt32(ctx, &scopeNumber, argv[3])) {
-            JS_FreeCString(ctx, name);
-            return JS_EXCEPTION;
-        }
+    if (argc >= 4 && !JS_IsUndefined(argv[3])) {
+        if (!JS_IsNumber(argv[3]) || JS_ToInt32(ctx, &scopeNumber, argv[3]) < 0 ||
+            scopeNumber < -1 || scopeNumber > 2 || !JS_IsStrictEqual(ctx, argv[3], JS_NewInt32(ctx, scopeNumber)))
+            return JS_ThrowRangeError(ctx, "invalid scope number");
+    }
+    size_t name_len;
+    const char *name = JS_ToCStringLen(ctx, &name_len, argv[1]);
+    if (!name) return JS_EXCEPTION;
+    if (memchr(name, 0, name_len)) {
+        JS_FreeCString(ctx, name);
+        return JS_ThrowTypeError(ctx, "invalid variable name");
     }
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_WRITE, TJS_CAP_FLAG_REPLACEABLE, "debug.setVariable"), JS_FreeCString(ctx, name));
+    JSContext *frame_ctx = debug_frame_context(ctx, level);
+    if (!frame_ctx) {
+        JS_FreeCString(ctx, name);
+        return JS_EXCEPTION;
+    }
     if (scopeNumber == 2) {
         /* CDP global scope — set property on the global object. */
-        JSValue global = JS_GetGlobalObject(ctx);
-        int ret = JS_SetPropertyStr(ctx, global, name, JS_DupValue(ctx, argv[2]));
-        JS_FreeValue(ctx, global);
+        JSValue global = JS_GetGlobalObject(frame_ctx);
+        int ret = JS_SetPropertyStr(frame_ctx, global, name, JS_DupValue(ctx, argv[2]));
+        JS_FreeValue(frame_ctx, global);
         JS_FreeCString(ctx, name);
         if (ret < 0) return JS_EXCEPTION;
         return JS_UNDEFINED;
     }
-    int ret = JS_SetVariableAtLevel(ctx, level, name, JS_DupValue(ctx, argv[2]), scopeNumber);
+    int ret = JS_SetVariableAtLevel(frame_ctx, level, name, JS_DupValue(ctx, argv[2]), scopeNumber);
     JS_FreeCString(ctx, name);
     if (ret < 0) {
         if (ret == -1) return JS_ThrowTypeError(ctx, "variable not found");
@@ -856,15 +1019,69 @@ static JSValue tjs_debug_set_variable(JSContext *ctx, JSValue this_val, int argc
 
 static JSValue tjs_debug_eval_in_frame(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (argc < 2) return JS_ThrowTypeError(ctx, "evalInFrame requires (level, expr)");
-    int32_t level;
-    if (JS_ToInt32(ctx, &level, argv[0])) return JS_EXCEPTION;
+    int level = debug_frame_level(ctx, argv[0]);
+    if (level < 0) return JS_EXCEPTION;
     size_t len;
     const char *expr = JS_ToCStringLen(ctx, &len, argv[1]);
     if (!expr) return JS_EXCEPTION;
     TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.evalInFrame"), JS_FreeCString(ctx, expr));
-    JSValue ret = JS_EvalInStackFrame(ctx, level, expr, len, "<eval>");
+    JSContext *frame_ctx = debug_frame_context(ctx, level);
+    JSValue ret = frame_ctx ? JS_EvalInStackFrame(frame_ctx, level, expr, len, "<eval>") : JS_EXCEPTION;
     JS_FreeCString(ctx, expr);
     return ret;
+}
+
+static JSContext *debug_lookup_context(JSContext *ctx, JSValueConst value) {
+    uint64_t context_id;
+    if (!JS_IsNumber(value)) {
+        JS_ThrowTypeError(ctx, "contextId must be a number");
+        return NULL;
+    }
+    if (JS_ToIndex(ctx, &context_id, value)) return NULL;
+    if (!context_id || !JS_IsStrictEqual(ctx, value, JS_NewInt64(ctx, context_id))) {
+        JS_ThrowRangeError(ctx, "contextId must be a positive safe integer");
+        return NULL;
+    }
+    JSContext *target = JS_GetContextByID(JS_GetRuntime(ctx), context_id);
+    if (!target) JS_ThrowTypeError(ctx, "unknown native context: %" PRIu64, context_id);
+    return target;
+}
+
+static JSValue tjs_debug_get_global_lex_var(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (!argc) return JS_ThrowTypeError(ctx, "getGlobalLexVar requires a contextId");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_READ, TJS_CAP_FLAG_REPLACEABLE, "debug.getGlobalLexVar"), (void)0);
+    JSContext *target = debug_lookup_context(ctx, argv[0]);
+    return target ? JS_GetGlobalLexicalVariables(target) : JS_EXCEPTION;
+}
+
+static JSValue tjs_debug_eval_in_context(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "evalInContext requires (contextId, expression[, filename])");
+    if (!JS_IsString(argv[1])) return JS_ThrowTypeError(ctx, "expression must be a string");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.evalInContext"), (void)0);
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
+
+    size_t expression_len;
+    const char *expression = JS_ToCStringLen(ctx, &expression_len, argv[1]);
+    if (!expression) return JS_EXCEPTION;
+    const char *filename = "<inspector>";
+    if (argc >= 3 && JS_IsString(argv[2])) {
+        filename = JS_ToCString(ctx, argv[2]);
+        if (!filename) {
+            JS_FreeCString(ctx, expression);
+            return JS_EXCEPTION;
+        }
+    }
+    JSContext *target = debug_lookup_context(ctx, argv[0]);
+    JSValue result = JS_EXCEPTION;
+    if (target) {
+        JS_DupContext(target);
+        result = JS_Eval(target, expression, expression_len, filename, JS_EVAL_TYPE_GLOBAL);
+        JS_FreeContext(target);
+    }
+    if (argc >= 3 && JS_IsString(argv[2])) JS_FreeCString(ctx, filename);
+    JS_FreeCString(ctx, expression);
+    return result;
 }
 
 static JSValue tjs_debug_set_exception_breakpoint(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -1425,10 +1642,15 @@ static const JSCFunctionListEntry tjs_debug_funcs[] = {
     TJS_CFUNC_DEF("removeBreakpoint",       2, tjs_debug_remove_breakpoint),
     TJS_CFUNC_DEF("clearBreakpoints",       0, tjs_debug_clear_breakpoints),
     TJS_CFUNC_DEF("getStackDepth",          0, tjs_debug_get_stack_depth),
+    TJS_CFUNC_DEF("getContextId",           1, tjs_debug_get_context_id),
+    TJS_CFUNC_DEF("getContextIds",          0, tjs_debug_get_context_ids),
+    TJS_CFUNC_DEF("drainScripts",           0, tjs_debug_drain_scripts),
+    TJS_CFUNC_DEF("getGlobalLexVar",        1, tjs_debug_get_global_lex_var),
     TJS_CFUNC_DEF("getFrameInfo",           1, tjs_debug_get_frame_info),
     TJS_CFUNC_DEF("getLocalVariables",      1, tjs_debug_get_local_variables),
-    TJS_CFUNC_DEF("setVariable",            3, tjs_debug_set_variable),
+    TJS_CFUNC_DEF("setVariable",            4, tjs_debug_set_variable),
     TJS_CFUNC_DEF("evalInFrame",            2, tjs_debug_eval_in_frame),
+    TJS_CFUNC_DEF("evalInContext",          3, tjs_debug_eval_in_context),
     TJS_CFUNC_DEF("setExceptionBreakpoint", 1, tjs_debug_set_exception_breakpoint),
     TJS_CFUNC_DEF("step",                   1, tjs_debug_set_step_mode),
     TJS_CFUNC_DEF("createDebugChannel",     0, tjs_debug_create_channel),
@@ -1487,6 +1709,10 @@ void tjs__mod_debug_init(JSContext *ctx, JSValue ns) {
 }
 
 #else
+void tjs__debug_clear_scripts(TJSRuntime *trt) {
+    (void)trt;
+}
+
 void tjs__mod_debug_init(JSContext *ctx, JSValue ns) {
     (void)ctx; (void)ns;
 }

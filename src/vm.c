@@ -396,6 +396,7 @@ App* TJS_NewAppInternal(TJSRuntime* trt, bool is_sandbox) {
         return NULL;
     App* app = tjs__mallocz(sizeof(App));
     if (!app) {
+        JS_InvalidateDebugContext(ctx);
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -545,7 +546,6 @@ TJSRuntime* TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions* options) {
 
     /* debug */
     qrt->debug.onBreak = JS_UNDEFINED;
-    qrt->debug.onException = JS_UNDEFINED;
     qrt->debug.active = false;
     qrt->debug.exception_break_mode = 0;
     qrt->debug.breakpoints_active = true;
@@ -621,6 +621,11 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     JS_SetHostPromiseRejectionTracker(qrt->rt, NULL, NULL);
     JS_SetScriptBoundaryHook(qrt->rt, NULL, NULL);
     JS_SetBacktraceHook(qrt->rt, NULL, NULL);
+    JS_SetRuntimeDebugTraceHandler(qrt->rt, NULL, NULL);
+    JS_SetRuntimeDebugThrowHook(qrt->rt, NULL, NULL);
+    JS_SetRuntimeDebugScriptHook(qrt->rt, NULL, NULL);
+    tjs__debug_clear_scripts(qrt);
+    qrt->debug.active = false;
     tjs__evaluation_cleanup(qrt);
 
     /* Cleanup may pump libuv; stop JS scheduling before any native teardown. */
@@ -747,7 +752,6 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
         }
     }
     JS_FreeValue(ctx, qrt->debug.onBreak);
-    JS_FreeValue(ctx, qrt->debug.onException);
 
     /* Remove runtime-owned values before contexts and their atoms are freed. */
     tjs__evbus_cleanup_rt(qrt);
@@ -902,6 +906,14 @@ static void uv__maybe_idle(TJSRuntime* qrt) {
 static void uv__prepare_cb(uv_prepare_t* handle) {
     TJSRuntime* qrt = handle->data;
     CHECK_NOT_NULL(qrt);
+    if (qrt->debug.active && qrt->debug.channel && !qrt->freeing && !qrt->jobs.waitio_depth &&
+        (qrt->debug.scripts || qrt->debug.script_overflowed || qrt->debug.context_revision != JS_GetContextRevision(qrt->rt))) {
+        JSContext *ctx = qrt->main_ctx;
+        qrt->debug.context_revision = JS_GetContextRevision(qrt->rt);
+        JSValue result = TJS_EvBusEmit(ctx, "cno.inspector", "scriptsChanged", JS_UNDEFINED);
+        if (JS_IsException(result)) TJS_DumpException(ctx);
+        JS_FreeValue(ctx, result);
+    }
     uv__maybe_idle(qrt);
 }
 

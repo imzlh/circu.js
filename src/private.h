@@ -186,7 +186,11 @@ struct TJSRuntime {
 	} module;
     struct {
         JSValue onBreak;
-        JSValue onException;
+        uint64_t context_revision;
+        struct TJSDebugScript *scripts;
+        size_t script_bytes;
+        unsigned script_count;
+        bool script_overflowed;
         bool active;
         int exception_break_mode;
         bool breakpoints_active;  // DevTools "Deactivate breakpoints" toggle
@@ -324,6 +328,7 @@ void tjs__mod_ssl_init(JSContext *ctx, JSValue ns);
 void tjs__mod_socket_init(JSContext *ctx, JSValue ns);
 void tjs__mod_socket_cleanup_runtime(TJSRuntime *trt);
 void tjs__mod_debug_init(JSContext *ctx, JSValue ns);
+void tjs__debug_clear_scripts(TJSRuntime *trt);
 
 #ifdef _WIN32
 void tjs__mod_win32_init(JSContext *ctx, JSValue ns);
