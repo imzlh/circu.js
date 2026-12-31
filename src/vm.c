@@ -410,6 +410,7 @@ App* TJS_NewAppInternal(TJSRuntime* trt, bool is_sandbox) {
         App* main_app = TJS_GetApp(trt->main_ctx);
         list_add_tail(&app->link, &main_app->link);
     }
+    tjs__debug_context_created(trt, ctx);
     return app;
 }
 

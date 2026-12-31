@@ -634,6 +634,11 @@ static void tjs__install_pending_bindings(TJSRuntime *trt, JSContext *ctx) {
     }
 }
 
+void tjs__debug_context_created(TJSRuntime *trt, JSContext *ctx) {
+    if (!trt || !ctx || trt->freeing) return;
+    tjs__install_pending_bindings(trt, ctx);
+}
+
 static void tjs__remove_binding(TJSRuntime *trt, JSAtom name, uint64_t context_id) {
     TJSBinding **cursor = &trt->debug.bindings;
     while (*cursor) {
@@ -2081,6 +2086,11 @@ void tjs__mod_debug_init(JSContext *ctx, JSValue ns) {
 }
 
 #else
+void tjs__debug_context_created(TJSRuntime *trt, JSContext *ctx) {
+    (void)trt;
+    (void)ctx;
+}
+
 void tjs__debug_clear_bindings(TJSRuntime *trt) {
     (void)trt;
 }

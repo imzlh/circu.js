@@ -350,6 +350,7 @@ void tjs__mod_socket_cleanup_runtime(TJSRuntime *trt);
 void tjs__mod_debug_init(JSContext *ctx, JSValue ns);
 void tjs__debug_clear_scripts(TJSRuntime *trt);
 void tjs__debug_clear_bindings(TJSRuntime *trt);
+void tjs__debug_context_created(TJSRuntime *trt, JSContext *ctx);
 
 #ifdef _WIN32
 void tjs__mod_win32_init(JSContext *ctx, JSValue ns);
