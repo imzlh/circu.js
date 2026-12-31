@@ -189,152 +189,162 @@ static int prepare_sqpoll(uv_loop_t* loop, const char* regular_path) {
 }
 
 typedef struct {
-    int completed;
+    uv_fs_t request;
+    int callbacks;
     ssize_t result;
-} ring_open_state_t;
+} ring_open_t;
 
 static void ring_open_done(uv_fs_t* request) {
-    ring_open_state_t* state = request->data;
+    ring_open_t* state = request->data;
+    assert(request->work_req.done == NULL);
+    assert(++state->callbacks == 1);
     state->result = request->result;
-    state->completed = 1;
-}
-
-static int open_fifo_peer(const char* fifo, int flags) {
-    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
-    for (;;) {
-        int descriptor = open(fifo, flags | O_NONBLOCK | O_CLOEXEC);
-        if (descriptor >= 0) return descriptor;
-        if (errno != ENXIO && errno != EAGAIN && errno != EINTR) return -1;
-        if (uv_hrtime() >= deadline) return -1;
-        usleep(1000);
-    }
-}
-
-static int finish_ring_open(uv_loop_t* loop, uv_fs_t* request,
-                            ring_open_state_t* state, const char* fifo,
-                            int peer_flags, int expect_cancel, int skip_ring) {
-    int peer = -1;
-    if (!expect_cancel) {
-        peer = open_fifo_peer(fifo, peer_flags);
-        if (peer < 0) return 1;
-    }
-
-    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
-    while (!state->completed && uv_hrtime() < deadline) {
-        uv_run(loop, UV_RUN_NOWAIT);
-        if (!state->completed) usleep(1000);
-    }
-    if (!state->completed) return 1;
-
-    if (expect_cancel) {
-        if (state->result >= 0) return 1;
-    } else {
-        if (state->result < 0) return 1;
-        if (close((int) state->result) != 0) return 1;
-        if (close(peer) != 0) return 1;
-    }
-
+    if (request->result >= 0) assert(close((int) request->result) == 0);
     uv_fs_req_cleanup(request);
-    if (!skip_ring) return 0;
-    if (uv_loop_close(loop) != 0) return 1;
-    return 77;
+}
+
+static void submit_ring_open(uv_loop_t* loop, ring_open_t* state,
+                             const char* path, int flags) {
+    state->request.data = state;
+    assert(uv_fs_open(loop, &state->request, path, flags, 0, ring_open_done) == 0);
+    assert(state->request.work_req.done == NULL);
+}
+
+static void reopen_in_callback(uv_fs_t* request) {
+    ring_open_t* state = request->data;
+    uv_loop_t* loop = request->loop;
+    assert(request->work_req.done == NULL);
+    assert(request->result >= 0);
+    int flags = fcntl((int) request->result, F_GETFL);
+    assert(flags >= 0 && (flags & O_NONBLOCK));
+    assert(close((int) request->result) == 0);
+    char* path = strdup(request->path);
+    assert(path != NULL);
+    uv_fs_req_cleanup(request);
+    submit_ring_open(loop, state, path, O_RDONLY);
+    free(path);
+    assert(uv_fs_open_is_pending(request) == 1);
+    assert(uv_fs_interrupt_open(request) == 0);
+    assert(uv_fs_open_is_pending(request) == 0);
+    assert(state->callbacks == 0);
+}
+
+static void check_full_completion_queue(uv_loop_t* loop, uv_fs_t* target) {
+    struct uv__iou* ring = &uv__get_internal_fields(loop)->iou;
+    uint32_t capacity = ring->cqmask + 1;
+    ring_open_t* errors = calloc(capacity, sizeof(*errors));
+    assert(errors != NULL);
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    for (uint32_t index = 0; index < capacity; index++) {
+        submit_ring_open(loop, &errors[index], "", O_RDONLY | O_NONBLOCK);
+        if ((index + 1) % ring->sqmask != 0 && index + 1 != capacity) continue;
+        while (atomic_load_explicit((_Atomic uint32_t*) ring->cqtail,
+                                    memory_order_acquire) - *ring->cqhead < index + 1) {
+            assert(uv_hrtime() < deadline);
+            uv_sleep(1);
+        }
+    }
+    uint32_t submitted = *ring->sqtail;
+    assert(uv_fs_interrupt_open(target) == UV_EBUSY);
+    assert(*ring->sqtail == submitted);
+    uv_run(loop, UV_RUN_NOWAIT);
+    for (uint32_t index = 0; index < capacity; index++) {
+        assert(errors[index].callbacks == 1);
+        assert(errors[index].result == UV_ENOENT);
+    }
+    free(errors);
+}
+
+static int check_ring_interrupt(uv_loop_t* loop, const char* fifo,
+                                const char* regular_path, int flags) {
+    ring_open_t survivor = {0};
+    ring_open_t target = {0};
+    ring_open_t regular = {0};
+    struct uv__iou* ring = &uv__get_internal_fields(loop)->iou;
+    submit_ring_open(loop, &survivor, fifo, flags);
+    submit_ring_open(loop, &target, fifo, flags);
+    uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+    while (atomic_load_explicit((_Atomic uint32_t*) ring->sqhead,
+                                memory_order_acquire) != *ring->sqtail) {
+        assert(uv_hrtime() < deadline);
+        uv_sleep(1);
+    }
+    uv_sleep(30);
+    uv_run(loop, UV_RUN_NOWAIT);
+    int failed = survivor.callbacks || target.callbacks;
+    int canceled = 0;
+    if (failed) {
+        fprintf(stderr, "blocking FIFO open completed without a peer: %zd, %zd\n",
+                survivor.result, target.result);
+    } else {
+        if (flags == O_RDONLY) check_full_completion_queue(loop, &target.request);
+        assert(uv_fs_open_is_pending(&target.request) == 1);
+        int status = flags == O_WRONLY ? uv_cancel((uv_req_t*) &target.request)
+                                       : UV_EBUSY;
+        canceled = status == 0;
+        if (status == UV_EBUSY) status = uv_fs_interrupt_open(&target.request);
+        if (status != 0 || target.callbacks || survivor.callbacks) {
+            fprintf(stderr, "FIFO interrupt: status=%d, inline callbacks=%d/%d\n",
+                    status, target.callbacks, survivor.callbacks);
+            failed = 1;
+        }
+    }
+    if (!failed) {
+        uint32_t submitted = *ring->sqtail;
+        if (!canceled) {
+            assert(uv_fs_open_is_pending(&target.request) == 0);
+            assert(uv_fs_interrupt_open(&target.request) == 0);
+            assert(*ring->sqtail == submitted);
+        }
+        assert(uv_fs_open_is_pending(&survivor.request) == 1);
+        submit_ring_open(loop, &regular, regular_path, O_RDONLY);
+        deadline = uv_hrtime() + UINT64_C(2000000000);
+        while ((!target.callbacks || !regular.callbacks) && uv_hrtime() < deadline) {
+            uv_run(loop, UV_RUN_NOWAIT);
+            uv_sleep(1);
+        }
+        if (target.callbacks != 1 || survivor.callbacks || regular.callbacks != 1 ||
+            (target.result != UV_ECANCELED && (canceled || target.result != UV_EINTR)) ||
+            regular.result < 0 || ring->in_flight != 1) {
+            fprintf(stderr, "FIFO interrupt: callbacks=%d/%d/%d results=%zd/%zd/%zd\n",
+                    target.callbacks, survivor.callbacks, regular.callbacks,
+                    target.result, survivor.result, regular.result);
+            failed = 1;
+        }
+    }
+    int peer = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    assert(peer >= 0);
+    uv_run(loop, UV_RUN_DEFAULT);
+    assert(close(peer) == 0);
+    assert(ring->in_flight == 0);
+    if (survivor.callbacks != 1 || survivor.result < 0 || target.callbacks != 1)
+        failed = 1;
+    return failed;
 }
 
 static int run_sqpoll_open_cancel_child(const char* fifo,
                                         const char* regular_path) {
     uv_loop_t loop;
-    if (uv_loop_init(&loop) != 0) return 1;
-    if (uv__kernel_version() < 0x060000) {
-        fprintf(stderr, "io_uring FIFO cancel skipped: kernel %06x\n",
-                uv__kernel_version());
-        assert(uv_loop_close(&loop) == 0);
-        return 77;
-    }
+    assert(uv_loop_init(&loop) == 0);
     if (!prepare_sqpoll(&loop, regular_path)) {
         fprintf(stderr, "io_uring FIFO cancel skipped: SQPOLL unavailable\n");
         assert(uv_loop_close(&loop) == 0);
         return 77;
     }
 
-    ring_open_state_t state = {0};
-    uv_fs_t request = {0};
-    request.data = &state;
-    if (uv_fs_open(&loop, &request, fifo, O_WRONLY | O_CREAT, 0600,
-                   ring_open_done) != 0) {
-        uv_fs_req_cleanup(&request);
-        assert(uv_loop_close(&loop) == 0);
-        return 1;
+    int failed = check_ring_interrupt(&loop, fifo, regular_path, O_RDONLY);
+    failed |= check_ring_interrupt(&loop, fifo, regular_path, O_WRONLY);
+    if (!failed) {
+        ring_open_t reused = {0};
+        reused.request.data = &reused;
+        assert(uv_fs_open(&loop, &reused.request, fifo, O_RDONLY | O_NONBLOCK, 0,
+                          reopen_in_callback) == 0);
+        uv_run(&loop, UV_RUN_DEFAULT);
+        assert(reused.callbacks == 1);
+        assert(reused.result == UV_EINTR || reused.result == UV_ECANCELED);
     }
-
-    uint64_t dispatch_deadline = uv_hrtime() + UINT64_C(2000000000);
-    while (request.work_req.done == NULL && !state.completed &&
-           uv_hrtime() < dispatch_deadline) {
-        uv_run(&loop, UV_RUN_NOWAIT);
-        usleep(1000);
-    }
-    if (state.completed) {
-        fprintf(stderr, "io_uring FIFO cancel failed: open completed early (%zd)\n",
-                state.result);
-        uv_fs_req_cleanup(&request);
-        assert(uv_loop_close(&loop) == 0);
-        return 1;
-    }
-    if (request.work_req.done != NULL) {
-        fprintf(stderr, "io_uring FIFO cancel skipped: request used threadpool\n");
-        return finish_ring_open(&loop, &request, &state, fifo,
-                                O_RDONLY, 0, 1);
-    }
-
-    uint64_t settle_deadline = uv_hrtime() + UINT64_C(100000000);
-    while (!state.completed && uv_hrtime() < settle_deadline) {
-        uv_run(&loop, UV_RUN_NOWAIT);
-        usleep(1000);
-    }
-    if (state.completed) {
-        fprintf(stderr, "io_uring FIFO cancel failed: open completed before cancel (%zd)\n",
-                state.result);
-        uv_fs_req_cleanup(&request);
-        assert(uv_loop_close(&loop) == 0);
-        return 1;
-    }
-
-    uint64_t cancel_start = uv_hrtime();
-    int cancel_status = UV_EBUSY;
-    for (int attempt = 0; attempt < 200 && cancel_status == UV_EBUSY &&
-         !state.completed; attempt++) {
-        cancel_status = uv_cancel((uv_req_t*) &request);
-        if (cancel_status == UV_EBUSY) usleep(1000);
-    }
-    uint64_t cancel_elapsed = uv_hrtime() - cancel_start;
-    if (cancel_elapsed > UINT64_C(1000000000)) {
-        fprintf(stderr, "io_uring FIFO cancel failed: cancel took too long\n");
-        return 1;
-    }
-    if (cancel_status != 0) {
-        fprintf(stderr, "io_uring FIFO cancel skipped: uv_cancel=%d\n",
-                cancel_status);
-        return finish_ring_open(&loop, &request, &state, fifo,
-                                O_RDONLY, 0, 1);
-    }
-    int result = finish_ring_open(&loop, &request, &state, fifo,
-                                  O_RDONLY, 1, 0);
-    if (result != 0) return result;
-
-    uv_fs_t verification = {0};
-    int verification_done = 0;
-    verification.data = &verification_done;
-    assert(uv_fs_open(&loop, &verification, regular_path, O_RDONLY, 0,
-                      masked_open_done) == 0);
-    uint64_t reuse_deadline = uv_hrtime() + UINT64_C(2000000000);
-    while (!verification_done && uv_hrtime() < reuse_deadline) {
-        uv_run(&loop, UV_RUN_NOWAIT);
-        usleep(1000);
-    }
-    if (!verification_done || verification.result < 0) return 1;
-    assert(close((int) verification.result) == 0);
-    uv_fs_req_cleanup(&verification);
     assert(uv_loop_close(&loop) == 0);
-    return 0;
+    return failed;
 }
 
 static int run_sqpoll_open_cancel_watchdog(const char* executable,
@@ -348,7 +358,7 @@ static int run_sqpoll_open_cancel_watchdog(const char* executable,
         _exit(127);
     }
 
-    uint64_t deadline = uv_hrtime() + UINT64_C(5000000000);
+    uint64_t deadline = uv_hrtime() + UINT64_C(10000000000);
     int status;
     for (;;) {
         pid_t result = waitpid(child, &status, WNOHANG);
@@ -359,6 +369,7 @@ static int run_sqpoll_open_cancel_watchdog(const char* executable,
             return 1;
         }
         if (uv_hrtime() >= deadline) {
+            fprintf(stderr, "io_uring FIFO cancellation watchdog timed out\n");
             kill(child, SIGKILL);
             while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
             return 1;
