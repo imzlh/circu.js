@@ -107,6 +107,8 @@ declare namespace CModuleDebug {
 	export function setVariable(level: number, name: string, value: unknown, scopeNumber?: number): void;
 	export function evalInFrame(level: number, expr: string): unknown;
 	export function evalInContext(contextId: number, expression: string, filename?: string): unknown;
+	export function compileInContext(contextId: number, expression: string, filename?: string): () => unknown;
+	export function parseInContext(contextId: number, json: string): unknown;
 
 	export function setExceptionBreakpoint(mode: boolean | number): void;
 	/** Must be called from within an onBreak callback. */

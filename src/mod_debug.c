@@ -1054,10 +1054,22 @@ static JSValue tjs_debug_get_global_lex_var(JSContext *ctx, JSValue this_val, in
     return target ? JS_GetGlobalLexicalVariables(target) : JS_EXCEPTION;
 }
 
-static JSValue tjs_debug_eval_in_context(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
-    if (argc < 2) return JS_ThrowTypeError(ctx, "evalInContext requires (contextId, expression[, filename])");
+static JSValue tjs_debug_run_compiled(JSContext *ctx, JSValueConst this_val, int argc,
+                                       JSValueConst *argv, int magic, JSValueConst *data) {
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.compileInContext"), (void)0);
+    JSContext *target = debug_lookup_context(ctx, data[0]);
+    if (!target) return JS_EXCEPTION;
+    JS_DupContext(target);
+    JSValue result = JS_EvalFunction(target, JS_DupValue(ctx, data[1]));
+    JS_FreeContext(target);
+    return result;
+}
+
+static JSValue tjs_debug_eval_in_context(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int flags) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "expected (contextId, expression[, filename])");
     if (!JS_IsString(argv[1])) return JS_ThrowTypeError(ctx, "expression must be a string");
-    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.evalInContext"), (void)0);
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE,
+                                 flags ? "debug.compileInContext" : "debug.evalInContext"), (void)0);
     TJSRuntime *trt = TJS_GetRuntime(ctx);
     if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
 
@@ -1076,11 +1088,35 @@ static JSValue tjs_debug_eval_in_context(JSContext *ctx, JSValue this_val, int a
     JSValue result = JS_EXCEPTION;
     if (target) {
         JS_DupContext(target);
-        result = JS_Eval(target, expression, expression_len, filename, JS_EVAL_TYPE_GLOBAL);
+        result = JS_Eval(target, expression, expression_len, filename, JS_EVAL_TYPE_GLOBAL | flags);
         JS_FreeContext(target);
     }
     if (argc >= 3 && JS_IsString(argv[2])) JS_FreeCString(ctx, filename);
     JS_FreeCString(ctx, expression);
+    if (flags && !JS_IsException(result)) {
+        JSValue data[] = { argv[0], result };
+        JSValue run = JS_NewCFunctionData(ctx, tjs_debug_run_compiled, 0, 0, countof(data), data);
+        JS_FreeValue(ctx, result);
+        return run;
+    }
+    return result;
+}
+
+static JSValue tjs_debug_parse_in_context(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 2) return JS_ThrowTypeError(ctx, "parseInContext requires (contextId, json)");
+    if (!JS_IsString(argv[1])) return JS_ThrowTypeError(ctx, "json must be a string");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.parseInContext"), (void)0);
+    size_t length;
+    const char *json = JS_ToCStringLen(ctx, &length, argv[1]);
+    if (!json) return JS_EXCEPTION;
+    JSContext *target = debug_lookup_context(ctx, argv[0]);
+    JSValue result = JS_EXCEPTION;
+    if (target) {
+        JS_DupContext(target);
+        result = JS_ParseJSON(target, json, length, "<inspector argument>");
+        JS_FreeContext(target);
+    }
+    JS_FreeCString(ctx, json);
     return result;
 }
 
@@ -1650,7 +1686,9 @@ static const JSCFunctionListEntry tjs_debug_funcs[] = {
     TJS_CFUNC_DEF("getLocalVariables",      1, tjs_debug_get_local_variables),
     TJS_CFUNC_DEF("setVariable",            4, tjs_debug_set_variable),
     TJS_CFUNC_DEF("evalInFrame",            2, tjs_debug_eval_in_frame),
-    TJS_CFUNC_DEF("evalInContext",          3, tjs_debug_eval_in_context),
+    TJS_CFUNC_MAGIC_DEF("evalInContext",    3, tjs_debug_eval_in_context, 0),
+    TJS_CFUNC_MAGIC_DEF("compileInContext", 3, tjs_debug_eval_in_context, JS_EVAL_FLAG_COMPILE_ONLY),
+    TJS_CFUNC_DEF("parseInContext",         2, tjs_debug_parse_in_context),
     TJS_CFUNC_DEF("setExceptionBreakpoint", 1, tjs_debug_set_exception_breakpoint),
     TJS_CFUNC_DEF("step",                   1, tjs_debug_set_step_mode),
     TJS_CFUNC_DEF("createDebugChannel",     0, tjs_debug_create_channel),
