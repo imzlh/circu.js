@@ -24,6 +24,7 @@ typedef struct {
     uv_fs_t active;
     uv_fs_t queued;
     uv_fs_t regular;
+    _Atomic int dequeued;
     int active_done;
     int queued_done;
     int regular_done;
@@ -535,12 +536,26 @@ static void interrupt_before_fifo_open(void* opaque) {
     state->interrupt_result = uv__work_interrupt(&state->request.work_req);
 }
 
-static int running(struct uv__work* work) {
-    int result;
-    if (work->loop == NULL) return 0;
-    uv_mutex_lock(&work->loop->wq_mutex);
-    result = atomic_load_explicit(&work->active_thread_valid, memory_order_acquire);
-    uv_mutex_unlock(&work->loop->wq_mutex);
+static _Thread_local state_t* dequeue_gate;
+
+static void gate_next_dequeue(uv_work_t* request) {
+    dequeue_gate = request->data;
+}
+
+int __real_pthread_mutex_unlock(pthread_mutex_t* mutex);
+
+int __wrap_pthread_mutex_unlock(pthread_mutex_t* mutex) {
+    int result = __real_pthread_mutex_unlock(mutex);
+    state_t* state = dequeue_gate;
+    if (state && mutex != &state->loop.wq_mutex) {
+        dequeue_gate = NULL;
+        atomic_store_explicit(&state->dequeued, 1, memory_order_release);
+        uint64_t deadline = uv_hrtime() + UINT64_C(2000000000);
+        while (!uv__work_interrupt_requested(&state->active.work_req)) {
+            assert(uv_hrtime() < deadline);
+            usleep(1000);
+        }
+    }
     return result;
 }
 
@@ -631,6 +646,8 @@ int main(int argc, char** argv) {
     uv_fs_req_cleanup(&synchronous);
     uv_fs_close(NULL, &synchronous, synchronous_fd, NULL);
     uv_fs_req_cleanup(&synchronous);
+    uv_work_t gate = { .data = &state };
+    assert(uv_queue_work(&state.loop, &gate, gate_next_dequeue, NULL) == 0);
     assert(uv_fs_open_threadpool(&state.loop, &state.active, fifo, O_RDONLY, 0,
                                   on_active) == 0);
     assert(state.active.work_req.done != NULL);
@@ -638,9 +655,11 @@ int main(int argc, char** argv) {
         assert(uv__threadpool_interrupt_signal() != occupied_signum);
     state.active.data = &state;
 
-    for (int attempt = 0; attempt < 2000 && !running(&state.active.work_req); attempt++)
+    uint64_t dequeue_deadline = uv_hrtime() + UINT64_C(2000000000);
+    while (!atomic_load_explicit(&state.dequeued, memory_order_acquire)) {
+        assert(uv_hrtime() < dequeue_deadline);
         usleep(1000);
-    assert(running(&state.active.work_req));
+    }
     assert(uv_fs_open_is_pending(&state.active) == 1);
 
     uv_signal_t reserved_signal;
@@ -658,12 +677,8 @@ int main(int argc, char** argv) {
     assert(uv_cancel((uv_req_t*)&state.queued) == 0);
     assert(uv_fs_open_is_pending(&state.queued) == 0);
 
-    int interrupted = UV_EBUSY;
-    for (int attempt = 0; attempt < 2000 && interrupted == UV_EBUSY; attempt++) {
-        interrupted = uv_fs_interrupt_open(&state.active);
-        if (interrupted == UV_EBUSY) usleep(1000);
-    }
-    assert(interrupted == 0);
+    assert(uv_cancel((uv_req_t*)&state.active) == UV_EBUSY);
+    assert(uv_fs_interrupt_open(&state.active) == 0);
     assert(uv_fs_open_is_pending(&state.active) == 0);
     assert(state.active_done == 0);
 

@@ -757,6 +757,7 @@ if(BUILD_TESTING)
         cjs_add_native_test(asyncfs_fifo_interrupt_test tests/native/asyncfs_fifo_interrupt.c)
         target_include_directories(asyncfs_fifo_interrupt_test PRIVATE deps/libuv/src)
         target_compile_options(asyncfs_fifo_interrupt_test PRIVATE -UNDEBUG)
+        target_link_options(asyncfs_fifo_interrupt_test PRIVATE "LINKER:--wrap=pthread_mutex_unlock")
         set_tests_properties(asyncfs_fifo_interrupt_test PROPERTIES TIMEOUT 10)
         add_test(NAME asyncfs_fifo_interrupt_conflict_test
             COMMAND asyncfs_fifo_interrupt_test --signal-conflict)
