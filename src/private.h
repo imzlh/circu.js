@@ -69,6 +69,23 @@ typedef struct TJSBreakpoint {
     UT_hash_handle hh;
 } TJSBreakpoint;
 
+typedef struct TJSBinding TJSBinding;
+typedef struct TJSBindingInstall TJSBindingInstall;
+
+struct TJSBinding {
+    JSAtom name;
+    JSValue callback;
+    uint64_t context_id;
+    uint64_t token;
+    TJSBindingInstall *installs;
+    TJSBinding *next;
+};
+
+struct TJSBindingInstall {
+    uint64_t context_id;
+    TJSBindingInstall *next;
+};
+
 struct TJSRuntime {
     TJSRunOptions options;
     JSRuntime *rt;
@@ -199,6 +216,9 @@ struct TJSRuntime {
         int step_depth;  // stack depth at pause time (for over/out)
         int pause_depth; // stack depth captured at the most recent pause site
         DebugControlBlock *channel;  // owned ref (decref on stop)
+        TJSBinding *bindings;
+        uint64_t next_binding_token;
+        uint64_t binding_context_revision;
     } debug;
     struct list_head zstd_requests;
     struct list_head brotli_requests;
@@ -329,6 +349,7 @@ void tjs__mod_socket_init(JSContext *ctx, JSValue ns);
 void tjs__mod_socket_cleanup_runtime(TJSRuntime *trt);
 void tjs__mod_debug_init(JSContext *ctx, JSValue ns);
 void tjs__debug_clear_scripts(TJSRuntime *trt);
+void tjs__debug_clear_bindings(TJSRuntime *trt);
 
 #ifdef _WIN32
 void tjs__mod_win32_init(JSContext *ctx, JSValue ns);

@@ -68,6 +68,12 @@ declare namespace CModuleDebug {
 
 	export function start(onBreak: BreakCallback): void;
 	export function stop(): void;
+	export function installBinding(
+		name: string,
+		callback: (name: string, payload: string, contextId: number) => void,
+		contextId?: number,
+	): void;
+	export function removeBinding(name: string, contextId?: number): void;
 
 	export function addBreakpoint(file: string, line: number, column?: number): void;
 	export function removeBreakpoint(file: string, line: number): void;

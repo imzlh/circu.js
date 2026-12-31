@@ -625,6 +625,7 @@ void TJS_FreeRuntime(TJSRuntime* qrt) {
     JS_SetRuntimeDebugThrowHook(qrt->rt, NULL, NULL);
     JS_SetRuntimeDebugScriptHook(qrt->rt, NULL, NULL);
     tjs__debug_clear_scripts(qrt);
+    tjs__debug_clear_bindings(qrt);
     qrt->debug.active = false;
     tjs__evaluation_cleanup(qrt);
 

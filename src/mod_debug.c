@@ -498,10 +498,340 @@ static int tjs__debug_on_break(JSContext *ctx, TJSRuntime *trt, int reason, JSAt
     return result;
 }
 
+static void tjs__free_binding(TJSRuntime *trt, TJSBinding *binding) {
+    while (binding->installs) {
+        TJSBindingInstall *install = binding->installs;
+        binding->installs = install->next;
+        js_free_rt(trt->rt, install);
+    }
+    JS_FreeAtomRT(trt->rt, binding->name);
+    JS_FreeValueRT(trt->rt, binding->callback);
+    js_free_rt(trt->rt, binding);
+}
+
+void tjs__debug_clear_bindings(TJSRuntime *trt) {
+    while (trt->debug.bindings) {
+        TJSBinding *binding = trt->debug.bindings;
+        trt->debug.bindings = binding->next;
+        tjs__free_binding(trt, binding);
+    }
+}
+
+static void tjs__prune_bindings(TJSRuntime *trt) {
+    uint64_t revision = JS_GetContextRevision(trt->rt);
+    if (trt->debug.binding_context_revision == revision) return;
+    trt->debug.binding_context_revision = revision;
+    TJSBinding **cursor = &trt->debug.bindings;
+    while (*cursor) {
+        TJSBinding *binding = *cursor;
+        if (binding->context_id && !JS_GetContextByID(trt->rt, binding->context_id)) {
+            *cursor = binding->next;
+            tjs__free_binding(trt, binding);
+            continue;
+        }
+        TJSBindingInstall **install = &binding->installs;
+        while (*install) {
+            TJSBindingInstall *entry = *install;
+            if (!JS_GetContextByID(trt->rt, entry->context_id)) {
+                *install = entry->next;
+                js_free_rt(trt->rt, entry);
+            } else {
+                install = &entry->next;
+            }
+        }
+        cursor = &binding->next;
+    }
+}
+
+static JSValue tjs__debug_binding_call(JSContext *ctx, JSValueConst this_val, int argc,
+                                      JSValueConst *argv, int magic, JSValueConst *data) {
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    uint64_t context_id = JS_GetContextID(ctx);
+    uint64_t token;
+    if (!trt || trt->freeing || !context_id || JS_ToIndex(ctx, &token, data[0]) < 0)
+        return JS_UNDEFINED;
+    TJSBinding *binding = trt->debug.bindings;
+    while (binding && binding->token != token) binding = binding->next;
+    if (!binding || (binding->context_id && binding->context_id != context_id)) return JS_UNDEFINED;
+    if (argc != 1 || !JS_IsString(argv[0]))
+        return JS_ThrowTypeError(ctx, "inspector binding requires exactly one string argument");
+    JSContext *main_ctx = trt->main_ctx;
+    JSValue callback = JS_DupValue(main_ctx, binding->callback);
+    JSValue args[] = {
+        JS_AtomToString(main_ctx, binding->name),
+        JS_DupValue(main_ctx, argv[0]),
+        JS_NewInt64(main_ctx, context_id),
+    };
+    JSValue result = JS_IsException(args[0]) ? JS_EXCEPTION
+        : JS_Call(main_ctx, callback, JS_UNDEFINED, countof(args), args);
+    JS_FreeValue(main_ctx, callback);
+    for (size_t index = 0; index < countof(args); index++) JS_FreeValue(main_ctx, args[index]);
+    if (JS_IsException(result)) {
+        JS_FreeValue(main_ctx, JS_GetException(main_ctx));
+    } else {
+        JS_FreeValue(main_ctx, result);
+    }
+    return JS_UNDEFINED;
+}
+
+static int tjs__binding_install_error(JSContext *target, JSValue *error_out) {
+    JSValue error = JS_GetException(target);
+    if (error_out) *error_out = error;
+    else JS_FreeValue(target, error);
+    return -1;
+}
+
+static int tjs__install_binding_context(TJSBinding *binding, JSContext *target, JSValue *error_out) {
+    uint64_t context_id = JS_GetContextID(target);
+    if (!context_id || (binding->context_id && binding->context_id != context_id)) return 0;
+    for (TJSBindingInstall *entry = binding->installs; entry; entry = entry->next) {
+        if (entry->context_id == context_id) return 0;
+    }
+    JS_DupContext(target);
+    TJSBindingInstall *install = js_mallocz(target, sizeof(*install));
+    if (!install) {
+        int result = tjs__binding_install_error(target, error_out);
+        JS_FreeContext(target);
+        return result;
+    }
+    JSValue token = JS_NewInt64(target, binding->token);
+    JSValue function = JS_NewCFunctionData2(target, tjs__debug_binding_call, NULL, 1, 0, 1, &token);
+    JS_FreeValue(target, token);
+    if (JS_IsException(function)) {
+        int result = tjs__binding_install_error(target, error_out);
+        js_free(target, install);
+        JS_FreeContext(target);
+        return result;
+    }
+    JSValue name = JS_AtomToString(target, binding->name);
+    int result = JS_IsException(name) ? -1
+        : JS_DefinePropertyValueStr(target, function, "name", name, JS_PROP_CONFIGURABLE);
+    if (result >= 0) {
+        JSValue global = JS_GetGlobalObject(target);
+        result = JS_DefinePropertyValue(target, global, binding->name,
+                                        JS_DupValue(target, function), JS_PROP_C_W_E | JS_PROP_THROW);
+        JS_FreeValue(target, global);
+    }
+    JS_FreeValue(target, function);
+    if (result <= 0) {
+        int install_error = tjs__binding_install_error(target, error_out);
+        js_free(target, install);
+        JS_FreeContext(target);
+        return install_error;
+    }
+    install->context_id = context_id;
+    install->next = binding->installs;
+    binding->installs = install;
+    JS_FreeContext(target);
+    return 0;
+}
+
+static void tjs__install_pending_bindings(TJSRuntime *trt, JSContext *ctx) {
+    if (!trt->debug.bindings || trt->freeing) return;
+    tjs__prune_bindings(trt);
+    for (TJSBinding *binding = trt->debug.bindings; binding; binding = binding->next) {
+        (void)tjs__install_binding_context(binding, ctx, NULL);
+    }
+}
+
+static void tjs__remove_binding(TJSRuntime *trt, JSAtom name, uint64_t context_id) {
+    TJSBinding **cursor = &trt->debug.bindings;
+    while (*cursor) {
+        TJSBinding *binding = *cursor;
+        if (binding->name == name && (!context_id || binding->context_id == context_id)) {
+            *cursor = binding->next;
+            tjs__free_binding(trt, binding);
+        } else {
+            cursor = &binding->next;
+        }
+    }
+}
+
+static int tjs__binding_context_arg(JSContext *ctx, JSValueConst value, uint64_t *context_id) {
+    *context_id = 0;
+    if (JS_IsUndefined(value)) return 0;
+    if (!JS_IsNumber(value)) {
+        JS_ThrowTypeError(ctx, "contextId must be zero or a positive safe integer");
+        return -1;
+    }
+    if (JS_ToIndex(ctx, context_id, value) < 0) return -1;
+    if (!JS_IsStrictEqual(ctx, value, JS_NewInt64(ctx, *context_id))) {
+        JS_ThrowRangeError(ctx, "contextId must be zero or a positive safe integer");
+        return -1;
+    }
+    return 0;
+}
+
+static int tjs__debug_trace_cb(JSContext *ctx, JSAtom filename, JSAtom funcname,
+                              int line, int col, int flags, void *opaque);
+static void debug_script_compiled(JSContext *ctx, const char *filename, const char *source,
+                                  size_t length, int flags, void *opaque);
+
+typedef struct {
+    JSContext *ctx;
+    JSValue global;
+    JSPropertyDescriptor previous;
+    bool existed;
+    bool applied;
+} TJSBindingChange;
+
+static void tjs__release_binding_changes(TJSRuntime *trt, JSAtom name, TJSBindingChange *changes,
+                                         size_t count, bool rollback) {
+    while (count) {
+        TJSBindingChange *change = &changes[--count];
+        if (!change->ctx) continue;
+        JSContext *ctx = change->ctx;
+        JSPropertyDescriptor *previous = &change->previous;
+        if (rollback && change->applied) {
+            if (change->existed) {
+                int flags = (previous->flags & JS_PROP_C_W_E) | JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE;
+                flags |= previous->flags & JS_PROP_GETSET
+                    ? JS_PROP_HAS_GET | JS_PROP_HAS_SET : JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE;
+                JS_DefineProperty(ctx, change->global, name, previous->value, previous->getter, previous->setter, flags);
+            } else {
+                JS_DeleteProperty(ctx, change->global, name, 0);
+            }
+        }
+        JS_FreeValue(ctx, previous->value);
+        JS_FreeValue(ctx, previous->getter);
+        JS_FreeValue(ctx, previous->setter);
+        JS_FreeValue(ctx, change->global);
+        JS_FreeContext(ctx);
+    }
+    js_free_rt(trt->rt, changes);
+}
+
+static JSValue tjs_debug_install_binding(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsFunction(ctx, argv[1]))
+        return JS_ThrowTypeError(ctx, "installBinding requires (name, callback[, contextId])");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.installBinding"), (void)0);
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
+    uint64_t context_id;
+    if (tjs__binding_context_arg(ctx, argc >= 3 ? argv[2] : JS_UNDEFINED, &context_id) < 0) return JS_EXCEPTION;
+    if (context_id && !JS_GetContextByID(trt->rt, context_id))
+        return JS_ThrowTypeError(ctx, "expected a live execution context");
+    if (trt->debug.next_binding_token >= 9007199254740991ULL)
+        return JS_ThrowRangeError(ctx, "inspector binding token space exhausted");
+    TJSBinding *binding = js_mallocz(ctx, sizeof(*binding));
+    if (!binding) return JS_EXCEPTION;
+    binding->name = JS_ValueToAtom(ctx, argv[0]);
+    if (binding->name == JS_ATOM_NULL) {
+        js_free(ctx, binding);
+        return JS_EXCEPTION;
+    }
+    binding->callback = JS_DupValue(ctx, argv[1]);
+    binding->context_id = context_id;
+    binding->token = ++trt->debug.next_binding_token;
+    size_t count = context_id ? 1 : JS_GetContextIDs(trt->rt, NULL, 0);
+    if (count > SIZE_MAX / sizeof(TJSBindingChange) || count > SIZE_MAX / sizeof(uint64_t)) {
+        tjs__free_binding(trt, binding);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    uint64_t *ids = count ? js_malloc(ctx, count * sizeof(*ids)) : NULL;
+    if (count && !ids) {
+        tjs__free_binding(trt, binding);
+        return JS_EXCEPTION;
+    }
+    TJSBindingChange *changes = count ? js_mallocz(ctx, count * sizeof(*changes)) : NULL;
+    if (count && !changes) {
+        js_free(ctx, ids);
+        tjs__free_binding(trt, binding);
+        return JS_EXCEPTION;
+    }
+    if (context_id) ids[0] = context_id;
+    else JS_GetContextIDs(trt->rt, ids, count);
+    for (size_t index = 0; index < count; index++) {
+        JSContext *target = JS_GetContextByID(trt->rt, ids[index]);
+        if (!target) continue;
+        TJSBindingChange *change = &changes[index];
+        change->ctx = JS_DupContext(target);
+        change->global = JS_GetGlobalObject(target);
+        change->previous.value = change->previous.getter = change->previous.setter = JS_UNDEFINED;
+        int existed = JS_GetOwnProperty(target, &change->previous, change->global, binding->name);
+        if (existed < 0) {
+            JSValue error = JS_GetException(target);
+            JS_Throw(ctx, error);
+            goto fail_install;
+        }
+        change->existed = existed;
+        if (existed && !(change->previous.flags & JS_PROP_CONFIGURABLE)) {
+            JS_ThrowTypeError(ctx, "cannot install inspector binding on this global");
+            goto fail_install;
+        }
+        if (!existed) {
+            int extensible = JS_IsExtensible(target, change->global);
+            if (extensible < 0) {
+                JSValue error = JS_GetException(target);
+                JS_Throw(ctx, error);
+                goto fail_install;
+            }
+            if (!extensible) {
+                JS_ThrowTypeError(ctx, "cannot install inspector binding on this global");
+                goto fail_install;
+            }
+        }
+    }
+    for (size_t index = 0; index < count; index++) {
+        if (!changes[index].ctx) continue;
+        JSValue error = JS_UNDEFINED;
+        if (tjs__install_binding_context(binding, changes[index].ctx, &error) < 0) {
+            if (!JS_IsUndefined(error)) JS_Throw(ctx, error);
+            else JS_ThrowInternalError(ctx, "failed to install inspector binding");
+            goto fail_install;
+        }
+        changes[index].applied = true;
+    }
+    js_free(ctx, ids);
+    tjs__release_binding_changes(trt, binding->name, changes, count, false);
+    TJSBinding **cursor = &trt->debug.bindings;
+    while (*cursor) {
+        TJSBinding *previous = *cursor;
+        if (previous->name == binding->name && previous->context_id == context_id) {
+            *cursor = previous->next;
+            tjs__free_binding(trt, previous);
+            break;
+        }
+        cursor = &previous->next;
+    }
+    binding->next = trt->debug.bindings;
+    trt->debug.bindings = binding;
+    JS_SetRuntimeDebugTraceHandler(trt->rt, tjs__debug_trace_cb, trt);
+    JS_SetRuntimeDebugScriptHook(trt->rt, debug_script_compiled, trt);
+    return JS_UNDEFINED;
+fail_install: {
+        JSValue error = JS_GetException(ctx);
+        tjs__release_binding_changes(trt, binding->name, changes, count, true);
+        js_free(ctx, ids);
+        tjs__free_binding(trt, binding);
+        return JS_Throw(ctx, error);
+    }
+}
+
+static JSValue tjs_debug_remove_binding(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 1 || !JS_IsString(argv[0])) return JS_ThrowTypeError(ctx, "removeBinding requires (name[, contextId])");
+    TJS_CAPABILITY(tjs__capability(ctx, TJS_CAP_DEBUG | TJS_CAP_IO_CONTROL, TJS_CAP_FLAG_REPLACEABLE, "debug.removeBinding"), (void)0);
+    TJSRuntime *trt = TJS_GetRuntime(ctx);
+    if (!trt || trt->freeing) return tjs_throw_errno_msg(ctx, UV_ESHUTDOWN, "runtime is shutting down");
+    uint64_t context_id;
+    if (tjs__binding_context_arg(ctx, argc >= 2 ? argv[1] : JS_UNDEFINED, &context_id) < 0) return JS_EXCEPTION;
+    JSAtom name = JS_ValueToAtom(ctx, argv[0]);
+    if (name == JS_ATOM_NULL) return JS_EXCEPTION;
+    tjs__remove_binding(trt, name, context_id);
+    JS_FreeAtom(ctx, name);
+    if (!trt->debug.active && !trt->debug.bindings) {
+        JS_SetRuntimeDebugTraceHandler(trt->rt, NULL, NULL);
+        JS_SetRuntimeDebugScriptHook(trt->rt, NULL, NULL);
+    }
+    return JS_UNDEFINED;
+}
+
 static int tjs__debug_trace_cb(JSContext *ctx, JSAtom filename, JSAtom funcname,
                                 int line, int col, int flags, void *opaque) {
     TJSRuntime *trt = opaque;
-    if (trt->freeing || !trt->debug.active) return 0;
+    if (trt->freeing) return 0;
+    tjs__install_pending_bindings(trt, ctx);
+    if (!trt->debug.active) return 0;
 
     uint32_t step_mode_at_entry = trt->debug.step_mode;
 
@@ -624,6 +954,7 @@ static void debug_remove_script(TJSRuntime *trt, TJSDebugScript **link) {
 static void debug_script_compiled(JSContext *ctx, const char *filename, const char *source,
                                   size_t length, int flags, void *opaque) {
     TJSRuntime *trt = opaque;
+    tjs__install_pending_bindings(trt, ctx);
     if (ctx == trt->main_ctx || !filename || !source || trt->freeing || !trt->debug.channel ||
         !strcmp(filename, "<devtools>") || !strcmp(filename, "<inspector>")) return;
     const size_t budget = 8 * 1024 * 1024;
@@ -728,7 +1059,7 @@ static JSValue tjs_debug_start(JSContext *ctx, JSValue this_val, int argc, JSVal
     if (!trt->debug.active) trt->debug.breakpoints_active = true;
     trt->debug.context_revision = JS_GetContextRevision(trt->rt);
     trt->debug.active  = true;
-    JS_SetRuntimeDebugScriptHook(trt->rt, trt->debug.channel ? debug_script_compiled : NULL, trt);
+    JS_SetRuntimeDebugScriptHook(trt->rt, debug_script_compiled, trt);
     JS_SetRuntimeDebugTraceHandler(trt->rt, tjs__debug_trace_cb, trt);
     JS_SetRuntimeDebugThrowHook(trt->rt, tjs__debug_throw_cb, trt);
     return JS_UNDEFINED;
@@ -749,6 +1080,7 @@ static JSValue tjs_debug_stop(JSContext *ctx, JSValue this_val, int argc, JSValu
     trt->debug.step_mode = 0;
     trt->debug.step_depth = 0;
     trt->debug.pause_depth = 0;
+    tjs__debug_clear_bindings(trt);
     TJSBreakpoint *bp, *tmp;
     HASH_ITER(hh, trt->debug.breakpoints, bp, tmp) {
         HASH_DEL(trt->debug.breakpoints, bp);
@@ -1689,6 +2021,8 @@ static const JSCFunctionListEntry tjs_debug_funcs[] = {
     TJS_CFUNC_MAGIC_DEF("evalInContext",    3, tjs_debug_eval_in_context, 0),
     TJS_CFUNC_MAGIC_DEF("compileInContext", 3, tjs_debug_eval_in_context, JS_EVAL_FLAG_COMPILE_ONLY),
     TJS_CFUNC_DEF("parseInContext",         2, tjs_debug_parse_in_context),
+    TJS_CFUNC_DEF("installBinding",         3, tjs_debug_install_binding),
+    TJS_CFUNC_DEF("removeBinding",          2, tjs_debug_remove_binding),
     TJS_CFUNC_DEF("setExceptionBreakpoint", 1, tjs_debug_set_exception_breakpoint),
     TJS_CFUNC_DEF("step",                   1, tjs_debug_set_step_mode),
     TJS_CFUNC_DEF("createDebugChannel",     0, tjs_debug_create_channel),
@@ -1747,6 +2081,10 @@ void tjs__mod_debug_init(JSContext *ctx, JSValue ns) {
 }
 
 #else
+void tjs__debug_clear_bindings(TJSRuntime *trt) {
+    (void)trt;
+}
+
 void tjs__debug_clear_scripts(TJSRuntime *trt) {
     (void)trt;
 }
