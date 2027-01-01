@@ -193,8 +193,10 @@ declare namespace CModuleHTTP {
     export class Parser {
         /**
          * @param type - REQUEST, RESPONSE, or BOTH. Defaults to BOTH.
+         * @param maxHeaderSize - Wire byte limit per head or trailer block; zero disables it.
+         * @param maxHeadersCount - Field count limit per block; zero disables it.
          */
-        constructor(type?: ParserType);
+        constructor(type?: ParserType, maxHeaderSize?: number, maxHeadersCount?: number);
 
         /**
          * Process a buffer of HTTP data
@@ -253,6 +255,8 @@ declare namespace CModuleHTTP {
         onHeaderValue: HttpCallback | undefined;
         /** Fired once after each header value, including an empty value. */
         onHeaderValueComplete: (() => void) | undefined;
+        /** Receive complete fields instead of field, value, and value-complete fragments. */
+        onHeader: ((name: string, value: string, trailer: boolean) => void) | undefined;
         onHeadersComplete: HeadersCompleteCallback | undefined;
         onBody: HttpCallback | undefined;
         onMessageComplete: HttpCallback | undefined;

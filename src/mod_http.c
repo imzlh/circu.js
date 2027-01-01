@@ -42,6 +42,7 @@ typedef enum {
 	EV_HEADER_FIELD,
 	EV_HEADER_VALUE,
 	EV_HEADER_VALUE_COMPLETE,
+	EV_HEADER,
 	EV_HEADERS_COMPLETE,
 	EV_BODY,
 	EV_MESSAGE_COMPLETE,
@@ -67,17 +68,27 @@ typedef struct {
 	/* During execute(): current buffer kept alive */
 	JSValue current_buf;      /* dup of execute() argument */
 	const uint8_t* cur_base;  /* raw bytes for offset computation */
-	size_t cur_len;
 
 	/* If callback throws, we store the exception and stop parsing */
 	JSValue pending_exc;
-
-	bool initialized;
+	DynBuf header;
+	size_t name_length;
+	uint64_t max_header_bytes;
+	uint64_t remaining_bytes;
+	uint64_t max_fields;
+	uint64_t field_count;
+	bool reading_headers;
+	llhttp_errno_t header_error;
+	bool transfer_encoding;
+	bool in_field;
+	bool next_block;
 	bool running;
 	bool pause_requested;
 } TJSLlhttpParser;
 
 static JSClassID tjs_llhttp_parser_class_id;
+
+static bool matches_token(const char* cursor, const char* end, const char* name);
 
 /* ----------------------------- helpers ------------------------------ */
 
@@ -90,6 +101,14 @@ static inline void tjs_llhttp_init_ref(JSValue* slot) {
 	*slot = JS_UNDEFINED;
 }
 
+static void tjs_llhttp_start_headers(TJSLlhttpParser* parser) {
+	parser->transfer_encoding = false;
+	parser->next_block = false;
+	parser->field_count = 0;
+	parser->remaining_bytes = parser->max_header_bytes;
+	parser->reading_headers = parser->max_header_bytes != 0;
+}
+
 static inline const char* tjs_llhttp_event_name(TJSLlhttpEvent ev) {
 	switch (ev){
 		case EV_MESSAGE_BEGIN: return "messageBegin";
@@ -98,6 +117,7 @@ static inline const char* tjs_llhttp_event_name(TJSLlhttpEvent ev) {
 		case EV_HEADER_FIELD: return "headerField";
 		case EV_HEADER_VALUE: return "headerValue";
 		case EV_HEADER_VALUE_COMPLETE: return "headerValueComplete";
+		case EV_HEADER: return "header";
 		case EV_HEADERS_COMPLETE: return "headersComplete";
 		case EV_BODY: return "body";
 		case EV_MESSAGE_COMPLETE: return "messageComplete";
@@ -107,9 +127,7 @@ static inline const char* tjs_llhttp_event_name(TJSLlhttpEvent ev) {
 	}
 }
 
-/* Whether the event is critical and should stop parsing if it throws */
-/* Mostly for data field that data cannot be ignored */
-static inline bool tjs_llhttp_critical_event(TJSLlhttpEvent ev) {
+static inline bool tjs_llhttp_requires_handler(TJSLlhttpEvent ev) {
 	switch (ev) {
 		case EV_URL:
 		case EV_STATUS:
@@ -122,74 +140,35 @@ static inline bool tjs_llhttp_critical_event(TJSLlhttpEvent ev) {
 	}
 }
 
-static int tjs_llhttp_emit(TJSLlhttpParser* p, TJSLlhttpEvent ev, const char* at, size_t length) {
-	JSContext* ctx = p->ctx;
-	JSValue on_event = JS_DupValue(ctx, p->events[ev]);
-	bool critical = tjs_llhttp_critical_event(ev);
-
-	if (JS_IsUndefined(on_event)) {
-		JS_FreeValue(ctx, on_event);
-		if (critical) {
-			/* Throw TypeError if no event handler and capture & store exception */
-			JS_ThrowTypeError(ctx, "no event handler for %s", tjs_llhttp_event_name(ev));
-			JSValue exc = JS_GetException(ctx);
-			tjs_llhttp_set_ref(ctx, &p->pending_exc, exc);
-			return HPE_USER;
-		}
-		return 0;
+static int tjs_llhttp_call(TJSLlhttpParser* parser, TJSLlhttpEvent event, JSValue* args) {
+	JSContext* ctx = parser->ctx;
+	JSValue callback = JS_DupValue(ctx, parser->events[event]);
+	JSValue result = JS_Call(ctx, callback, JS_UNDEFINED, 3, args);
+	JS_FreeValue(ctx, callback);
+	if (JS_IsException(result)) {
+		parser->pending_exc = JS_GetException(ctx);
+		return HPE_USER;
 	}
-
-	/* Compute offset inside current buffer (must be the same chunk passed to execute) */
-	size_t off = 0;
-	if (at != NULL && p->cur_base != NULL) {
-		const uint8_t* uat = (const uint8_t*) at;
-		if (uat >= p->cur_base && uat <= (p->cur_base + p->cur_len)) {
-			off = (size_t) (uat - p->cur_base);
-		}
-		else {
-			/* Not expected with llhttp: slices should point into provided buffer.
-			   If not, fall back to 0 (JS may ignore) */
-			off = 0;
-		}
-	}
-
-	JSValue argv[] = {
-		JS_DupValue(ctx, p->current_buf),
-		JS_NewUint32(ctx, (uint32_t) off),
-		JS_NewUint32(ctx, (uint32_t) length)
-	};
-
-	JSValue ret = JS_Call(ctx, on_event, JS_UNDEFINED, countof(argv), argv);
-	JS_FreeValue(ctx, on_event);
-
-	for (int i = 0; i < countof(argv); i++)
-		JS_FreeValue(ctx, argv[i]);
-
-	if (JS_IsException(ret)) {
-		JS_FreeValue(ctx, ret);
-
-		if (critical || ev == EV_HEADER_VALUE_COMPLETE || ev == EV_MESSAGE_COMPLETE) {
-			/* capture & store exception, and stop parsing */
-			JSValue exc = JS_GetException(ctx);
-			tjs_llhttp_set_ref(ctx, &p->pending_exc, exc);
-			return HPE_USER;
-		}
-		/* Non-critical event: swallow the error, but clear the pending
-		 * exception so it cannot leak into later parsing or unrelated JS. */
-		JS_FreeValue(ctx, JS_GetException(ctx));
-		return 0;
-	}
-
-	int callback_result = ev == EV_HEADERS_COMPLETE &&
-		JS_IsStrictEqual(ctx, ret, JS_NewInt32(ctx, 1));
-	JS_FreeValue(ctx, ret);
-	if (p->pause_requested) {
-		p->pause_requested = false;
-		return HPE_PAUSED;
-	}
-	return callback_result;
+	int skip_body = event == EV_HEADERS_COMPLETE && JS_IsStrictEqual(ctx, result, JS_NewInt32(ctx, 1));
+	JS_FreeValue(ctx, result);
+	return parser->pause_requested ? HPE_PAUSED : skip_body;
 }
 
+static int tjs_llhttp_emit(TJSLlhttpParser* parser, TJSLlhttpEvent event, const char* at, size_t length) {
+	if (JS_IsUndefined(parser->events[event])) {
+		if (!tjs_llhttp_requires_handler(event)) return 0;
+		JS_ThrowTypeError(parser->ctx, "no event handler for %s", tjs_llhttp_event_name(event));
+		parser->pending_exc = JS_GetException(parser->ctx);
+		return HPE_USER;
+	}
+	size_t offset = at ? (const uint8_t*)at - parser->cur_base : 0;
+	JSValue args[] = {
+		parser->current_buf,
+		JS_NewUint32(parser->ctx, (uint32_t)offset),
+		JS_NewUint32(parser->ctx, (uint32_t)length),
+	};
+	return tjs_llhttp_call(parser, event, args);
+}
 /* ------------------------- llhttp callbacks -------------------------- */
 
 static int cb_message_begin(llhttp_t* parser) {
@@ -207,24 +186,77 @@ static int cb_status(llhttp_t* parser, const char* at, size_t length) {
 	return tjs_llhttp_emit(p, EV_STATUS, at, length);
 }
 
+static int tjs_llhttp_header_span(TJSLlhttpParser* parser, TJSLlhttpEvent event, const char* at, size_t length) {
+	if (JS_IsUndefined(parser->events[EV_HEADER])) return tjs_llhttp_emit(parser, event, at, length);
+	if (length > INT32_MAX - parser->header.size || dbuf_put(&parser->header, at, length)) {
+		JS_ThrowOutOfMemory(parser->ctx);
+		parser->pending_exc = JS_GetException(parser->ctx);
+		return HPE_USER;
+	}
+	if (event == EV_HEADER_FIELD) parser->name_length = parser->header.size;
+	return 0;
+}
+
 static int cb_header_field(llhttp_t* parser, const char* at, size_t length) {
-	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
-	return tjs_llhttp_emit(p, EV_HEADER_FIELD, at, length);
+	TJSLlhttpParser* state = parser->data;
+	state->in_field = true;
+	return tjs_llhttp_header_span(state, EV_HEADER_FIELD, at, length);
 }
 
 static int cb_header_value(llhttp_t* parser, const char* at, size_t length) {
-	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
-	return tjs_llhttp_emit(p, EV_HEADER_VALUE, at, length);
+	return tjs_llhttp_header_span(parser->data, EV_HEADER_VALUE, at, length);
 }
 
 static int cb_header_value_complete(llhttp_t* parser) {
-	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
-	if (JS_IsUndefined(p->events[EV_HEADER_VALUE_COMPLETE])) return 0;
-	return tjs_llhttp_emit(p, EV_HEADER_VALUE_COMPLETE, NULL, 0);
+	TJSLlhttpParser* state = parser->data;
+	state->in_field = false;
+	if (state->max_fields && ++state->field_count > state->max_fields) {
+		state->header_error = HPE_USER;
+		return HPE_USER;
+	}
+	if (JS_IsUndefined(state->events[EV_HEADER])) {
+		return tjs_llhttp_emit(state, EV_HEADER_VALUE_COMPLETE, NULL, 0);
+	}
+	JSContext* ctx = state->ctx;
+	const char* bytes = (const char*)state->header.buf;
+	size_t split = state->name_length;
+	if (parser->type == HTTP_REQUEST && !(parser->flags & F_TRAILING) &&
+		split == sizeof("transfer-encoding") - 1 && matches_token(bytes, bytes + split, "transfer-encoding")) {
+		const char* end = bytes + state->header.size;
+		while (end > bytes + split && (end[-1] == ' ' || end[-1] == '\t')) end--;
+		if (state->transfer_encoding || !matches_token(bytes + split, end, "chunked")) {
+			state->header_error = HPE_INVALID_TRANSFER_ENCODING;
+			return HPE_USER;
+		}
+		state->transfer_encoding = true;
+	}
+	JSValue args[3];
+	args[0] = JS_NewStringLen(ctx, bytes, split);
+	if (JS_IsException(args[0])) goto fail;
+	args[1] = JS_NewStringLen(ctx, bytes + split, state->header.size - split);
+	if (JS_IsException(args[1])) {
+		JS_FreeValue(ctx, args[0]);
+		goto fail;
+	}
+	args[2] = JS_NewBool(ctx, parser->flags & F_TRAILING);
+	state->header.size = state->name_length = 0;
+	int result = tjs_llhttp_call(state, EV_HEADER, args);
+	JS_FreeValue(ctx, args[0]);
+	JS_FreeValue(ctx, args[1]);
+	return result;
+fail:
+	state->pending_exc = JS_GetException(ctx);
+	return HPE_USER;
 }
 
 static int cb_headers_complete(llhttp_t* parser) {
 	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
+	if (parser->type == HTTP_REQUEST && (parser->flags & F_CONTENT_LENGTH) &&
+		parser->content_length > UINT64_C(9007199254740991)) {
+		p->header_error = HPE_INVALID_CONTENT_LENGTH;
+		return HPE_USER;
+	}
+	p->reading_headers = false;
 	return tjs_llhttp_emit(p, EV_HEADERS_COMPLETE, NULL, 0);
 }
 
@@ -233,14 +265,25 @@ static int cb_body(llhttp_t* parser, const char* at, size_t length) {
 	return tjs_llhttp_emit(p, EV_BODY, at, length);
 }
 
+static int tjs_llhttp_next_block(TJSLlhttpParser* parser, int result) {
+	if (parser->max_header_bytes && parser->cur_base) {
+		parser->next_block = true;
+		if (!result) return HPE_PAUSED;
+	} else {
+		tjs_llhttp_start_headers(parser);
+	}
+	return result;
+}
+
 static int cb_message_complete(llhttp_t* parser) {
-	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
-	return tjs_llhttp_emit(p, EV_MESSAGE_COMPLETE, NULL, 0);
+	TJSLlhttpParser* state = parser->data;
+	return tjs_llhttp_next_block(state, tjs_llhttp_emit(state, EV_MESSAGE_COMPLETE, NULL, 0));
 }
 
 static int cb_chunk_header(llhttp_t* parser) {
-	TJSLlhttpParser* p = (TJSLlhttpParser*) parser->data;
-	return tjs_llhttp_emit(p, EV_CHUNK_HEADER, NULL, 0);
+	TJSLlhttpParser* state = parser->data;
+	int result = tjs_llhttp_emit(state, EV_CHUNK_HEADER, NULL, 0);
+	return parser->content_length == 0 ? tjs_llhttp_next_block(state, result) : result;
 }
 
 static int cb_chunk_complete(llhttp_t* parser) {
@@ -264,6 +307,10 @@ static int tjs_llhttp_parse_type(JSContext* ctx, int argc, JSValueConst* argv, l
 
 static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, llhttp_type_t type) {
 	memset(&p->settings, 0, sizeof(p->settings));
+	tjs_llhttp_start_headers(p);
+	p->header.size = p->name_length = 0;
+	p->header_error = HPE_OK;
+	p->in_field = false;
 
 	p->settings.on_message_begin = cb_message_begin;
 	p->settings.on_url = cb_url;
@@ -281,7 +328,6 @@ static void tjs_llhttp_parser_init_llhttp(TJSLlhttpParser* p, llhttp_type_t type
 	p->parser.data = p;
 
 	p->type = type;
-	p->initialized = true;
 }
 
 static void tjs_llhttp_parser_finalizer(JSRuntime* rt, JSValue val) {
@@ -292,6 +338,7 @@ static void tjs_llhttp_parser_finalizer(JSRuntime* rt, JSValue val) {
 		JS_FreeValueRT(rt, p->events[i]);
 	JS_FreeValueRT(rt, p->current_buf);
 	JS_FreeValueRT(rt, p->pending_exc);
+	dbuf_free(&p->header);
 
 	js_free_rt(rt, p);
 }
@@ -318,6 +365,9 @@ static JSValue tjs_llhttp_parser_ctor(JSContext* ctx, JSValueConst new_target,
 	int argc, JSValueConst* argv) {
 	llhttp_type_t type = HTTP_BOTH;
 	if (tjs_llhttp_parse_type(ctx, argc, argv, &type) < 0) return JS_EXCEPTION;
+	uint64_t max_header_bytes = 0, max_fields = 0;
+	if (argc > 1 && JS_ToIndex(ctx, &max_header_bytes, argv[1]) < 0) return JS_EXCEPTION;
+	if (argc > 2 && JS_ToIndex(ctx, &max_fields, argv[2]) < 0) return JS_EXCEPTION;
 
 	JSValue obj = JS_NewObjectClass(ctx, tjs_llhttp_parser_class_id);
 	if (JS_IsException(obj)) return obj;
@@ -329,12 +379,14 @@ static JSValue tjs_llhttp_parser_ctor(JSContext* ctx, JSValueConst new_target,
 	}
 
 	p->ctx = ctx;
+	p->max_header_bytes = max_header_bytes;
+	p->max_fields = max_fields;
+	tjs_dbuf_init(ctx, &p->header);
 	for (int i = 0; i < EV_MAX; i++)
 		tjs_llhttp_init_ref(&p->events[i]);
 	tjs_llhttp_init_ref(&p->current_buf);
 	p->pending_exc = JS_UNINITIALIZED;
 	p->cur_base = NULL;
-	p->cur_len = 0;
 	p->running = false;
 	p->pause_requested = false;
 
@@ -359,6 +411,9 @@ static JSValue tjs_llhttp_set_on_event(JSContext* ctx, JSValueConst this_val, JS
 
 	if (!JS_IsFunction(ctx, set_value) && !JS_IsUndefined(set_value)) {
 		return JS_ThrowTypeError(ctx, "callback must be a function");
+	}
+	if (magic == EV_HEADER && p->in_field && JS_IsUndefined(set_value) != JS_IsUndefined(p->events[magic])) {
+		return JS_ThrowTypeError(ctx, "cannot switch header mode inside a field");
 	}
 
 	tjs_llhttp_set_ref(ctx, &p->events[magic], JS_DupValue(ctx, set_value));
@@ -401,17 +456,40 @@ static JSValue tjs_llhttp_execute(JSContext* ctx, JSValueConst this_val,
 	tjs_llhttp_set_ref(ctx, &p->current_buf, JS_DupValue(ctx, argv[0]));
 
 	p->cur_base = (const uint8_t*) parse_data;
-	p->cur_len = len;
 	p->running = true;
 	p->pause_requested = false;
-
-	llhttp_errno_t err = llhttp_execute(&p->parser, (const char*) parse_data, len);
+	const char* cursor = (const char*)parse_data;
+	const char* end = cursor + len;
+	llhttp_errno_t err = llhttp_get_errno(&p->parser);
+	while (err == HPE_OK && !p->header_error) {
+		size_t available = end - cursor;
+		if (p->reading_headers && available > p->remaining_bytes) {
+			if (!p->remaining_bytes) {
+				p->header_error = HPE_USER;
+				break;
+			}
+			available = (size_t)p->remaining_bytes;
+		}
+		const char* start = cursor;
+		err = llhttp_execute(&p->parser, start, available);
+		cursor = err == HPE_OK ? start + available : llhttp_get_error_pos(&p->parser);
+		if (p->next_block) {
+			tjs_llhttp_start_headers(p);
+			if (err != HPE_PAUSED || p->pause_requested) break;
+			llhttp_resume(&p->parser);
+			err = HPE_OK;
+			continue;
+		}
+		if (p->reading_headers) p->remaining_bytes -= cursor - start;
+		if (cursor == end) break;
+	}
+	if (p->header_error) err = p->header_error;
+	size_t consumed = cursor - (const char*)parse_data;
 
 	/* release current buffer ref */
 	p->running = false;
 	tjs_llhttp_set_ref(ctx, &p->current_buf, JS_UNDEFINED);
 	p->cur_base = NULL;
-	p->cur_len = 0;
 
 	/* If callback threw, rethrow that exception */
 	if (!JS_IsUninitialized(p->pending_exc)) {
@@ -423,23 +501,16 @@ static JSValue tjs_llhttp_execute(JSContext* ctx, JSValueConst this_val,
 	JSValue res = JS_NewObject(ctx);
 
 	JS_SetPropertyStr(ctx, res, "errno", JS_NewInt32(ctx, (int32_t) err));
-	JS_SetPropertyStr(ctx, res, "name", JS_NewString(ctx, llhttp_errno_name(err)));
-
-	const char* reason = llhttp_get_error_reason(&p->parser);
+	const char* name = p->header_error == HPE_USER ? "HPE_HEADER_OVERFLOW" : llhttp_errno_name(err);
+	JS_SetPropertyStr(ctx, res, "name", JS_NewString(ctx, name));
+	const char* reason = p->header_error ? name : err ? llhttp_get_error_reason(&p->parser) : NULL;
 	if (reason) {
 		JS_SetPropertyStr(ctx, res, "reason", JS_NewString(ctx, reason));
 	} else {
 		JS_SetPropertyStr(ctx, res, "reason", JS_NULL);
 	}
 
-	/* bytes consumed: error_pos points to where error occurred; if OK, it's end */
-	const char* err_pos = llhttp_get_error_pos(&p->parser);
-	if (err_pos) {
-		JS_SetPropertyStr(ctx, res, "bytesConsumed",
-			JS_NewUint32(ctx, (uint32_t) ((const uint8_t*) err_pos - (const uint8_t*) parse_data)));
-	} else {
-		JS_SetPropertyStr(ctx, res, "bytesConsumed", JS_NewUint32(ctx, (uint32_t) len));
-	}
+	JS_SetPropertyStr(ctx, res, "bytesConsumed", JS_NewUint32(ctx, (uint32_t)consumed));
 
 	js_free(ctx, parse_data);
 	return res;
@@ -477,7 +548,6 @@ static JSValue tjs_llhttp_reset(JSContext* ctx, JSValueConst this_val,
 	llhttp_type_t type = p->type;
 	if (tjs_llhttp_parse_type(ctx, argc, argv, &type) < 0) return JS_EXCEPTION;
 
-	llhttp_reset(&p->parser);
 	tjs_llhttp_parser_init_llhttp(p, type);
 
 	return JS_UNDEFINED;
@@ -492,7 +562,9 @@ static JSValue tjs_llhttp_finish(JSContext* ctx, JSValueConst this_val,
 
 	p->running = true;
 	p->pause_requested = false;
-	llhttp_errno_t err = llhttp_finish(&p->parser);
+	/* Do not turn an earlier parse failure or pause into HPE_OK at EOF. */
+	llhttp_errno_t err = p->header_error ? p->header_error : llhttp_get_errno(&p->parser);
+	if (err == HPE_OK) err = llhttp_finish(&p->parser);
 	p->running = false;
 	if (!JS_IsUninitialized(p->pending_exc)) return tjs_llhttp_rethrow(ctx, p);
 
@@ -526,7 +598,7 @@ static JSValue tjs_llhttp_get_state(JSContext* ctx, JSValueConst this_val) {
 	JS_SetPropertyStr(ctx, st, "keepAlive", JS_NewBool(ctx,
 		!(p->parser.flags & F_CONNECTION_CLOSE) && llhttp_should_keep_alive(&p->parser)));
 
-	JS_SetPropertyStr(ctx, st, "errno", JS_NewInt32(ctx, (int32_t) llhttp_get_errno(&p->parser)));
+	JS_SetPropertyStr(ctx, st, "errno", JS_NewInt32(ctx, p->header_error ? p->header_error : llhttp_get_errno(&p->parser)));
 	JS_SetPropertyStr(ctx, st, "eof", JS_NewBool(ctx, llhttp_message_needs_eof(&p->parser)));
 	return st;
 }
@@ -547,6 +619,7 @@ static const JSCFunctionListEntry tjs_llhttp_parser_proto_funcs[] = {
 	TJS_LLHTTP_CB("onHeaderField", EV_HEADER_FIELD)
 	TJS_LLHTTP_CB("onHeaderValue", EV_HEADER_VALUE)
 	TJS_LLHTTP_CB("onHeaderValueComplete", EV_HEADER_VALUE_COMPLETE)
+	TJS_LLHTTP_CB("onHeader", EV_HEADER)
 	TJS_LLHTTP_CB("onHeadersComplete", EV_HEADERS_COMPLETE)
 	TJS_LLHTTP_CB("onBody", EV_BODY)
 	TJS_LLHTTP_CB("onMessageComplete", EV_MESSAGE_COMPLETE)
@@ -734,7 +807,7 @@ static const char* skip_ows(const char* cursor, const char* end) {
 	return cursor;
 }
 
-static bool matches_coding(const char* cursor, const char* end, const char* name) {
+static bool matches_token(const char* cursor, const char* end, const char* name) {
 	while (cursor < end && *name) {
 		char letter = *cursor++;
 		if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
@@ -785,7 +858,7 @@ static JSValue tjs_http_accept_encoding(JSContext* ctx, JSValueConst this_val, i
 		const char* coding_end = tail;
 		while (coding_end > name && (coding_end[-1] == ' ' || coding_end[-1] == '\t')) coding_end--;
 		for (int code = 0; code < CODING_COUNT; code++) {
-			if (!matches_coding(name, coding_end, coding_names[code])) continue;
+			if (!matches_token(name, coding_end, coding_names[code])) continue;
 			int weight = coding_quality(tail, limit);
 			if (weight > quality[code]) quality[code] = weight;
 			break;
@@ -857,7 +930,7 @@ void tjs__mod_http_init(JSContext* ctx, JSValue ns) {
 	JS_SetClassProto(ctx, tjs_llhttp_parser_class_id, proto);
 
 	/* constructor */
-	JSValue ctor = JS_NewCFunction2(ctx, tjs_llhttp_parser_ctor, "Parser", 2,
+	JSValue ctor = JS_NewCFunction2(ctx, tjs_llhttp_parser_ctor, "Parser", 3,
 		JS_CFUNC_constructor, 0);
 	JS_SetConstructor(ctx, ctor, proto);
 

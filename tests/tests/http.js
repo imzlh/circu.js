@@ -84,6 +84,33 @@ await test('HTTP request state and callback windows survive byte-split headers a
     }
 });
 
+await test('HTTP header limits follow message and trailer boundaries across arbitrary splits', () => {
+    const head = 'POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n';
+    const body = '40\r\n' + 'a'.repeat(64) + '\r\n0;end=yes\r\n';
+    const trailer = 'X:\t \r\nY: café  \r\n\r\n';
+    const input = encode(head + body + trailer + head + body + trailer);
+    const parser = new Parser(REQUEST, head.length, 2);
+    parser.onUrl = () => {};
+    parser.onBody = () => {};
+    const fields = [];
+    parser.onHeader = (name, value, trailing) => { fields.push([name, value, trailing]); };
+    const expected = [['Transfer-Encoding', 'chunked', false], ['X', '', true], ['Y', 'café  ', true]];
+    for (const size of [1, 7, head.length, input.length]) {
+        parser.reset();
+        fields.length = 0;
+        for (let offset = 0; offset < input.length; offset += size) {
+            const part = input.subarray(offset, offset + size);
+            const result = parser.execute(part);
+            assertEquals(result.name, 'HPE_OK');
+            assertEquals(result.bytesConsumed, part.length);
+        }
+        assertEquals(JSON.stringify(fields), JSON.stringify([...expected, ...expected]));
+    }
+    for (const wire of ['\r\n' + head, head + body + 'X:' + ' '.repeat(head.length), head + body + 'A:\r\nB:\r\nC:\r\n\r\n']) {
+        parser.reset();
+        assertEquals(parser.execute(encode(wire)).name, 'HPE_HEADER_OVERFLOW');
+    }
+});
 await test('HTTP parser callback can replace itself and collect during dispatch', () => {
     const parser = createParser(REQUEST);
     let url = '';
@@ -159,6 +186,19 @@ await test('HTTP pause, upgrade and reset retain exact boundaries without replay
     const invalid = parser.execute(encode('INVALID HTTP FORMAT\r\n\r\n'));
     assert(invalid.errno !== 0);
     assertEquals(strerr(invalid.errno), 'HPE_INVALID_METHOD');
+});
+
+await test('HTTP finish preserves a prior parser error or pause', () => {
+    const paused = createParser(REQUEST);
+    paused.onMessageComplete = () => paused.pause();
+    const pauseResult = paused.execute(encode('GET / HTTP/1.1\r\n\r\n'));
+    assertEquals(pauseResult.name, 'HPE_PAUSED');
+    assertEquals(paused.finish().name, 'HPE_PAUSED');
+
+    const invalid = createParser(REQUEST);
+    const invalidResult = invalid.execute(encode('GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n'));
+    assertEquals(invalidResult.name, 'HPE_INVALID_TRANSFER_ENCODING');
+    assertEquals(invalid.finish().name, 'HPE_INVALID_TRANSFER_ENCODING');
 });
 
 await test('HTTP completion errors propagate at the message boundary and at EOF', () => {
