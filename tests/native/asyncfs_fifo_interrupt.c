@@ -110,8 +110,12 @@ static int fifo_descriptor_count(const struct stat* identity) {
         if (*entry->d_name == '\0' || *end != '\0' || descriptor < 0) continue;
         struct stat current;
         if (fstat((int) descriptor, &current) == 0 &&
-            current.st_dev == identity->st_dev && current.st_ino == identity->st_ino)
+            current.st_dev == identity->st_dev && current.st_ino == identity->st_ino) {
+            int flags = fcntl((int) descriptor, F_GETFL);
+            assert(flags >= 0 && (flags & O_PATH));
+            assert(fcntl((int) descriptor, F_GETFD) == FD_CLOEXEC);
             count++;
+        }
     }
     assert(closedir(directory) == 0);
     return count;
@@ -124,14 +128,17 @@ static int worker_is_opening(pid_t thread_id) {
     FILE* file = fopen(path, "r");
     assert(file != NULL);
     long operation = -1;
-    int scanned = fscanf(file, "%ld", &operation);
+    unsigned long first;
+    unsigned long second;
+    unsigned long third;
+    int scanned = fscanf(file, "%ld %lx %lx %lx", &operation, &first, &second, &third);
     assert(fclose(file) == 0);
-    if (scanned != 1) return 0;
+    if (scanned != 4) return 0;
 #ifdef SYS_open
-    if (operation == SYS_open) return 1;
+    if (operation == SYS_open) return !(second & O_PATH);
 #endif
 #ifdef SYS_openat
-    if (operation == SYS_openat) return 1;
+    if (operation == SYS_openat) return !(third & O_PATH);
 #endif
     return 0;
 }
@@ -391,10 +398,11 @@ static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
         TJS_FreeRuntime(runtime);
         return 0;
     }
-    char rescue_path[256];
-    assert(snprintf(rescue_path, sizeof(rescue_path), "%s.original", fifo) <
+    int rescue_fd = open(fifo, O_PATH | O_CLOEXEC);
+    assert(rescue_fd >= 0);
+    char rescue_path[64];
+    assert(snprintf(rescue_path, sizeof(rescue_path), "/proc/self/fd/%d", rescue_fd) <
            (int) sizeof(rescue_path));
-    assert(link(fifo, rescue_path) == 0);
     assert(chmod(fifo, fifo_mode) == 0);
     struct stat identity;
     assert(stat(fifo, &identity) == 0);
@@ -420,8 +428,12 @@ static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
         assert(uv_hrtime() < deadline);
         uv_sleep(1);
     }
-    assert(fifo_descriptor_count(&identity) == descriptors);
-    if (path_state != FIFO_UNCHANGED) assert(unlink(fifo) == 0);
+    int pinned = !uv__threadpool_interrupt_reserved();
+    assert(fifo_descriptor_count(&identity) == descriptors + pinned);
+    if (path_state != FIFO_UNCHANGED) {
+        assert(unlink(fifo) == 0);
+        assert(fstat(rescue_fd, &identity) == 0 && identity.st_nlink == 0);
+    }
     if (path_state == FIFO_REPLACED) {
         assert(mkfifo(fifo, 0600) == 0);
         struct stat replacement;
@@ -452,7 +464,7 @@ static int check_masked_fifo_teardown(uv_loop_t* restore_loop, const char* fifo,
     mask_state.restoring = 1;
     set_worker_signal_mask(restore_loop, &mask_state);
     assert(mask_state.thread_id == blocked_thread);
-    assert(unlink(rescue_path) == 0);
+    assert(close(rescue_fd) == 0);
     if (path_state != FIFO_UNLINKED) assert(unlink(fifo) == 0);
     assert(mkfifo(fifo, 0666) == 0);
     assert(!rescue.used);
@@ -626,15 +638,19 @@ int main(int argc, char** argv) {
         result = 77;
         goto cleanup;
     }
+    const int path_states[] = { FIFO_UNLINKED, FIFO_REPLACED, FIFO_UNCHANGED };
     if (signal_exhaustion) {
         signal_mask_state_t mask_state = {0};
         set_worker_signal_mask(&state.loop, &mask_state);
         assert(!uv__threadpool_interrupt_reserved());
         assert(uv__threadpool_interrupt_signal() < 0);
-        for (int writing = 0; writing <= 1; writing++) {
-            assert(check_masked_fifo_teardown(&state.loop, fifo, regular_path,
-                                              0, writing, FIFO_UNCHANGED, 0600));
+        for (unsigned index = 0; index < ARRAY_SIZE(path_states); index++) {
+            for (int writing = 0; writing <= 1; writing++) {
+                assert(check_masked_fifo_teardown(&state.loop, fifo, regular_path,
+                                                  0, writing, path_states[index], 0600));
+            }
         }
+        check_masked_open_results(&state.loop, regular_path);
         goto cleanup;
     }
     assert(uv_fs_interrupt_open(NULL) == UV_EINVAL);
@@ -785,7 +801,6 @@ int main(int argc, char** argv) {
     uv_cond_destroy(&timed_out.gate_cond);
     uv_mutex_destroy(&timed_out.gate_mutex);
 
-    const int path_states[] = { FIFO_UNLINKED, FIFO_REPLACED, FIFO_UNCHANGED };
     for (unsigned index = 0; index < ARRAY_SIZE(path_states); index++) {
         for (int writing = 0; writing <= 1; writing++) {
             if (!check_masked_fifo_teardown(&state.loop, fifo, regular_path,
