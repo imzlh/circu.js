@@ -1,4 +1,5 @@
 #include "private.h"
+#define NAPI_VERSION 10
 #include "node_api.h"
 
 #include <stdlib.h>
@@ -32,6 +33,7 @@ typedef struct {
     bool tsfn_finalized;
     bool payload_freed;
     bool reference_finalized;
+    bool string_finalized;
 } TestState;
 
 #ifdef NODEAPI_TEST_FIXTURE
@@ -48,7 +50,7 @@ static void tsfn_call_js(napi_env env, napi_value callback, void *context,
 
 static void tsfn_finalize(napi_env env, void *data, void *hint) {
     (void)env;
-    CHECK(hint == NULL);
+    CHECK(hint == &state);
     CHECK(data == &state);
     CHECK(state.payload_freed);
     CHECK_EQ(uv_thread_join(&state.producer), 0);
@@ -86,6 +88,9 @@ static void timer_fired(uv_timer_t *timer) {
 static void rejected_callback_finalize(napi_env env, void *data, void *hint) {
     CHECK(env == state.env && data == &state && hint == NULL);
     CHECK(!state.rejected_callback_finalized);
+    napi_value global, property;
+    CHECK_EQ(napi_get_global(env, &global), napi_ok);
+    CHECK_EQ(napi_get_named_property(env, global, "setTimeout", &property), napi_cannot_run_js);
     state.rejected_callback_finalized = true;
 }
 
@@ -370,7 +375,7 @@ static void blocking_dispose(napi_env env, napi_value callback, void *context, v
 static void blocking_finalize(napi_env env, void *data, void *hint) {
     (void)env;
     BlockingTsfn *test = data;
-    CHECK(hint == NULL);
+    CHECK(hint == test);
     CHECK(test->disposed);
     CHECK(!test->finalized);
     test->finalized = true;
@@ -503,7 +508,7 @@ static void finalizer_call_js(napi_env env, napi_value callback, void *context, 
 static void finalizer_join(napi_env env, void *data, void *hint) {
     CHECK(env);
     FinalizerTsfn *test = data;
-    CHECK(hint == NULL);
+    CHECK(hint == test);
     CHECK(!test->finalized);
     uv_sem_post(&test->finish);
     CHECK_EQ(uv_thread_join(&test->thread), 0);
@@ -549,14 +554,140 @@ static void test_retired_owner(napi_env env) {
                                          &test->cleanup), napi_ok);
 }
 
-NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env,
-                                                       napi_value exports) {
+static void test_external_memory(napi_env env) {
+    int64_t initial, total;
+    CHECK_EQ(napi_adjust_external_memory(env, 0, &initial), napi_ok);
+    CHECK_EQ(napi_adjust_external_memory(env, 2048, NULL), napi_invalid_arg);
+    CHECK_EQ(napi_adjust_external_memory(env, 4096, &total), napi_ok);
+    CHECK_EQ(total, initial + 4096);
+    CHECK_EQ(napi_adjust_external_memory(env, -1024, &total), napi_ok);
+    CHECK_EQ(total, initial + 3072);
+    CHECK_EQ(napi_adjust_external_memory(env, INT64_MAX, &total), napi_invalid_arg);
+    CHECK_EQ(napi_adjust_external_memory(env, INT64_MIN, &total), napi_invalid_arg);
+    CHECK_EQ(napi_adjust_external_memory(env, -3072, &total), napi_ok);
+    CHECK_EQ(total, initial);
+
+    napi_handle_scope scope;
+    napi_value object;
+    napi_ref weak;
+    CHECK_EQ(napi_open_handle_scope(env, &scope), napi_ok);
+    CHECK_EQ(napi_create_object(env, &object), napi_ok);
+    CHECK_EQ(napi_set_named_property(env, object, "self", object), napi_ok);
+    CHECK_EQ(napi_create_reference(env, object, 0, &weak), napi_ok);
+    CHECK_EQ(napi_close_handle_scope(env, scope), napi_ok);
+    int64_t pressure = INT64_C(1) << 33;
+    CHECK_EQ(napi_adjust_external_memory(env, pressure, &total), napi_ok);
+    CHECK_EQ(total, initial + pressure);
+    CHECK_EQ(napi_open_handle_scope(env, &scope), napi_ok);
+    CHECK_EQ(napi_get_reference_value(env, weak, &object), napi_ok);
+    CHECK_NOT_NULL(object);
+    CHECK_EQ(napi_close_handle_scope(env, scope), napi_ok);
+    CHECK_EQ(napi_create_object(env, &object), napi_ok);
+    CHECK_EQ(napi_get_reference_value(env, weak, &object), napi_ok);
+    CHECK_NULL(object);
+    CHECK_EQ(napi_delete_reference(env, weak), napi_ok);
+    CHECK_EQ(napi_adjust_external_memory(env, -pressure, &total), napi_ok);
+    CHECK_EQ(total, initial);
+}
+
+static void release_string(node_api_basic_env env, void *data, void *hint) {
+    CHECK(env == state.env && data == hint);
+    CHECK(!state.string_finalized && !state.env_finalized);
+    state.string_finalized = true;
+    free(data);
+}
+
+static void test_utf8_replacement(napi_env env) {
+    const char bytes[] = "a\0\xed\xa0\x80\xe2\x82!\xf0\x9f\x98\x80\xf0\x9f\x98";
+    const char16_t units[] = { 'a', 0, 0xfffd, 0xfffd, 0xfffd, 0xfffd, '!', 0xd83d, 0xde00, 0xfffd };
+    const char normalized[] = "a\0\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd!\xf0\x9f\x98\x80\xef\xbf\xbd";
+    napi_value expected, string, key, shared, canonical;
+    bool equal;
+    CHECK_EQ(napi_create_string_utf16(env, units, countof(units), &expected), napi_ok);
+    CHECK_EQ(napi_create_string_utf8(env, bytes, sizeof(bytes) - 1, &string), napi_ok);
+    CHECK_EQ(node_api_create_property_key_utf8(env, bytes, sizeof(bytes) - 1, &key), napi_ok);
+    CHECK_EQ(node_api_symbol_for(env, bytes, sizeof(bytes) - 1, &shared), napi_ok);
+    CHECK_EQ(node_api_symbol_for(env, normalized, sizeof(normalized) - 1, &canonical), napi_ok);
+    CHECK_EQ(napi_strict_equals(env, expected, string, &equal), napi_ok);
+    CHECK(equal);
+    CHECK_EQ(napi_strict_equals(env, expected, key, &equal), napi_ok);
+    CHECK(equal);
+    CHECK_EQ(napi_strict_equals(env, canonical, shared, &equal), napi_ok);
+    CHECK(equal);
+
+    const char16_t source[] = { 0xd800, '!', 0xdc00, 0xd83d, 0xde00 };
+    const char encoded[] = "\xef\xbf\xbd!\xef\xbf\xbd\xf0\x9f\x98\x80";
+    char output[sizeof(encoded)];
+    size_t length;
+    CHECK_EQ(napi_create_string_utf16(env, source, countof(source), &string), napi_ok);
+    CHECK_EQ(napi_get_value_string_utf8(env, string, NULL, 0, NULL), napi_invalid_arg);
+    CHECK_EQ(napi_get_value_string_utf16(env, string, NULL, 0, NULL), napi_invalid_arg);
+    CHECK_EQ(napi_get_value_string_latin1(env, string, NULL, 0, NULL), napi_invalid_arg);
+    CHECK_EQ(napi_get_value_string_utf8(env, string, NULL, 0, &length), napi_ok);
+    CHECK_EQ(length, sizeof(encoded) - 1);
+    CHECK_EQ(napi_get_value_string_utf8(env, string, output, sizeof(output) - 1, &length), napi_ok);
+    CHECK_EQ(length, 7);
+    CHECK_EQ(memcmp(output, encoded, length), 0);
+    CHECK_EQ(output[length], 0);
+    CHECK_EQ(napi_get_value_string_utf8(env, string, output, sizeof(output), NULL), napi_ok);
+    CHECK_EQ(memcmp(output, encoded, sizeof(encoded)), 0);
+}
+
+static void test_symbol_descriptions(napi_env env, napi_value exports) {
+    const char16_t units[] = { 'a', 0, 0xd800 };
+    const char key[] = "42\0\xc3\xa9";
+    napi_value description, local, unnamed, shared, prefix, empty, script, verify, result;
+    CHECK_EQ(napi_create_symbol(env, exports, &result), napi_string_expected);
+    CHECK_EQ(node_api_symbol_for(env, NULL, 1, &result), napi_invalid_arg);
+    CHECK_EQ(node_api_symbol_for(env, key, (size_t)INT32_MAX + 1, &result), napi_invalid_arg);
+    CHECK_EQ(napi_create_string_utf16(env, units, countof(units), &description), napi_ok);
+    CHECK_EQ(napi_create_symbol(env, description, &local), napi_ok);
+    CHECK_EQ(napi_create_symbol(env, NULL, &unnamed), napi_ok);
+    CHECK_EQ(node_api_symbol_for(env, key, sizeof(key) - 1, &shared), napi_ok);
+    CHECK_EQ(node_api_symbol_for(env, key, NAPI_AUTO_LENGTH, &prefix), napi_ok);
+    CHECK_EQ(node_api_symbol_for(env, NULL, 0, &empty), napi_ok);
+
+    CHECK_EQ(napi_create_string_utf8(env,
+        "(local, unnamed, shared, prefix, empty) => "
+        "local.description === 'a\\0\\ud800' && Symbol.keyFor(local) === undefined && "
+        "unnamed.description === undefined && shared === Symbol.for('42\\0\\xe9') && "
+        "prefix === Symbol.for('42') && empty === Symbol.for('')", NAPI_AUTO_LENGTH, &script), napi_ok);
+    CHECK_EQ(napi_run_script(env, script, &verify), napi_ok);
+    napi_value symbols[] = { local, unnamed, shared, prefix, empty };
+    CHECK_EQ(napi_call_function(env, exports, verify, countof(symbols), symbols, &result), napi_ok);
+    bool valid;
+    CHECK_EQ(napi_get_value_bool(env, result, &valid), napi_ok);
+    CHECK(valid);
+}
+
+static void test_external_string_slice(napi_env env, napi_value exports) {
+    size_t length = 2048;
+    char *text = malloc(length);
+    CHECK(text);
+    memset(text, 0xe9, length);
+    text[1] = 'x';
+    bool copied = true;
+    napi_value input, source, slice, output;
+    CHECK_EQ(node_api_create_external_string_latin1(env, text, length, release_string,
+                                                   text, &input, &copied), napi_ok);
+    CHECK(!copied && !state.string_finalized);
+    CHECK_EQ(napi_create_string_utf8(env, "text => text.slice(1, -1)", NAPI_AUTO_LENGTH, &source), napi_ok);
+    CHECK_EQ(napi_run_script(env, source, &slice), napi_ok);
+    CHECK_EQ(napi_call_function(env, exports, slice, 1, &input, &output), napi_ok);
+    CHECK_EQ(napi_set_named_property(env, exports, "slice", output), napi_ok);
+}
+
+NAPI_MODULE_INIT() {
     CHECK_EQ(uv_sem_init(&state.ready, 0), 0);
     CHECK_EQ(uv_sem_init(&state.closing, 0), 0);
     CHECK_EQ(uv_sem_init(&state.remove_ready, 0), 0);
     CHECK_EQ(uv_sem_init(&state.execute_started, 0), 0);
     CHECK_EQ(uv_sem_init(&state.execute_finish, 0), 0);
     state.env = env;
+    test_external_memory(env);
+    test_external_string_slice(env, exports);
+    test_utf8_replacement(env);
+    test_symbol_descriptions(env, exports);
     CHECK_EQ(napi_set_instance_data(env, &state, instance_finalize, NULL), napi_ok);
     test_reference_cleanup_reentry(env, &self_deleting_reference, false);
     test_reference_cleanup_reentry(env, &successor_deleting_reference, true);
@@ -614,6 +745,7 @@ NAPI_MODULE_EXPORT void nodeapi_fixture_check(void) {
     CHECK(state.env_finalized);
     CHECK(state.work_completed && state.tsfn_finalized && state.payload_freed);
     CHECK(state.reference_finalized);
+    CHECK(state.string_finalized);
     CHECK(self_deleting_reference.reference == NULL);
     CHECK_EQ(self_deleting_reference.finalized, 1);
     CHECK(successor_deleting_reference.reference == NULL);
@@ -682,6 +814,12 @@ int main(int argc, char **argv) {
     JSValue result = JS_Call(ctx, dlopen, ns, 1, &path);
     if (JS_IsException(result)) TJS_DumpException(ctx);
     CHECK(!JS_IsException(result));
+    JSValue slice = JS_GetPropertyStr(ctx, result, "slice");
+    size_t length;
+    const uint16_t *text = JS_ToCStringLenUTF16(ctx, &length, slice);
+    CHECK(text && length == 2046 && text[0] == 'x' && text[2045] == 0xe9);
+    JS_FreeCStringUTF16(ctx, text);
+    JS_FreeValue(ctx, slice);
     void (*prepare_closing_tsfn)(void) = NULL;
     CHECK_EQ(uv_dlsym(&fixture, "nodeapi_fixture_prepare_closing_tsfn",
                       (void **)&prepare_closing_tsfn), 0);

@@ -16,8 +16,6 @@
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
  */
 
-/* Request the full v9 surface from the public headers. Must precede includes. */
-#define NAPI_VERSION 9
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +29,7 @@
 #include "capability.h"
 #include "tjs.h"
 #include "mem.h"
+#include "utf8.h"
 
 #include <uv.h>
 #include <string.h>
@@ -46,6 +45,7 @@
 
 /* We are the host: do NOT define BUILDING_NODE_EXTENSION, so NAPI_EXTERN
  * expands to the export decoration. */
+#define NAPI_VERSION TJS_NAPI_VERSION
 #include "../deps/nodeapi/node_api.h"
 
 /* Internal structures */
@@ -325,8 +325,12 @@ struct napi_env__ {
     int api_version;                  /* from node_api_module_get_api_version_v1 */
     char *filename;                   /* module path, for node_api_get_module_file_name */
     TJSDynLib *dynlib;                /* owning Node-API image */
-    int refcount;                     /* keepalive (async work, tsfn, refs) */
-    bool registered_finalizer;
+    uv_idle_t finalizer_idle;
+    struct list_head attached_finalizers;
+    struct list_head pending_finalizers;
+    struct list_head released_refs;
+    bool in_finalizer;
+    bool values_released;
     bool cleanup_done;
     bool cleanup_lock_initialized;
     bool linked;
@@ -354,6 +358,8 @@ typedef struct {
     void *data;
     napi_finalize finalize_cb;
     void *finalize_hint;
+    struct list_head link;
+    napi_ref reference;
     /* optional type tag (napi_type_tag_object) */
     bool has_tag;
     napi_type_tag tag;
@@ -378,11 +384,10 @@ struct napi_callback_info__ {
 };
 
 struct napi_ref__ {
-    napi_env env;
-    JSValue value;            /* strong ref; retained when count>0 */
-    JSValue weakref;          /* WeakRef object for object targets at count==0 */
+    JSValue value;
+    JSValue weakref;
+    napi_ext_payload *finalizer;
     uint32_t count;
-    bool ownership_es5;       /* unused; reserved */
     struct list_head link;
 };
 
@@ -477,13 +482,6 @@ typedef struct napi_async_cleanup_hook_handle__ {
     bool running;
 } napi_async_cleanup_entry;
 
-typedef struct {
-    napi_env env;
-    napi_finalize finalize_cb;
-    void *finalize_hint;
-    bool free_data;
-} napi_ab_payload;
-
 /* Process-wide class ids and thread-local registries */
 
 static JSClassID napi_ext_class_id;   /* external + wrap carriers */
@@ -505,6 +503,9 @@ static thread_local bool legacy_node_module_pending = false;
 static napi_value napi_add_handle(napi_env env, JSValue owned);
 static napi_status napi_set_error(napi_env env, napi_status status);
 static void napi_capture_exception(napi_env env);
+static void napi_handle_callback_exception(napi_env env, bool enforce);
+static napi_handle_scope napi_scope_open(napi_env env, bool escapable);
+static void napi_scope_close(napi_env env, napi_handle_scope scope);
 static void napi_free_handle_blocks(napi_env env, napi_hs_block *b);
 static void napi_free_deferred_handles(napi_env env);
 static JSValue napi_fn_call(JSContext *ctx, JSValueConst func_obj,
@@ -682,7 +683,10 @@ static napi_status napi_set_error(napi_env env, napi_status status) {
 /* check args; on failure return invalid_arg */
 #define NAPI_CHECK_ARG(env, a)  do { if ((a) == NULL) return NAPI_RET((env), napi_invalid_arg); } while (0)
 #define NAPI_CHECK_ENV(env)     do { if ((env) == NULL) return napi_invalid_arg; } while (0)
-#define NAPI_CHECK_JS(env)      do { if ((env)->cleanup_done || (env)->trt->freeing) return NAPI_RET((env), napi_cannot_run_js); } while (0)
+#define NAPI_CHECK_JS(env) do { \
+    if ((env)->cleanup_done || (env)->trt->freeing) \
+        return NAPI_RET((env), (env)->api_version >= 10 ? napi_cannot_run_js : napi_pending_exception); \
+} while (0)
 
 /* If a QuickJS call raised, fold it into the pending exception and return
  * napi_pending_exception. */
@@ -699,16 +703,6 @@ static void napi_capture_exception(napi_env env) {
 
 /* Class registration (external / wrap carriers) */
 
-static void napi_ext_finalizer(JSRuntime *rt, JSValue val) {
-    napi_ext_payload *p = JS_GetOpaque(val, napi_ext_class_id);
-    if (!p) return;
-    if (p->finalize_cb) {
-        /* Finalizers may call napi APIs; running JS here is restricted. */
-        p->finalize_cb(p->env, p->data, p->finalize_hint);
-    }
-    free(p);
-}
-
 static void napi_func_finalizer(JSRuntime *rt, JSValue val) {
     napi_cb_bundle *b = JS_GetOpaque(val, napi_func_class_id);
     if (b) free(b);
@@ -719,17 +713,90 @@ static void napi_func_bundle_finalize(napi_env env, void *data, void *hint) {
     free(data);
 }
 
+static void napi_disarm_finalizer(napi_ext_payload *payload) {
+    if (payload->reference) {
+        payload->reference->finalizer = NULL;
+        payload->reference = NULL;
+    }
+    payload->finalize_cb = NULL;
+}
+
+static void napi_invoke_finalizer(napi_ext_payload *payload) {
+    napi_env env = payload->env;
+    napi_finalize callback = payload->finalize_cb;
+    if (!callback) return;
+    napi_disarm_finalizer(payload);
+    napi_handle_scope scope = napi_scope_open(env, false);
+    bool previous = env->in_finalizer;
+    env->in_finalizer = true;
+    callback(env, payload->data, payload->finalize_hint);
+    env->in_finalizer = previous;
+    if (!env->cleanup_done && !env->trt->freeing)
+        napi_handle_callback_exception(env, true);
+    napi_scope_close(env, scope);
+}
+
+static void napi_drain_finalizers(napi_env env) {
+    while (!list_empty(&env->pending_finalizers)) {
+        napi_ext_payload *payload = list_entry(env->pending_finalizers.next, napi_ext_payload, link);
+        list_del(&payload->link);
+        napi_invoke_finalizer(payload);
+        free(payload);
+    }
+}
+
+static void napi_finalizer_idle(uv_idle_t *idle) {
+    napi_env env = idle->data;
+    uv_idle_stop(idle);
+    if (!env->trt->freeing && !env->cleanup_done)
+        napi_drain_finalizers(env);
+}
+
+static void napi_release_payload(JSRuntime *rt, void *opaque) {
+    (void)rt;
+    napi_ext_payload *payload = opaque;
+    if (!payload) return;
+    if (payload->link.prev) list_del(&payload->link);
+    napi_env env = payload->env;
+    if (payload->finalize_cb == napi_func_bundle_finalize) {
+        napi_func_bundle_finalize(env, payload->data, NULL);
+    } else if (payload->finalize_cb) {
+        if (!env->cleanup_done && !env->trt->freeing) {
+            if (list_empty(&env->pending_finalizers))
+                uv_idle_start(&env->finalizer_idle, napi_finalizer_idle);
+            list_add_tail(&payload->link, &env->pending_finalizers);
+            return;
+        }
+        napi_invoke_finalizer(payload);
+    }
+    free(payload);
+}
+
+static void napi_ext_finalizer(JSRuntime *rt, JSValue val) {
+    napi_release_payload(rt, JS_GetOpaque(val, napi_ext_class_id));
+}
+
+static napi_ext_payload *napi_new_payload(napi_env env, void *data,
+                                          napi_finalize callback, void *hint) {
+    napi_ext_payload *payload = calloc(1, sizeof(*payload));
+    if (payload) {
+        payload->env = env;
+        payload->data = data;
+        payload->finalize_cb = callback;
+        payload->finalize_hint = hint;
+    }
+    return payload;
+}
+
 /* Build an external-carrier JSValue (owned). */
 static JSValue napi_make_ext(napi_env env, void *data,
                              napi_finalize finalize_cb, void *finalize_hint) {
-    napi_ext_payload *p = calloc(1, sizeof(*p));
+    napi_ext_payload *p = napi_new_payload(env, data, finalize_cb, finalize_hint);
     if (!p) return JS_ThrowOutOfMemory(env->ctx);
-    p->env = env;
-    p->data = data;
-    p->finalize_cb = finalize_cb;
-    p->finalize_hint = finalize_hint;
     JSValue obj = JS_NewObjectClass(env->ctx, napi_ext_class_id);
     if (JS_IsException(obj)) { free(p); return obj; }
+    if (finalize_cb && finalize_cb != napi_func_bundle_finalize)
+        list_add_tail(&p->link, &env->attached_finalizers);
     JS_SetOpaque(obj, p);
     return obj;
 }
@@ -751,7 +818,9 @@ static napi_env napi_env_new(JSContext *ctx, const char *filename, int api_versi
     env->api_version = api_version;
     env->filename = filename ? strdup(filename) : NULL;
     env->dynlib = dynlib;
-    env->refcount = 1;
+    init_list_head(&env->pending_finalizers);
+    init_list_head(&env->attached_finalizers);
+    init_list_head(&env->released_refs);
     init_list_head(&env->refs);
     init_list_head(&env->tsfns);
     init_list_head(&env->cleanup_hooks);
@@ -763,10 +832,16 @@ static napi_env napi_env_new(JSContext *ctx, const char *filename, int api_versi
         return NULL;
     }
     env->cleanup_lock_initialized = true;
+    if (JS_AddRuntimeFinalizer(JS_GetRuntime(ctx), napi_run_runtime_finalizer, env) < 0) {
+        uv_mutex_destroy(&env->cleanup_mutex);
+        free(env->filename);
+        free(env);
+        return NULL;
+    }
+    CHECK_EQ(uv_idle_init(env->loop, &env->finalizer_idle), 0);
+    env->finalizer_idle.data = env;
     list_add_tail(&env->link, &napi_envs);
     env->linked = true;
-
-    JS_AddRuntimeFinalizer(JS_GetRuntime(ctx), napi_run_runtime_finalizer, env);
     return env;
 }
 
@@ -782,6 +857,7 @@ static void napi_env_cleanup(napi_env env) {
     uv_mutex_unlock(&env->cleanup_mutex);
 
     if (run_cleanup) {
+        uv_close((uv_handle_t *)&env->finalizer_idle, NULL);
 
         /* Close TSFNs before invoking async cleanup hooks. A hook commonly
          * wakes producer threads; those calls must observe napi_closing
@@ -850,6 +926,8 @@ static void napi_env_cleanup(napi_env env) {
 /* Keep references and handle scopes alive through native completion/cleanup
  * callbacks. They may still delete references or release addon-owned data. */
 static void napi_env_release_values(napi_env env) {
+    if (env->values_released) return;
+    napi_drain_finalizers(env);
     if (!JS_IsUninitialized(env->pending_exception))
         JS_FreeValue(env->ctx, env->pending_exception);
     env->pending_exception = JS_UNINITIALIZED;
@@ -857,11 +935,18 @@ static void napi_env_release_values(napi_env env) {
     while (!list_empty(&env->refs)) {
         napi_ref ref = list_entry(env->refs.next, struct napi_ref__, link);
         list_del(&ref->link);
+        list_add_tail(&ref->link, &env->released_refs);
         napi_ref_clear_values(env, ref);
         /* NOT freed here: addon finalizers run after env cleanup and may still
          * call napi_delete_reference(); freeing here is a double free. */
     }
 
+    while (!list_empty(&env->attached_finalizers)) {
+        napi_ext_payload *payload = list_entry(env->attached_finalizers.next, napi_ext_payload, link);
+        list_del(&payload->link);
+        napi_invoke_finalizer(payload);
+    }
+    env->values_released = true;
     napi_hs_block *b = env->orphan_handles;
     env->orphan_handles = NULL;
     while (b) {
@@ -912,6 +997,11 @@ static void napi_env_free(napi_env env) {
     if (env->instance_finalize_cb) {
         env->instance_finalize_cb(env, env->instance_data, env->instance_finalize_hint);
         env->instance_finalize_cb = NULL;
+    }
+    while (!list_empty(&env->released_refs)) {
+        napi_ref ref = list_entry(env->released_refs.next, struct napi_ref__, link);
+        list_del(&ref->link);
+        free(ref);
     }
     if (env->cleanup_lock_initialized) {
         uv_mutex_destroy(&env->cleanup_mutex);
@@ -1039,6 +1129,7 @@ static void napi_free_deferred_handles(napi_env env) {
 
 static void napi_scope_close(napi_env env, napi_handle_scope s) {
     if (!s) return;  /* scope open failed (OOM); nothing was pushed */
+    env->open_scope = s->parent;
     napi_hs_block *b = s->head;
     if (b && env->callback_depth > 0) {
         napi_hs_block *tail = b;
@@ -1048,7 +1139,6 @@ static void napi_scope_close(napi_env env, napi_handle_scope s) {
     } else {
         napi_free_handle_blocks(env, b);
     }
-    env->open_scope = s->parent;
     free(s);
 }
 
@@ -1131,38 +1221,50 @@ NAPI_EXTERN napi_status NAPI_CDECL napi_throw(napi_env env, napi_value error) {
     return NAPI_OK(env);
 }
 
-static napi_status napi_throw_named(napi_env env, const char *error_type,
+static napi_status napi_throw_named(napi_env env,
+                                    JSValue (*create)(JSContext *, const char *, ...),
                                     const char *code, const char *msg) {
+    NAPI_CHECK_ENV(env);
     NAPI_CHECK_JS(env);
-    JSValue err = JS_NewError(env->ctx);
-    if (msg) JS_SetPropertyStr(env->ctx, err, "message", JS_NewString(env->ctx, msg));
-    if (error_type)
-        JS_SetPropertyStr(env->ctx, err, "name", JS_NewString(env->ctx, error_type));
-    if (code) JS_SetPropertyStr(env->ctx, err, "code", JS_NewString(env->ctx, code));
-    if (NAPI_PENDING(env)) { JS_FreeValue(env->ctx, err); return NAPI_RET(env, napi_pending_exception); }
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
+    NAPI_CHECK_ARG(env, msg);
+    JSValue err = create(env->ctx, "%s", "");
+    if (JS_IsException(err)) {
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    JSValue message = JS_NewString(env->ctx, msg);
+    if (JS_IsException(message) || JS_DefinePropertyValueStr(env->ctx, err, "message", message,
+                                                            JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
+        goto fail;
+    if (code) {
+        JSValue value = JS_NewString(env->ctx, code);
+        if (JS_IsException(value) || JS_DefinePropertyValueStr(env->ctx, err, "code", value, JS_PROP_C_W_E) < 0)
+            goto fail;
+    }
     env->pending_exception = err;
     return NAPI_OK(env);
+fail:
+    JS_FreeValue(env->ctx, err);
+    napi_capture_exception(env);
+    return NAPI_RET(env, napi_pending_exception);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_throw_error(napi_env env, const char *code, const char *msg) {
-    NAPI_CHECK_ENV(env);
-    return napi_throw_named(env, "Error", code, msg);
+    return napi_throw_named(env, JS_NewPlainError, code, msg);
 }
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_throw_type_error(napi_env env, const char *code, const char *msg) {
-    NAPI_CHECK_ENV(env);
-    return napi_throw_named(env, "TypeError", code, msg);
+    return napi_throw_named(env, JS_NewTypeError, code, msg);
 }
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_throw_range_error(napi_env env, const char *code, const char *msg) {
-    NAPI_CHECK_ENV(env);
-    return napi_throw_named(env, "RangeError", code, msg);
+    return napi_throw_named(env, JS_NewRangeError, code, msg);
 }
 NAPI_EXTERN napi_status NAPI_CDECL
 node_api_throw_syntax_error(napi_env env, const char *code, const char *msg) {
-    NAPI_CHECK_ENV(env);
-    return napi_throw_named(env, "SyntaxError", code, msg);
+    return napi_throw_named(env, JS_NewSyntaxError, code, msg);
 }
 
 static napi_status napi_create_error_named(napi_env env, const char *name,
@@ -1243,12 +1345,33 @@ napi_fatal_error(const char *location, size_t location_len,
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_fatal_exception(napi_env env, napi_value err) {
     NAPI_CHECK_ENV(env);
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
     NAPI_CHECK_ARG(env, err);
     NAPI_CHECK_JS(env);
-    /* Surface as an uncaught exception. */
-    JS_Throw(env->ctx, JS_DupValue(env->ctx, v(err)));
-    TJS_DumpException(env->ctx);
+    tjs__handle_job_exception(env->ctx, v(err));
     return NAPI_OK(env);
+}
+
+static void napi_handle_callback_exception(napi_env env, bool enforce) {
+    if (!NAPI_PENDING(env)) return;
+    JSValue error = env->pending_exception;
+    env->pending_exception = JS_UNINITIALIZED;
+    if (env->cleanup_done || env->trt->freeing) {
+        JS_FreeValue(env->ctx, error);
+        return;
+    }
+    if (enforce || env->api_version >= 10 || JS_IsUncatchableError(error)) {
+        tjs__handle_job_exception(env->ctx, error);
+    } else {
+        JSValue result = TJS_EvBusEmit(env->ctx, "nodeapi", "uncaughtCallback", JS_UNDEFINED);
+        if (JS_IsException(result)) {
+            JSValue warning_error = JS_GetException(env->ctx);
+            tjs__handle_job_exception(env->ctx, warning_error);
+            JS_FreeValue(env->ctx, warning_error);
+        }
+        JS_FreeValue(env->ctx, result);
+    }
+    JS_FreeValue(env->ctx, error);
 }
 
 /* Singletons & basic value creation */
@@ -1270,9 +1393,9 @@ napi_get_null(napi_env env, napi_value *result) {
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_get_global(napi_env env, napi_value *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
+    if (!env->in_finalizer || env->values_released) NAPI_CHECK_JS(env);
     *result = napi_add_handle(env, JS_GetGlobalObject(env->ctx));
-    return NAPI_OK(env);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
 }
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_get_boolean(napi_env env, bool value, napi_value *result) {
@@ -1349,50 +1472,181 @@ napi_create_bigint_uint64(napi_env env, uint64_t value, napi_value *result) {
     return NAPI_OK(env);
 }
 
+typedef enum {
+    NAPI_STRING_UTF8,
+    NAPI_STRING_LATIN1,
+    NAPI_STRING_UTF16,
+} napi_string_encoding;
+
+static napi_status napi_check_string(napi_env env, const void *str, size_t *length,
+                                     napi_string_encoding encoding, napi_value *result) {
+    NAPI_CHECK_ENV(env);
+    NAPI_CHECK_ARG(env, result);
+    if (*length != 0) NAPI_CHECK_ARG(env, str);
+    NAPI_CHECK_JS(env);
+    if (*length == NAPI_AUTO_LENGTH) {
+        if (encoding == NAPI_STRING_UTF16) {
+            const char16_t *units = str;
+            size_t count = 0;
+            while (units[count]) count++;
+            *length = count;
+        } else {
+            *length = strlen(str);
+        }
+    }
+    if (*length > INT32_MAX) return NAPI_RET(env, napi_invalid_arg);
+    return napi_ok;
+}
+
+static JSValue napi_new_utf8(JSContext *ctx, const char *str, size_t length) {
+    const uint8_t *bytes = (const uint8_t *)str;
+    size_t offset = 0;
+    while (offset < length && bytes[offset] < 0x80) offset++;
+    if (offset == length) return JS_NewStringLatin1(ctx, str, length);
+
+    uint16_t *units = NULL;
+    size_t start = 0, written = 0;
+    while (offset < length) {
+        size_t width;
+        if (utf8_failure_kind(bytes + offset, length - offset, &width) != 0) {
+            if (!units) {
+                units = js_malloc(ctx, length * sizeof(*units));
+                if (!units) return JS_EXCEPTION;
+            }
+            written += utf8_decode_buf16(units + written, length - written, str + start, offset - start);
+            units[written++] = 0xfffd;
+            start = offset + width;
+        }
+        offset += width;
+    }
+    if (!units) return JS_NewStringLen(ctx, str, length);
+    written += utf8_decode_buf16(units + written, length - written, str + start, length - start);
+    JSValue result = JS_NewStringUTF16(ctx, units, written);
+    js_free(ctx, units);
+    return result;
+}
+
+static napi_status napi_make_string(napi_env env, const void *str, size_t length,
+                                    napi_string_encoding encoding, bool property_key,
+                                    napi_value *result) {
+    napi_status status = napi_check_string(env, str, &length, encoding, result);
+    if (status != napi_ok) return status;
+    JSContext *ctx = env->ctx;
+    JSValue string;
+    if (encoding == NAPI_STRING_UTF16) {
+        string = JS_NewStringUTF16(ctx, str, length);
+    } else if (encoding == NAPI_STRING_LATIN1) {
+        string = JS_NewStringLatin1(ctx, str, length);
+    } else {
+        string = napi_new_utf8(ctx, str, length);
+    }
+    if (property_key && !JS_IsException(string)) {
+        JSAtom atom = JS_ValueToAtom(ctx, string);
+        JS_FreeValue(ctx, string);
+        if (atom == JS_ATOM_NULL) {
+            if (!JS_HasException(ctx)) return NAPI_RET(env, napi_generic_failure);
+            string = JS_EXCEPTION;
+        } else {
+            string = JS_AtomToString(ctx, atom);
+            JS_FreeAtom(ctx, atom);
+        }
+    }
+    if (JS_IsException(string)) {
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    *result = napi_add_handle(env, string);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
+}
+
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_string_utf8(napi_env env, const char *str, size_t length, napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
-    size_t len = (length == NAPI_AUTO_LENGTH) ? strlen(str) : length;
-    *result = napi_add_handle(env, JS_NewStringLen(env->ctx, str, len));
-    return NAPI_OK(env);
+    return napi_make_string(env, str, length, NAPI_STRING_UTF8, false, result);
 }
+
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_string_latin1(napi_env env, const char *str, size_t length, napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
-    size_t len = (length == NAPI_AUTO_LENGTH) ? strlen(str) : length;
-    /* latin1 -> utf16 -> string */
-    if (len > SIZE_MAX / sizeof(uint16_t)) return napi_generic_failure;
-    uint16_t *buf = malloc(sizeof(uint16_t) * (len ? len : 1));
-    if (!buf) return napi_generic_failure;
-    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t) str[i];
-    JSValue s = JS_NewStringUTF16(env->ctx, buf, len);
-    free(buf);
-    *result = napi_add_handle(env, s);
-    return NAPI_OK(env);
+    return napi_make_string(env, str, length, NAPI_STRING_LATIN1, false, result);
 }
+
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_string_utf16(napi_env env, const char16_t *str, size_t length, napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
-    size_t len = length;
-    if (length == NAPI_AUTO_LENGTH) { len = 0; while (str[len]) len++; }
-    JSValue s = JS_NewStringUTF16(env->ctx, (const uint16_t *) str, len);
-    *result = napi_add_handle(env, s);
+    return napi_make_string(env, str, length, NAPI_STRING_UTF16, false, result);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_property_key_latin1(napi_env env, const char *str, size_t length, napi_value *result) {
+    return napi_make_string(env, str, length, NAPI_STRING_LATIN1, true, result);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_property_key_utf8(napi_env env, const char *str, size_t length, napi_value *result) {
+    return napi_make_string(env, str, length, NAPI_STRING_UTF8, true, result);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_property_key_utf16(napi_env env, const char16_t *str, size_t length, napi_value *result) {
+    return napi_make_string(env, str, length, NAPI_STRING_UTF16, true, result);
+}
+
+static napi_status napi_make_external_string(napi_env env, void *str, size_t length,
+                                             napi_string_encoding encoding,
+                                             node_api_basic_finalize finalize_callback,
+                                             void *finalize_hint, napi_value *result, bool *copied) {
+    napi_status status = napi_check_string(env, str, &length, encoding, result);
+    if (status != napi_ok) return status;
+    napi_value handle = napi_add_handle(env, JS_UNDEFINED);
+    if (!handle) return NAPI_RET(env, napi_generic_failure);
+    napi_ext_payload *payload = NULL;
+    if (finalize_callback) {
+        payload = napi_new_payload(env, str, finalize_callback, finalize_hint);
+        if (!payload) return NAPI_RET(env, napi_generic_failure);
+    }
+    JSValue string = JS_NewExternalString(env->ctx, str, length, encoding == NAPI_STRING_UTF16,
+                                          payload ? napi_release_payload : NULL, payload);
+    if (JS_IsException(string)) {
+        free(payload);
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    *(JSValue *)handle = string;
+    *result = handle;
+    if (copied) *copied = false;
     return NAPI_OK(env);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_external_string_latin1(napi_env env, char *str, size_t length,
+                                       node_api_basic_finalize finalize_callback,
+                                       void *finalize_hint, napi_value *result, bool *copied) {
+    return napi_make_external_string(env, str, length, NAPI_STRING_LATIN1,
+                                     finalize_callback, finalize_hint, result, copied);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_external_string_utf16(napi_env env, char16_t *str, size_t length,
+                                      node_api_basic_finalize finalize_callback,
+                                      void *finalize_hint, napi_value *result, bool *copied) {
+    return napi_make_external_string(env, str, length, NAPI_STRING_UTF16,
+                                     finalize_callback, finalize_hint, result, copied);
+}
+
+static napi_status napi_finish_symbol(napi_env env, JSValue symbol, napi_value *result) {
+    if (JS_IsException(symbol)) {
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    *result = napi_add_handle(env, symbol);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_symbol(napi_env env, napi_value description, napi_value *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_JS(env);
-    const char *desc = NULL;
-    if (description) desc = JS_ToCString(env->ctx, v(description));
-    JSValue sym = JS_NewSymbol(env->ctx, desc ? desc : "", false);
-    if (desc) JS_FreeCString(env->ctx, desc);
-    *result = napi_add_handle(env, sym);
-    return NAPI_OK(env);
+    if (description && !JS_IsString(v(description))) return NAPI_RET(env, napi_string_expected);
+    JSValueConst text = description ? v(description) : JS_UNDEFINED;
+    return napi_finish_symbol(env, JS_NewSymbolFromValue(env->ctx, text, false), result);
 }
 
 /* typeof / value readers / coercion */
@@ -1486,6 +1740,7 @@ napi_get_value_string_utf8(napi_env env, napi_value value, char *buf, size_t buf
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value);
     NAPI_CHECK_JS(env);
     if (!JS_IsString(v(value))) return NAPI_RET(env, napi_string_expected);
+    if (!buf) NAPI_CHECK_ARG(env, result);
     size_t len = 0;
     const char *s = JS_ToCStringLen(env->ctx, &len, v(value));
     if (!s) { napi_capture_exception(env); return NAPI_RET(env, napi_string_expected); }
@@ -1498,6 +1753,12 @@ napi_get_value_string_utf8(napi_env env, napi_value value, char *buf, size_t buf
             while (n > 0 && ((unsigned char) s[n] & 0xC0) == 0x80) n--;
         }
         memcpy(buf, s, n);
+        for (size_t offset = 0; offset + 2 < n; offset++) {
+            if ((uint8_t)buf[offset] == 0xed && (uint8_t)buf[offset + 1] >= 0xa0) {
+                memcpy(buf + offset, "\xef\xbf\xbd", 3);
+                offset += 2;
+            }
+        }
         buf[n] = '\0';
         if (result) *result = n;
     } else if (result) {
@@ -1511,6 +1772,7 @@ napi_get_value_string_latin1(napi_env env, napi_value value, char *buf, size_t b
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value);
     NAPI_CHECK_JS(env);
     if (!JS_IsString(v(value))) return NAPI_RET(env, napi_string_expected);
+    if (!buf) NAPI_CHECK_ARG(env, result);
     size_t len = 0;
     const uint16_t *s = JS_ToCStringLenUTF16(env->ctx, &len, v(value));
     if (!s) { napi_capture_exception(env); return NAPI_RET(env, napi_string_expected); }
@@ -1532,6 +1794,7 @@ napi_get_value_string_utf16(napi_env env, napi_value value, char16_t *buf, size_
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value);
     NAPI_CHECK_JS(env);
     if (!JS_IsString(v(value))) return NAPI_RET(env, napi_string_expected);
+    if (!buf) NAPI_CHECK_ARG(env, result);
     size_t len = 0;
     const uint16_t *s = JS_ToCStringLenUTF16(env->ctx, &len, v(value));
     if (!s) { napi_capture_exception(env); return NAPI_RET(env, napi_string_expected); }
@@ -2132,11 +2395,17 @@ napi_define_class(napi_env env, const char *utf8name, size_t length,
 
 /* Wrap / unwrap / external / type tags */
 
-/* A failed napi_wrap/add_finalizer leaves ownership with the caller; running
- * finalize_cb here as well is a double free. */
-static void napi_disarm_ext(JSValue carrier) {
-    napi_ext_payload *p = JS_GetOpaque(carrier, napi_ext_class_id);
-    if (p) p->finalize_cb = NULL;
+static napi_status napi_attach_finalizer(napi_env env, napi_value object, napi_ext_payload *payload,
+                                         napi_finalize callback, napi_ref *result) {
+    if (result) {
+        napi_status status = napi_create_reference(env, object, 0, result);
+        if (status != napi_ok) return status;
+        payload->reference = *result;
+        (*result)->finalizer = payload;
+    }
+    payload->finalize_cb = callback;
+    if (callback) list_add_tail(&payload->link, &env->attached_finalizers);
+    return NAPI_OK(env);
 }
 
 /* Forward decl: definition sits below napi_unwrap; keeps the call well-typed. */
@@ -2147,15 +2416,12 @@ napi_wrap(napi_env env, napi_value js_object, void *native_object,
           napi_finalize finalize_cb, void *finalize_hint, napi_ref *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, js_object);
     NAPI_CHECK_JS(env);
-    JSValue carrier = napi_make_ext(env, native_object, finalize_cb, finalize_hint);
-    if (JS_IsException(carrier)) { napi_capture_exception(env); return NAPI_RET(env, napi_generic_failure); }
+    if (!JS_IsObject(v(js_object)) || (result && !finalize_cb)) return NAPI_RET(env, napi_invalid_arg);
     /* attach as a non-enumerable hidden property */
     JSAtom atom = JS_NewAtom(env->ctx, NAPI_WRAP_PROP);
     int has_wrap = JS_HasProperty(env->ctx, v(js_object), atom);
     if (has_wrap < 0) {
         JS_FreeAtom(env->ctx, atom);
-        napi_disarm_ext(carrier);
-        JS_FreeValue(env->ctx, carrier);
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
@@ -2165,28 +2431,29 @@ napi_wrap(napi_env env, napi_value js_object, void *native_object,
         napi_ext_payload *old = napi_get_wrap_payload(env, js_object);
         if (old && !old->wrapped) {
             JS_FreeAtom(env->ctx, atom);
-            napi_disarm_ext(carrier);
-            JS_FreeValue(env->ctx, carrier);
+            napi_status status = napi_attach_finalizer(env, js_object, old, finalize_cb, result);
+            if (status != napi_ok) return status;
             old->data = native_object;
-            old->finalize_cb = finalize_cb;
             old->finalize_hint = finalize_hint;
             old->wrapped = true;
-            if (result) return napi_create_reference(env, js_object, 0, result);
             return NAPI_OK(env);
         }
         JS_FreeAtom(env->ctx, atom);
-        napi_disarm_ext(carrier);
-        JS_FreeValue(env->ctx, carrier);
         return NAPI_RET(env, napi_invalid_arg);
     }
-    /* Disarm across the define: it consumes and frees the carrier on failure. */
+    JSValue carrier = napi_make_ext(env, native_object, NULL, finalize_hint);
+    if (JS_IsException(carrier)) {
+        JS_FreeAtom(env->ctx, atom);
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_generic_failure);
+    }
     napi_ext_payload *payload = JS_GetOpaque(carrier, napi_ext_class_id);
-    if (payload) payload->finalize_cb = NULL;
-    int def_rc = JS_DefinePropertyValue(env->ctx, v(js_object), atom, carrier,
+    int def_rc = JS_DefinePropertyValue(env->ctx, v(js_object), atom, JS_DupValue(env->ctx, carrier),
                                        0 /* non-configurable: JS cannot `delete`
                                           * the wrap; removal uses `wrapped`. */);
     JS_FreeAtom(env->ctx, atom);
     if (def_rc <= 0) {
+        JS_FreeValue(env->ctx, carrier);
         /* QuickJS returns 0 (carrier consumed) when the target refuses; only a
          * negative result carries a pending exception. */
         if (def_rc < 0) {
@@ -2195,15 +2462,10 @@ napi_wrap(napi_env env, napi_value js_object, void *native_object,
         }
         return NAPI_RET(env, napi_generic_failure);
     }
-    if (payload) {
-        payload->finalize_cb = finalize_cb;
-        payload->wrapped = true;
-    }
-    if (result) {
-        /* optional reference to the wrapped object */
-        return napi_create_reference(env, js_object, 0, result);
-    }
-    return NAPI_OK(env);
+    napi_status status = napi_attach_finalizer(env, js_object, payload, finalize_cb, result);
+    payload->wrapped = status == napi_ok;
+    JS_FreeValue(env->ctx, carrier);
+    return status;
 }
 
 static napi_ext_payload *napi_get_wrap_payload(napi_env env, napi_value js_object) {
@@ -2232,7 +2494,8 @@ napi_remove_wrap(napi_env env, napi_value js_object, void **result) {
     NAPI_CHECK_JS(env);
     napi_ext_payload *p = napi_get_wrap_payload(env, js_object);
     if (!p || !p->wrapped) return NAPI_RET(env, napi_invalid_arg);
-    p->finalize_cb = NULL;
+    if (p->link.prev) list_del(&p->link);
+    napi_disarm_finalizer(p);
     p->finalize_hint = NULL;
     p->wrapped = false;
     if (result) *result = p->data;
@@ -2294,18 +2557,17 @@ napi_add_finalizer(napi_env env, napi_value js_object, void *finalize_data,
                    napi_finalize finalize_cb, void *finalize_hint, napi_ref *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, js_object); NAPI_CHECK_ARG(env, finalize_cb);
     NAPI_CHECK_JS(env);
-    JSValue carrier = napi_make_ext(env, finalize_data, finalize_cb, finalize_hint);
+    if (!JS_IsObject(v(js_object))) return NAPI_RET(env, napi_invalid_arg);
+    JSValue carrier = napi_make_ext(env, finalize_data, NULL, finalize_hint);
     if (JS_IsException(carrier)) { napi_capture_exception(env); return NAPI_RET(env, napi_generic_failure); }
     /* attach under a unique-ish key so multiple finalizers can coexist */
     static thread_local uint32_t seq = 0;
     char key[32];
     snprintf(key, sizeof(key), "\xff""napi_fin%u", seq++);
-    /* Same contract as napi_wrap: on failure the caller still owns
-     * finalize_data, so disarm across the define. */
     napi_ext_payload *payload = JS_GetOpaque(carrier, napi_ext_class_id);
-    if (payload) payload->finalize_cb = NULL;
-    int def_rc = JS_DefinePropertyValueStr(env->ctx, v(js_object), key, carrier, 0);
+    int def_rc = JS_DefinePropertyValueStr(env->ctx, v(js_object), key, JS_DupValue(env->ctx, carrier), 0);
     if (def_rc <= 0) {
+        JS_FreeValue(env->ctx, carrier);
         /* JS_DefinePropertyValue consumes the carrier on a false result too;
          * its finalizer is disarmed, so the caller keeps ownership of data. */
         if (def_rc < 0) {
@@ -2314,64 +2576,30 @@ napi_add_finalizer(napi_env env, napi_value js_object, void *finalize_data,
         }
         return NAPI_RET(env, napi_generic_failure);
     }
-    if (payload) payload->finalize_cb = finalize_cb;
-    if (result) return napi_create_reference(env, js_object, 0, result);
-    return NAPI_OK(env);
+    napi_status status = napi_attach_finalizer(env, js_object, payload, finalize_cb, result);
+    JS_FreeValue(env->ctx, carrier);
+    return status;
 }
 
 /* References */
 
-static void napi_ref_clear_strong(napi_ref ref) {
-    if (!JS_IsUninitialized(ref->value)) {
-        JS_FreeValue(ref->env->ctx, ref->value);
-        ref->value = JS_UNINITIALIZED;
-    }
-}
-
-static void napi_ref_clear_weak(napi_ref ref) {
-    if (!JS_IsUninitialized(ref->weakref)) {
-        JS_FreeValue(ref->env->ctx, ref->weakref);
-        ref->weakref = JS_UNINITIALIZED;
-    }
-}
-
-static napi_status napi_ref_make_weak(napi_ref ref) {
-    napi_env env = ref->env;
-    if (JS_IsUninitialized(ref->value) || !JS_IsObject(ref->value)) {
+static napi_status napi_ref_make_weak(napi_env env, napi_ref ref) {
+    JSValue strong = ref->value;
+    if (JS_CanBeHeldWeakly(strong)) {
+        JSValue weakref = JS_NewWeakRef(env->ctx, strong);
+        if (JS_IsException(weakref)) {
+            napi_capture_exception(env);
+            return NAPI_RET(env, napi_pending_exception);
+        }
+        ref->weakref = weakref;
+    } else if (JS_IsSymbol(strong)) {
         ref->count = 0;
         return NAPI_OK(env);
     }
-    JSValue strong = ref->value;
-    JSValue weakref = JS_NewWeakRef(env->ctx, strong);
-    if (JS_IsException(weakref)) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    napi_ref_clear_weak(ref);
-    ref->weakref = weakref;
     ref->value = JS_UNINITIALIZED;
     ref->count = 0;
     JS_FreeValue(env->ctx, strong);
     return NAPI_OK(env);
-}
-
-static napi_status napi_ref_make_strong(napi_ref ref) {
-    if (JS_IsUninitialized(ref->weakref)) {
-        return NAPI_OK(ref->env);
-    }
-    JSValue target = JS_WeakRefDeref(ref->env->ctx, ref->weakref);
-    if (JS_IsException(target)) {
-        napi_capture_exception(ref->env);
-        return NAPI_RET(ref->env, napi_pending_exception);
-    }
-    if (JS_IsUndefined(target)) {
-        JS_FreeValue(ref->env->ctx, target);
-        return NAPI_RET(ref->env, napi_generic_failure);
-    }
-    napi_ref_clear_strong(ref);
-    ref->value = target;
-    napi_ref_clear_weak(ref);
-    return NAPI_OK(ref->env);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2379,25 +2607,21 @@ napi_create_reference(napi_env env, napi_value value, uint32_t initial_refcount,
                       napi_ref *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value); NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_JS(env);
+    JSValueConst target = v(value);
+    if (env->api_version < 10 && !JS_IsObject(target) && !JS_IsSymbol(target))
+        return NAPI_RET(env, napi_invalid_arg);
     napi_ref ref = calloc(1, sizeof(*ref));
     if (!ref) return NAPI_RET(env, napi_generic_failure);
-    ref->env = env;
     ref->count = initial_refcount;
-    ref->value = JS_UNINITIALIZED;
+    ref->value = JS_DupValue(env->ctx, target);
     ref->weakref = JS_UNINITIALIZED;
     if (initial_refcount == 0) {
-        if (JS_IsObject(v(value))) {
-            ref->weakref = JS_NewWeakRef(env->ctx, v(value));
-            if (JS_IsException(ref->weakref)) {
-                napi_capture_exception(env);
-                free(ref);
-                return NAPI_RET(env, napi_pending_exception);
-            }
-        } else {
-            ref->value = JS_DupValue(env->ctx, v(value));
+        napi_status status = napi_ref_make_weak(env, ref);
+        if (status != napi_ok) {
+            napi_ref_clear_values(env, ref);
+            free(ref);
+            return status;
         }
-    } else {
-        ref->value = JS_DupValue(env->ctx, v(value));
     }
     init_list_head(&ref->link);
     list_add_tail(&ref->link, &env->refs);
@@ -2408,6 +2632,7 @@ napi_create_reference(napi_env env, napi_value value, uint32_t initial_refcount,
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_delete_reference(napi_env env, napi_ref ref) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, ref);
+    if (ref->finalizer) napi_disarm_finalizer(ref->finalizer);
     if (ref->link.prev && ref->link.next) {
         list_del(&ref->link);
     }
@@ -2420,11 +2645,17 @@ NAPI_EXTERN napi_status NAPI_CDECL
 napi_reference_ref(napi_env env, napi_ref ref, uint32_t *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, ref);
     NAPI_CHECK_JS(env);
-    if (ref->count == 0) {
-        napi_status st = napi_ref_make_strong(ref);
-        if (st != napi_ok) return st;
+    if (!JS_IsUninitialized(ref->weakref)) {
+        JSValue target = JS_WeakRefDeref(env->ctx, ref->weakref);
+        if (JS_IsException(target)) {
+            napi_capture_exception(env);
+            return NAPI_RET(env, napi_pending_exception);
+        }
+        JS_FreeValue(env->ctx, ref->weakref);
+        ref->weakref = JS_UNINITIALIZED;
+        if (!JS_IsUndefined(target)) ref->value = target;
     }
-    ref->count++;
+    if (!JS_IsUninitialized(ref->value)) ref->count++;
     if (result) *result = ref->count;
     return NAPI_OK(env);
 }
@@ -2432,9 +2663,9 @@ NAPI_EXTERN napi_status NAPI_CDECL
 napi_reference_unref(napi_env env, napi_ref ref, uint32_t *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, ref);
     NAPI_CHECK_JS(env);
-    if (ref->count == 0) return NAPI_RET(env, napi_invalid_arg);
+    if (ref->count == 0) return NAPI_RET(env, napi_generic_failure);
     if (ref->count == 1) {
-        napi_status st = napi_ref_make_weak(ref);
+        napi_status st = napi_ref_make_weak(env, ref);
         if (st != napi_ok) return st;
         if (result) *result = 0;
         return NAPI_OK(env);
@@ -2478,13 +2709,9 @@ static void *napi_raw_ab_free(JSRuntime *rt, void *opaque, void *ptr, size_t siz
 }
 
 static void *napi_external_ab_free(JSRuntime *rt, void *opaque, void *ptr, size_t size) {
-    (void)rt;
+    (void)ptr;
     if (size != 0) return NULL;
-    napi_ab_payload *p = opaque;
-    if (!p) return NULL;
-    if (p->finalize_cb) p->finalize_cb(p->env, ptr, p->finalize_hint);
-    if (p->free_data) free(ptr);
-    free(p);
+    napi_release_payload(rt, opaque);
     return NULL;
 }
 
@@ -2501,37 +2728,24 @@ static napi_status napi_get_buffer_ctor(napi_env env, JSValue *ctor) {
     return napi_ok;
 }
 
-static napi_status napi_mark_buffer(napi_env env, JSValueConst value) {
+static napi_status napi_finish_buffer(napi_env env, JSValue value, napi_value *result) {
     JSValue ctor = JS_UNDEFINED;
     napi_status status = napi_get_buffer_ctor(env, &ctor);
-    if (status != napi_ok) return status;
+    if (status != napi_ok) {
+        JS_FreeValue(env->ctx, value);
+        return status;
+    }
     JSValue proto = JS_GetPropertyStr(env->ctx, ctor, "prototype");
     JS_FreeValue(env->ctx, ctor);
-    if (JS_IsException(proto)) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    int rc = JS_SetPrototype(env->ctx, value, proto);
+    int rc = JS_IsException(proto) ? -1 : JS_SetPrototype(env->ctx, value, proto);
     JS_FreeValue(env->ctx, proto);
     if (rc < 0) {
+        JS_FreeValue(env->ctx, value);
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    return napi_ok;
-}
-
-static napi_status napi_is_js_buffer(napi_env env, JSValueConst value, bool *result) {
-    JSValue ctor = JS_UNDEFINED;
-    napi_status status = napi_get_buffer_ctor(env, &ctor);
-    if (status != napi_ok) return status;
-    int rc = JS_IsInstanceOf(env->ctx, value, ctor);
-    JS_FreeValue(env->ctx, ctor);
-    if (rc < 0) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    *result = rc ? true : false;
-    return napi_ok;
+    *result = napi_add_handle(env, value);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
 }
 
 static napi_status napi_make_owned_arraybuffer(napi_env env, size_t byte_length,
@@ -2568,29 +2782,51 @@ napi_create_arraybuffer(napi_env env, size_t byte_length, void **data,
     return napi_make_owned_arraybuffer(env, byte_length, data, result);
 }
 
+static napi_status napi_make_external_buffer(napi_env env, void *data, size_t length,
+                                             napi_finalize finalize_cb, void *finalize_hint,
+                                             bool as_buffer, napi_value *result) {
+    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
+    NAPI_CHECK_JS(env);
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
+    if (length && !data) return NAPI_RET(env, napi_invalid_arg);
+    static thread_local uint8_t empty;
+    napi_ext_payload *payload = NULL;
+    if (finalize_cb) {
+        payload = napi_new_payload(env, data, NULL, finalize_hint);
+        if (!payload) return NAPI_RET(env, napi_generic_failure);
+    }
+    JSValue ab = JS_NewArrayBuffer(env->ctx, data ? data : &empty, length,
+                                   0, napi_external_ab_free, payload, false);
+    if (JS_IsException(ab)) {
+        free(payload);
+        napi_capture_exception(env);
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    napi_status status;
+    if (as_buffer) {
+        JSValue view = JS_TryNewUint8ArrayView(env->ctx, ab, 0, length);
+        if (JS_IsException(view)) {
+            napi_capture_exception(env);
+            status = NAPI_RET(env, napi_pending_exception);
+        } else {
+            status = napi_finish_buffer(env, view, result);
+        }
+        JS_FreeValue(env->ctx, ab);
+    } else {
+        *result = napi_add_handle(env, ab);
+        status = NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
+    }
+    if (status == napi_ok && payload) payload->finalize_cb = finalize_cb;
+    return status;
+}
+
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_external_arraybuffer(napi_env env, void *external_data,
                                  size_t byte_length,
                                  napi_finalize finalize_cb,
                                  void *finalize_hint,
                                  napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
-    napi_ab_payload *p = calloc(1, sizeof(*p));
-    if (!p) return NAPI_RET(env, napi_generic_failure);
-    p->env = env;
-    p->finalize_cb = finalize_cb;
-    p->finalize_hint = finalize_hint;
-    p->free_data = false;
-    JSValue ab = JS_NewArrayBuffer(env->ctx, external_data, byte_length,
-                                   0, napi_external_ab_free, p, false);
-    if (JS_IsException(ab)) {
-        free(p);
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    *result = napi_add_handle(env, ab);
-    return NAPI_OK(env);
+    return napi_make_external_buffer(env, external_data, byte_length, finalize_cb, finalize_hint, false, result);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2598,50 +2834,44 @@ napi_get_arraybuffer_info(napi_env env, napi_value arraybuffer, void **data,
                           size_t *byte_length) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, arraybuffer);
     NAPI_CHECK_JS(env);
-    if (!JS_IsArrayBuffer(v(arraybuffer))) return NAPI_RET(env, napi_arraybuffer_expected);
-    size_t len = 0;
-    uint8_t *ptr = JS_GetArrayBuffer(env->ctx, &len, v(arraybuffer));
-    if (!ptr && len != 0) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_arraybuffer_expected);
-    }
-    if (data) *data = ptr;
-    if (byte_length) *byte_length = len;
+    uint8_t *base;
+    if (!JS_GetArrayBufferInfo(v(arraybuffer), &base, byte_length, NULL))
+        return NAPI_RET(env, napi_invalid_arg);
+    if (data) *data = base;
     return NAPI_OK(env);
 }
 
-static int napi_to_qjs_typedarray(napi_typedarray_type type) {
-    switch (type) {
-    case napi_int8_array: return JS_TYPED_ARRAY_INT8;
-    case napi_uint8_array: return JS_TYPED_ARRAY_UINT8;
-    case napi_uint8_clamped_array: return JS_TYPED_ARRAY_UINT8C;
-    case napi_int16_array: return JS_TYPED_ARRAY_INT16;
-    case napi_uint16_array: return JS_TYPED_ARRAY_UINT16;
-    case napi_int32_array: return JS_TYPED_ARRAY_INT32;
-    case napi_uint32_array: return JS_TYPED_ARRAY_UINT32;
-    case napi_float32_array: return JS_TYPED_ARRAY_FLOAT32;
-    case napi_float64_array: return JS_TYPED_ARRAY_FLOAT64;
-    case napi_bigint64_array: return JS_TYPED_ARRAY_BIG_INT64;
-    case napi_biguint64_array: return JS_TYPED_ARRAY_BIG_UINT64;
-    default: return -1;
-    }
-}
+static const struct {
+    JSTypedArrayEnum type;
+    unsigned width;
+    const char *name;
+} napi_typed_arrays[] = {
+    [napi_int8_array] = { JS_TYPED_ARRAY_INT8, 1, "Int8Array" },
+    [napi_uint8_array] = { JS_TYPED_ARRAY_UINT8, 1, "Uint8Array" },
+    [napi_uint8_clamped_array] = { JS_TYPED_ARRAY_UINT8C, 1, "Uint8ClampedArray" },
+    [napi_int16_array] = { JS_TYPED_ARRAY_INT16, 2, "Int16Array" },
+    [napi_uint16_array] = { JS_TYPED_ARRAY_UINT16, 2, "Uint16Array" },
+    [napi_int32_array] = { JS_TYPED_ARRAY_INT32, 4, "Int32Array" },
+    [napi_uint32_array] = { JS_TYPED_ARRAY_UINT32, 4, "Uint32Array" },
+    [napi_float32_array] = { JS_TYPED_ARRAY_FLOAT32, 4, "Float32Array" },
+    [napi_float64_array] = { JS_TYPED_ARRAY_FLOAT64, 8, "Float64Array" },
+    [napi_bigint64_array] = { JS_TYPED_ARRAY_BIG_INT64, 8, "BigInt64Array" },
+    [napi_biguint64_array] = { JS_TYPED_ARRAY_BIG_UINT64, 8, "BigUint64Array" },
+    [napi_float16_array] = { JS_TYPED_ARRAY_FLOAT16, 2, "Float16Array" },
+};
 
-static napi_typedarray_type napi_from_qjs_typedarray(int type) {
-    switch (type) {
-    case JS_TYPED_ARRAY_INT8: return napi_int8_array;
-    case JS_TYPED_ARRAY_UINT8: return napi_uint8_array;
-    case JS_TYPED_ARRAY_UINT8C: return napi_uint8_clamped_array;
-    case JS_TYPED_ARRAY_INT16: return napi_int16_array;
-    case JS_TYPED_ARRAY_UINT16: return napi_uint16_array;
-    case JS_TYPED_ARRAY_INT32: return napi_int32_array;
-    case JS_TYPED_ARRAY_UINT32: return napi_uint32_array;
-    case JS_TYPED_ARRAY_FLOAT32: return napi_float32_array;
-    case JS_TYPED_ARRAY_FLOAT64: return napi_float64_array;
-    case JS_TYPED_ARRAY_BIG_INT64: return napi_bigint64_array;
-    case JS_TYPED_ARRAY_BIG_UINT64: return napi_biguint64_array;
-    default: return napi_uint8_array;
+static napi_status napi_view_info(napi_env env, JSValueConst value, size_t *length,
+                                  void **data, napi_value *arraybuffer, size_t *byte_offset) {
+    JSArrayBufferViewInfo view;
+    if (!JS_GetArrayBufferViewInfo(value, &view)) return NAPI_RET(env, napi_invalid_arg);
+    if (arraybuffer) {
+        *arraybuffer = napi_add_handle(env, JS_DupValue(env->ctx, view.buffer));
+        if (!*arraybuffer) return NAPI_RET(env, napi_generic_failure);
     }
+    if (length) *length = view.byte_length / view.bytes_per_element;
+    if (data) *data = view.data;
+    if (byte_offset) *byte_offset = view.byte_offset;
+    return NAPI_OK(env);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2658,24 +2888,30 @@ napi_create_typedarray(napi_env env, napi_typedarray_type type, size_t length,
                        napi_value *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, arraybuffer); NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_JS(env);
-    int qtype = napi_to_qjs_typedarray(type);
-    if (qtype < 0) return NAPI_RET(env, napi_invalid_arg);
-    JSValue offv = JS_NewUint32(env->ctx, (uint32_t) byte_offset);
-    JSValue lenv = JS_NewUint32(env->ctx, (uint32_t) length);
-    JSValueConst args[3] = {
-        v(arraybuffer),
-        offv,
-        lenv,
-    };
-    JSValue ta = JS_NewTypedArray(env->ctx, 3, args, (JSTypedArrayEnum) qtype);
-    JS_FreeValue(env->ctx, offv);
-    JS_FreeValue(env->ctx, lenv);
-    if (JS_IsException(ta)) {
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
+    if ((unsigned)type >= countof(napi_typed_arrays) ||
+        !JS_GetArrayBufferInfo(v(arraybuffer), NULL, NULL, NULL))
+        return NAPI_RET(env, napi_invalid_arg);
+    JSValue view = JS_TryNewTypedArrayView(env->ctx, v(arraybuffer), byte_offset, length,
+                                           napi_typed_arrays[type].type);
+    if (JS_IsUndefined(view)) {
+        unsigned width = napi_typed_arrays[type].width;
+        if (byte_offset % width) {
+            char message[96];
+            snprintf(message, sizeof(message), "start offset of %s should be a multiple of %u",
+                     napi_typed_arrays[type].name, width);
+            napi_throw_range_error(env, "ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT", message);
+        } else {
+            napi_throw_range_error(env, "ERR_NAPI_INVALID_TYPEDARRAY_LENGTH", "Invalid typed array length");
+        }
+        return NAPI_RET(env, napi_generic_failure);
+    }
+    if (JS_IsException(view)) {
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    *result = napi_add_handle(env, ta);
-    return NAPI_OK(env);
+    *result = napi_add_handle(env, view);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2687,33 +2923,14 @@ napi_get_typedarray_info(napi_env env, napi_value typedarray,
     NAPI_CHECK_JS(env);
     int qtype = JS_GetTypedArrayType(v(typedarray));
     if (qtype < 0) return NAPI_RET(env, napi_invalid_arg);
-    size_t off = 0, blen = 0, bpe = 0;
-    JSValue ab = JS_GetTypedArrayBuffer(env->ctx, v(typedarray), &off, &blen, &bpe);
-    if (JS_IsException(ab)) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
+    if (type) {
+        size_t index = 0;
+        while (index < countof(napi_typed_arrays) && napi_typed_arrays[index].type != (JSTypedArrayEnum)qtype)
+            index++;
+        if (index == countof(napi_typed_arrays)) return NAPI_RET(env, napi_invalid_arg);
+        *type = (napi_typedarray_type)index;
     }
-    size_t ab_len = 0;
-    uint8_t *ptr = JS_GetArrayBuffer(env->ctx, &ab_len, ab);
-    if (!ptr && ab_len != 0) {
-        JS_FreeValue(env->ctx, ab);
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    if (type) *type = napi_from_qjs_typedarray(qtype);
-    if (length) *length = bpe ? blen / bpe : 0;
-    if (data) *data = ptr ? ptr + off : NULL;
-    if (arraybuffer) *arraybuffer = napi_add_handle(env, ab);
-    else JS_FreeValue(env->ctx, ab);
-    if (byte_offset) *byte_offset = off;
-    return NAPI_OK(env);
-}
-
-static JSValue napi_get_global_ctor(JSContext *ctx, const char *name) {
-    JSValue global = JS_GetGlobalObject(ctx);
-    JSValue ctor = JS_GetPropertyStr(ctx, global, name);
-    JS_FreeValue(ctx, global);
-    return ctor;
+    return napi_view_info(env, v(typedarray), length, data, arraybuffer, byte_offset);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2721,22 +2938,22 @@ napi_create_dataview(napi_env env, size_t length, napi_value arraybuffer,
                      size_t byte_offset, napi_value *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, arraybuffer); NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_JS(env);
-    JSValue ctor = napi_get_global_ctor(env->ctx, "DataView");
-    JSValue args[3] = {
-        v(arraybuffer),
-        JS_NewUint32(env->ctx, (uint32_t) byte_offset),
-        JS_NewUint32(env->ctx, (uint32_t) length),
-    };
-    JSValue dv = JS_CallConstructor(env->ctx, ctor, 3, args);
-    JS_FreeValue(env->ctx, ctor);
-    JS_FreeValue(env->ctx, args[1]);
-    JS_FreeValue(env->ctx, args[2]);
-    if (JS_IsException(dv)) {
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
+    if (!JS_GetArrayBufferInfo(v(arraybuffer), NULL, NULL, NULL))
+        return NAPI_RET(env, napi_invalid_arg);
+    JSValue view = JS_TryNewDataView(env->ctx, v(arraybuffer), byte_offset, length);
+    if (JS_IsUndefined(view)) {
+        napi_throw_range_error(env, "ERR_NAPI_INVALID_DATAVIEW_ARGS",
+                               "byte_offset + byte_length should be less than or "
+                               "equal to the size in bytes of the array passed in");
+        return NAPI_RET(env, napi_pending_exception);
+    }
+    if (JS_IsException(view)) {
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    *result = napi_add_handle(env, dv);
-    return NAPI_OK(env);
+    *result = napi_add_handle(env, view);
+    return NAPI_RET(env, *result ? napi_ok : napi_generic_failure);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2754,25 +2971,7 @@ napi_get_dataview_info(napi_env env, napi_value dataview, size_t *bytelength,
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, dataview);
     NAPI_CHECK_JS(env);
     if (!JS_IsDataView(v(dataview))) return NAPI_RET(env, napi_invalid_arg);
-    size_t off = 0, len = 0;
-    JSValue ab = JS_GetDataViewBuffer(env->ctx, v(dataview), &off, &len);
-    if (JS_IsException(ab)) {
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    size_t ab_len = 0;
-    uint8_t *ptr = JS_GetArrayBuffer(env->ctx, &ab_len, ab);
-    if (!ptr && ab_len != 0) {
-        JS_FreeValue(env->ctx, ab);
-        napi_capture_exception(env);
-        return NAPI_RET(env, napi_pending_exception);
-    }
-    if (bytelength) *bytelength = len;
-    if (data) *data = ptr ? ptr + off : NULL;
-    if (byte_offset) *byte_offset = off;
-    if (arraybuffer) *arraybuffer = napi_add_handle(env, ab);
-    else JS_FreeValue(env->ctx, ab);
-    return NAPI_OK(env);
+    return napi_view_info(env, v(dataview), bytelength, data, arraybuffer, byte_offset);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2787,47 +2986,43 @@ napi_create_buffer(napi_env env, size_t length, void **data, napi_value *result)
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    JSValue b = JS_NewTypedArray(env->ctx, 1, &ab, JS_TYPED_ARRAY_UINT8);
+    JSValue view = JS_TryNewUint8ArrayView(env->ctx, ab, 0, length);
     JS_FreeValue(env->ctx, ab);
-    if (JS_IsException(b)) {
+    if (JS_IsException(view)) {
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    napi_status status = napi_mark_buffer(env, b);
-    if (status != napi_ok) {
-        JS_FreeValue(env->ctx, b);
-        return status;
-    }
-    if (data) *data = buf;
-    *result = napi_add_handle(env, b);
-    return NAPI_OK(env);
+    napi_status status = napi_finish_buffer(env, view, result);
+    if (status == napi_ok && data) *data = buf;
+    return status;
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_create_external_buffer(napi_env env, size_t length, void *data,
                             napi_finalize finalize_cb, void *finalize_hint,
                             napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, result);
+    return napi_make_external_buffer(env, data, length, finalize_cb, finalize_hint, true, result);
+}
+
+NAPI_EXTERN napi_status NAPI_CDECL
+node_api_create_buffer_from_arraybuffer(napi_env env, napi_value arraybuffer,
+                                        size_t byte_offset, size_t byte_length,
+                                        napi_value *result) {
+    NAPI_CHECK_ENV(env);
+    if (NAPI_PENDING(env)) return NAPI_RET(env, napi_pending_exception);
     NAPI_CHECK_JS(env);
-    napi_ab_payload *p = calloc(1, sizeof(*p));
-    if (!p) return NAPI_RET(env, napi_generic_failure);
-    p->env = env;
-    p->finalize_cb = finalize_cb;
-    p->finalize_hint = finalize_hint;
-    p->free_data = false;
-    JSValue b = JS_NewUint8Array(env->ctx, data, length, napi_external_ab_free, p, false);
-    if (JS_IsException(b)) {
-        free(p);
+    NAPI_CHECK_ARG(env, arraybuffer);
+    NAPI_CHECK_ARG(env, result);
+    if (!JS_IsArrayBuffer(v(arraybuffer))) return NAPI_RET(env, napi_invalid_arg);
+    JSValue view = JS_TryNewUint8ArrayView(env->ctx, v(arraybuffer), byte_offset, byte_length);
+    if (JS_IsUndefined(view)) {
+        return napi_throw_range_error(env, "ERR_OUT_OF_RANGE", "The byte offset + length is out of range");
+    }
+    if (JS_IsException(view)) {
         napi_capture_exception(env);
         return NAPI_RET(env, napi_pending_exception);
     }
-    napi_status status = napi_mark_buffer(env, b);
-    if (status != napi_ok) {
-        JS_FreeValue(env->ctx, b);
-        return status;
-    }
-    *result = napi_add_handle(env, b);
-    return NAPI_OK(env);
+    return napi_finish_buffer(env, view, result);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2845,17 +3040,20 @@ napi_create_buffer_copy(napi_env env, size_t length, const void *data,
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_is_buffer(napi_env env, napi_value value, bool *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value); NAPI_CHECK_ARG(env, result);
-    return napi_is_js_buffer(env, v(value), result);
+    NAPI_CHECK_JS(env);
+    *result = JS_GetArrayBufferViewInfo(v(value), NULL);
+    return NAPI_OK(env);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_get_buffer_info(napi_env env, napi_value value, void **data, size_t *length) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value);
     NAPI_CHECK_JS(env);
-    if (JS_GetTypedArrayType(v(value)) != JS_TYPED_ARRAY_UINT8) {
-        return NAPI_RET(env, napi_invalid_arg);
-    }
-    return napi_get_typedarray_info(env, value, NULL, length, data, NULL, NULL);
+    JSArrayBufferViewInfo view;
+    if (!JS_GetArrayBufferViewInfo(v(value), &view)) return NAPI_RET(env, napi_invalid_arg);
+    if (data) *data = view.data;
+    if (length) *length = view.byte_length;
+    return NAPI_OK(env);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -2877,19 +3075,8 @@ NAPI_EXTERN napi_status NAPI_CDECL
 napi_is_detached_arraybuffer(napi_env env, napi_value value, bool *result) {
     NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, value); NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_JS(env);
-    if (!JS_IsArrayBuffer(v(value))) return NAPI_RET(env, napi_arraybuffer_expected);
-    size_t len = 0;
-    uint8_t *ptr = JS_GetArrayBuffer(env->ctx, &len, v(value));
-    if (ptr) {
-        *result = false;
-        return NAPI_OK(env);
-    }
-    if (JS_HasException(env->ctx)) {
-        JS_FreeValue(env->ctx, JS_GetException(env->ctx));
-        *result = true;
-    } else {
-        *result = false;
-    }
+    bool detached;
+    *result = JS_GetArrayBufferInfo(v(value), NULL, NULL, &detached) && detached;
     return NAPI_OK(env);
 }
 
@@ -3035,17 +3222,13 @@ napi_get_value_bigint_words(napi_env env, napi_value value, int *sign_bit,
 NAPI_EXTERN napi_status NAPI_CDECL
 node_api_symbol_for(napi_env env, const char *utf8description, size_t length,
                     napi_value *result) {
-    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, utf8description); NAPI_CHECK_ARG(env, result);
-    NAPI_CHECK_JS(env);
-    size_t len = length == NAPI_AUTO_LENGTH ? strlen(utf8description) : length;
-    char *desc = malloc(len + 1);
-    if (!desc) return NAPI_RET(env, napi_generic_failure);
-    memcpy(desc, utf8description, len);
-    desc[len] = '\0';
-    JSValue sym = JS_NewSymbol(env->ctx, desc, true);
-    free(desc);
-    *result = napi_add_handle(env, sym);
-    return NAPI_OK(env);
+    napi_status status = napi_check_string(env, utf8description, &length, NAPI_STRING_UTF8, result);
+    if (status != napi_ok) return status;
+    JSValue text = napi_new_utf8(env->ctx, utf8description, length);
+    if (JS_IsException(text)) return napi_finish_symbol(env, text, result);
+    JSValue symbol = JS_NewSymbolFromValue(env->ctx, text, true);
+    JS_FreeValue(env->ctx, text);
+    return napi_finish_symbol(env, symbol, result);
 }
 
 NAPI_EXTERN napi_status NAPI_CDECL
@@ -3072,8 +3255,10 @@ NAPI_EXTERN napi_status NAPI_CDECL
 napi_adjust_external_memory(node_api_basic_env basic_env, int64_t change_in_bytes,
                             int64_t *adjusted_value) {
     napi_env env = (napi_env) basic_env;
-    NAPI_CHECK_ENV(env);
-    if (adjusted_value) *adjusted_value = change_in_bytes;
+    NAPI_CHECK_ENV(env); NAPI_CHECK_ARG(env, adjusted_value);
+    int64_t total = JS_AdjustExternalMemory(env->trt->rt, change_in_bytes);
+    if (total < 0) return NAPI_RET(env, napi_invalid_arg);
+    *adjusted_value = total;
     return NAPI_OK(env);
 }
 
@@ -3085,7 +3270,7 @@ napi_get_version(node_api_basic_env basic_env, uint32_t *result) {
     return NAPI_OK(env);
 }
 
-static const napi_node_version napi_node_ver = { 22, 0, 0, "node" };
+static const napi_node_version napi_node_ver = { 26, 6, 0, "node" };
 
 NAPI_EXTERN napi_status NAPI_CDECL
 napi_get_node_version(node_api_basic_env basic_env, const napi_node_version **version) {
@@ -3297,6 +3482,7 @@ static void napi_async_work_complete(uv_work_t *req, int status) {
         napi_status work_status = cancelled ? napi_cancelled : napi_ok;
         napi_handle_scope scope = napi_scope_open(env, false);
         complete(env, work_status, data);
+        napi_handle_callback_exception(env, true);
         napi_scope_close(env, scope);
     }
 
@@ -3394,6 +3580,7 @@ static void napi_tsfn_close_cb(uv_handle_t *handle) {
     JSValue func;
     napi_finalize finalize_cb;
     void *finalize_data;
+    void *context;
 
     /* Publish retirement before running any cleanup callback. External owners
      * must see a closed, runtime-independent control block while the finalizer
@@ -3403,6 +3590,7 @@ static void napi_tsfn_close_cb(uv_handle_t *handle) {
     func = tsfn->func;
     finalize_cb = tsfn->finalize_cb;
     finalize_data = tsfn->finalize_data;
+    context = tsfn->context;
     tsfn->env = NULL;
     tsfn->func = JS_UNDEFINED;
     tsfn->context = NULL;
@@ -3413,8 +3601,12 @@ static void napi_tsfn_close_cb(uv_handle_t *handle) {
     uv_mutex_unlock(&tsfn->mutex);
 
     JS_FreeValueRT(env->trt->rt, func);
-    if (finalize_cb)
-        finalize_cb(env, finalize_data, NULL);
+    if (finalize_cb) {
+        napi_handle_scope scope = napi_scope_open(env, false);
+        finalize_cb(env, finalize_data, context);
+        napi_handle_callback_exception(env, false);
+        napi_scope_close(env, scope);
+    }
     napi_tsfn_end_api(tsfn);
 }
 
@@ -3468,6 +3660,7 @@ static void napi_tsfn_async_cb(uv_async_t *handle) {
             } else if (js_cb) {
                 napi_call_function(env, NULL, js_cb, 0, NULL, NULL);
             }
+            napi_handle_callback_exception(env, false);
             napi_scope_close(env, scope);
         }
         free(item);
@@ -3733,7 +3926,16 @@ static JSValue tjs__napi_dlopen(JSContext *ctx, JSValueConst this_val,
         version_fn = NULL;
     }
     int api_version = version_fn ? version_fn() : 8;
-    if (api_version <= 0 || api_version > NAPI_VERSION) api_version = NAPI_VERSION;
+    if (api_version < 8) api_version = 8;
+    if (api_version > NAPI_VERSION && api_version != NAPI_VERSION_EXPERIMENTAL) {
+        JSValue error = JS_ThrowReferenceError(ctx,
+            "%s requires Node-API version %d, but this version of Node.js only supports version %d add-ons.",
+            path, api_version, NAPI_VERSION);
+        uv_dlclose(&node->lib);
+        free(node);
+        JS_FreeCString(ctx, path);
+        return error;
+    }
 
     napi_addon_register_func register_fn = NULL;
     if (uv_dlsym(&node->lib, "napi_register_module_v1",

@@ -37,6 +37,7 @@
 
 #include "private.h"
 #include "tjs.h"
+#include "utf8.h"
 
 /* ===== Tunables ===== */
 #define INITIAL_BUFFER_SIZE 1024
@@ -217,57 +218,6 @@ static size_t encoding_unit_width(const char *enc) {
 
 static bool encoding_is_utf8(const char *enc) {
     return enc && strcasecmp(enc, "UTF-8") == 0;
-}
-
-/* Returns 0 for a well-formed scalar; *width is its byte count, or the
- * maximal valid prefix (WHATWG "maximal subpart") for EILSEQ/EINVAL. */
-static int utf8_failure_kind(const uint8_t *p, size_t len, size_t *width) {
-    const uint8_t lead = p[0];
-    size_t need;
-    if (lead < 0x80) {
-        if (width)
-            *width = 1;
-        return 0;
-    }
-    if (lead >= 0xC2 && lead <= 0xDF)
-        need = 2;
-    else if (lead >= 0xE0 && lead <= 0xEF)
-        need = 3;
-    else if (lead >= 0xF0 && lead <= 0xF4)
-        need = 4;
-    else {
-        if (width)
-            *width = 1;
-        return EILSEQ;
-    }
-
-    size_t available = len < need ? len : need;
-    size_t valid = 1;
-    for (size_t i = 1; i < available; i++) {
-        uint8_t lo = 0x80, hi = 0xBF;
-        if (i == 1) {
-            if (lead == 0xE0) lo = 0xA0;
-            else if (lead == 0xED) hi = 0x9F;
-            else if (lead == 0xF0) lo = 0x90;
-            else if (lead == 0xF4) hi = 0x8F;
-        }
-        if (p[i] < lo || p[i] > hi)
-            break;
-        valid++;
-    }
-    if (valid < available) {
-        if (width)
-            *width = valid;
-        return EILSEQ;
-    }
-    if (len < need) {
-        if (width)
-            *width = valid;
-        return EINVAL;
-    }
-    if (width)
-        *width = need;
-    return 0;
 }
 
 /* UTF-16 code units in the first n bytes, for encodeInto()'s WHATWG `read`. */

@@ -288,6 +288,23 @@ void tjs__stop_uncatchable_error(JSContext *ctx, JSValueConst error) {
     TJS_Stop(trt);
 }
 
+void tjs__handle_job_exception(JSContext *ctx, JSValueConst error) {
+    if (JS_IsUncatchableError(error)) {
+        tjs__stop_uncatchable_error(ctx, error);
+        return;
+    }
+    JSValue handled = tjs__dispatch_event(ctx, EV_JOB_EXCEPTION, error);
+    if (JS_IsException(handled)) TJS_DumpException(ctx);
+    if (JS_IsException(handled) || (JS_IsBool(handled) && !JS_VALUE_GET_BOOL(handled))) {
+#ifdef DEBUG
+        fprintf(stderr, "[CORE] CALLED: ");
+        tjs_dump_error(ctx, error);
+#endif
+        TJS_Stop(TJS_GetRuntime(ctx));
+    }
+    JS_FreeValue(ctx, handled);
+}
+
 void tjs_call_handler(JSContext *ctx, JSValue func, int argc, JSValue *argv) {
     JSValue ret, func1;
     TJSRuntime *trt = TJS_GetRuntime(ctx);
@@ -305,28 +322,9 @@ void tjs_call_handler(JSContext *ctx, JSValue func, int argc, JSValue *argv) {
     ret = JS_Call(ctx, func1, JS_UNDEFINED, argc, argv);
     JS_FreeValue(ctx, func1);
     if (JS_IsException(ret)) {
-		// alias to jobexception
-		JSValue err = JS_GetException(ctx);
-        if (JS_IsUncatchableError(err)) {
-            tjs__stop_uncatchable_error(ctx, err);
-            JS_FreeValue(ctx, err);
-            JS_FreeValue(ctx, ret);
-            return;
-        }
-		JSValue retv = tjs__dispatch_event(ctx, EV_JOB_EXCEPTION, err);
-        if (JS_IsException(retv)) {
-            TJS_DumpException(ctx);
-        }
-		if (JS_IsException(retv) || (JS_IsBool(retv) && !JS_VALUE_GET_BOOL(retv))) {
-			CHECK_NOT_NULL(trt);
-#ifdef DEBUG
-			fprintf(stderr, "[CORE] CALLED: ");
-			tjs_dump_error(ctx, err);
-#endif
-			TJS_Stop(trt);
-		}
-		JS_FreeValue(ctx, err);
-		JS_FreeValue(ctx, retv);
+        JSValue error = JS_GetException(ctx);
+        tjs__handle_job_exception(ctx, error);
+        JS_FreeValue(ctx, error);
     }
     JS_FreeValue(ctx, ret);
 }

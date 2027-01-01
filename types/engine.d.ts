@@ -157,6 +157,7 @@ declare namespace CModuleEngine {
     export interface EngineVersions {
         /** QuickJS engine version */
         quickjs: string;
+        napi: string;
         /** Native bytecode and module-host build fingerprint. */
         bytecodeAbi: string;
         /** txiki.js version */

@@ -2296,6 +2296,7 @@ void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
 
     JSValue versions = JS_NewObjectProto(ctx, JS_NULL);
     JS_DefinePropertyValueStr(ctx, versions, "quickjs", JS_NewString(ctx, JS_GetVersion()), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(ctx, versions, "napi", JS_NewString(ctx, STRINGIFY(TJS_NAPI_VERSION)), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "bytecodeAbi", JS_NewString(ctx, CJS_BYTECODE_ABI), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "tjs", JS_NewString(ctx, tjs_version()), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(ctx, versions, "uv", JS_NewString(ctx, uv_version_string()), JS_PROP_C_W_E);

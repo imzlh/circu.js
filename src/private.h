@@ -338,6 +338,7 @@ void tjs__mod_http_init(JSContext *ctx, JSValue ns);
 void tjs__mod_curl_init(JSContext* ctx, JSValue ns);
 void tjs__mod_crypto_init(JSContext* ctx, JSValue ns);
 void tjs__mod_console_init(JSContext *ctx, JSValue ns);
+#define TJS_NAPI_VERSION 10
 void tjs__mod_nodeapi_init(JSContext *ctx, JSValue ns);
 void tjs__nodeapi_cleanup_runtime(TJSRuntime *trt);
 bool tjs__nodeapi_defer_dynlib(TJSDynLib *lib);
@@ -420,6 +421,7 @@ void tjs__execute_jobs(TJSRuntime *trt);
  * pending. Defined in mod_engine.c, called from tjs__execute_jobs() in vm.c. */
 void tjs__run_next_ticks(TJSRuntime *trt);
 void tjs__stop_uncatchable_error(JSContext *ctx, JSValueConst error);
+void tjs__handle_job_exception(JSContext *ctx, JSValueConst error);
 int tjs__load_file(JSContext *ctx, DynBuf *dbuf, const char *filename);
 
 JSValue tjs__module_use(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValueConst* value);
